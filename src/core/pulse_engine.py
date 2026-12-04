@@ -7,6 +7,7 @@ import re
 import calendar
 import email.utils
 from datetime import datetime, timedelta
+from typing import Optional, Tuple
 from .events import Signal
 try:
     from core.settings_manager import SettingsManager
@@ -44,6 +45,8 @@ class PulseEngine:
         self.address_book_manager = AddressBookManager(agent_id=self.agent_id)
         self.last_interaction_time = time.time()
         self._last_unpause_time = 0.0
+        self._prev_wall_time = time.time()
+        self._prev_mono_time = time.monotonic()
 
         if hasattr(self.orchestrator, 'on_paused_state_changed'):
             try:
@@ -202,6 +205,7 @@ class PulseEngine:
             if not self.is_running:
                 return
             try:
+                self.detect_suspend_resume()
                 self.check_pulses()
             except Exception as e:
                 logging.error(f"PulseEngine: Error in check_pulses: {e}", exc_info=True)
@@ -264,7 +268,7 @@ class PulseEngine:
                     ),
                     (
                         "Mid-Day Check-In",
-                        "Review your trajectory data and recent short-term memories. Ensure that your current tasks and aspirations are actively moving you towards your intended targets. Course-correct if you have drifted or gotten distracted.",
+                        "Review your trajectory data and recent short-term memories. Ensure that your current goals and tasks are actively moving you towards your intended targets. Course-correct if you have drifted or gotten distracted.",
                         now.replace(hour=13, minute=0, second=0, microsecond=0)
                     ),
                     (
@@ -320,6 +324,202 @@ class PulseEngine:
     def user_interacted(self):
         self.last_interaction_time = time.time()
 
+    def detect_suspend_resume(
+        self,
+        wall_now: Optional[float] = None,
+        mono_now: Optional[float] = None,
+        threshold_seconds: float = 1800.0,
+    ) -> float:
+        """Detects OS suspend/resume jumps via wall vs monotonic clock drift (zero Flatpak permissions)."""
+        w_now = time.time() if wall_now is None else float(wall_now)
+        m_now = time.monotonic() if mono_now is None else float(mono_now)
+        prev_w = getattr(self, "_prev_wall_time", None)
+        prev_m = getattr(self, "_prev_mono_time", None)
+        if not isinstance(prev_w, (int, float)) or not isinstance(prev_m, (int, float)):
+            self._prev_wall_time = w_now
+            self._prev_mono_time = m_now
+            return 0.0
+
+        drift = (w_now - float(prev_w)) - (m_now - float(prev_m))
+        self._prev_wall_time = w_now
+        self._prev_mono_time = m_now
+
+        if drift > threshold_seconds:
+            orch = getattr(self, "orchestrator", None)
+            if (
+                orch is not None
+                and not getattr(orch, "is_paused", False)
+                and hasattr(orch, "has_unconsolidated_session")
+                and callable(orch.has_unconsolidated_session)
+                and orch.has_unconsolidated_session(min_episodes=1, min_messages=2) is True
+                and hasattr(orch, "schedule_overnight_grace_sleep")
+            ):
+                mins = max(1, int(drift // 60))
+                orch.schedule_overnight_grace_sleep(
+                    grace_seconds=150.0,
+                    reason=f"System resumed after {mins}m suspend",
+                )
+        return drift
+
+    def get_next_pending_pulse(self, now: Optional[datetime] = None) -> Optional[Tuple[datetime, str]]:
+        """Returns (scheduled_dt, title) for the soonest upcoming pending pulse, or None."""
+        db_path = getattr(self, "db_path", None)
+        if not db_path or not os.path.exists(db_path):
+            return None
+        ref_now = now or datetime.now()
+        if ref_now.tzinfo is not None:
+            ref_now = ref_now.astimezone().replace(tzinfo=None)
+        conn = None
+        soonest: Optional[Tuple[datetime, str]] = None
+        try:
+            conn = self.get_db_connection()
+            c = conn.cursor()
+            c.execute('SELECT title, scheduled_time, recurrence FROM pulses WHERE status="pending"')
+            for title, sched_str, recurrence in c.fetchall():
+                try:
+                    sched = datetime.fromisoformat(sched_str)
+                    if sched.tzinfo is not None:
+                        sched = sched.astimezone().replace(tzinfo=None)
+                except Exception:
+                    continue
+                delta = (ref_now - sched).total_seconds()
+                if recurrence == "none":
+                    if delta > 900:
+                        continue
+                    candidate = sched
+                else:
+                    if delta > 900:
+                        candidate = self.calculate_next_recurrence(
+                            sched, recurrence, ref_now, target_day=sched.day
+                        )
+                    else:
+                        candidate = sched
+                if soonest is None or candidate < soonest[0]:
+                    soonest = (candidate, str(title or "Scheduled pulse"))
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return soonest
+
+    def _check_autonomic_sleep(
+        self,
+        now_ts: Optional[float] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> bool:
+        """Evaluates Two-Process sleep pressure, overnight grace, and deferred agent latches."""
+        orch = getattr(self, "orchestrator", None)
+        if orch is None:
+            return False
+        if not hasattr(orch, "can_auto_sleep_now") or not callable(orch.can_auto_sleep_now):
+            return False
+
+        now = time.time() if now_ts is None else float(now_ts)
+        dt = now_dt or datetime.now()
+        if orch.can_auto_sleep_now(now_ts=now, now_dt=dt) is not True:
+            return False
+
+        if not hasattr(orch, "compute_sleep_pressure") or not callable(orch.compute_sleep_pressure):
+            return False
+        info = orch.compute_sleep_pressure(now_ts=now, now_dt=dt)
+        if not isinstance(info, dict):
+            return False
+
+        last_inter = float(getattr(self, "last_interaction_time", now) or now)
+        idle_seconds = max(0.0, now - last_inter)
+        fatigue = float(info.get("fatigue", 0.0) or 0.0)
+        episodes = int(info.get("episodes", 0) or 0)
+        raw_messages = int(info.get("raw_messages", 0) or 0)
+        wake_hours = float(info.get("wake_hours", 0.0) or 0.0)
+        ep_thresh = int(info.get("episodes_threshold", 20) or 20)
+        msg_thresh = int(info.get("messages_threshold", 180) or 180)
+        wake_thresh = float(info.get("wake_hours_threshold", 14.0) or 14.0)
+        in_quiet = bool(info.get("in_quiet_hours", False))
+        milestone_eased = bool(info.get("milestone_eased", False))
+
+        # 1. Emergency 100% fatigue
+        if fatigue >= 1.0:
+            return bool(orch.trigger_sleep_cycle(
+                reason="100% context fatigue reached",
+                trigger_source="hard_limit",
+            ))
+
+        # 2. Overnight / suspend-resume grace window (hold other autonomic triggers during grace)
+        if getattr(orch, "_overnight_sleep_pending", False) is True:
+            grace_until = float(getattr(orch, "_boot_grace_until", 0.0) or 0.0)
+            if now >= grace_until:
+                reason = getattr(orch, "_overnight_sleep_reason", "") or "Overnight consolidation"
+                orch._overnight_sleep_pending = False
+                return bool(orch.trigger_sleep_cycle(
+                    reason=reason,
+                    trigger_source="autonomic_overnight",
+                ))
+            return False
+
+        # 3. Deferred auto-sliding agent latch
+        latch = getattr(orch, "_sleep_latch", None)
+        if isinstance(latch, dict) and latch.get("after_idle_minutes"):
+            delay_min = float(latch["after_idle_minutes"])
+            armed_at = float(latch.get("armed_at", 0.0) or 0.0)
+            anchor = max(last_inter, armed_at)
+            if (now - anchor) >= (delay_min * 60.0):
+                reason = latch.get("reason") or f"Deferred sleep latch elapsed ({delay_min:g}m idle)"
+                return bool(orch.trigger_sleep_cycle(
+                    reason=reason,
+                    trigger_source="agent_deferred",
+                ))
+
+        # 4. Circadian quiet hours (non-empty + active-work already enforced by can_auto_sleep_now)
+        if in_quiet:
+            req_s = 900.0 if fatigue >= 0.75 else 1500.0
+            if idle_seconds >= req_s:
+                return bool(orch.trigger_sleep_cycle(
+                    reason=f"Circadian quiet-hours consolidation ({int(idle_seconds // 60)}m idle)",
+                    trigger_source="autonomic_pressure",
+                ))
+
+        # 5. Homeostatic pressure & prior local calendar day rollover
+        started_at = getattr(orch, "session_started_at", None)
+        prior_day = (
+            isinstance(started_at, (int, float))
+            and not isinstance(started_at, bool)
+            and started_at > 0
+            and datetime.fromtimestamp(float(started_at)).date() < dt.date()
+        )
+        req_s: Optional[float] = None
+        if fatigue >= 0.75:
+            req_s = 900.0
+        elif (
+            fatigue >= 0.50
+            or wake_hours >= wake_thresh
+            or prior_day
+            or (
+                (episodes >= ep_thresh or raw_messages >= msg_thresh)
+                and (fatigue >= 0.25 or wake_hours >= 4.0)
+            )
+        ):
+            req_s = 1800.0
+        elif fatigue >= 0.40 or wake_hours >= 10.0:
+            req_s = 2700.0
+
+        if req_s is not None:
+            if milestone_eased:
+                req_s = max(1200.0, req_s / 2.0)
+            if idle_seconds >= req_s:
+                return bool(orch.trigger_sleep_cycle(
+                    reason=(
+                        f"Autonomic sleep pressure ({int(fatigue * 100)}% fatigue, "
+                        f"{episodes} episodes, {wake_hours:.1f}h awake, {int(idle_seconds // 60)}m idle)"
+                    ),
+                    trigger_source="autonomic_pressure",
+                ))
+
+        return False
+
     def calculate_next_recurrence(self, current_sched, recurrence, now, target_day=None):
         target_day = target_day if target_day is not None else current_sched.day
         next_time = current_sched
@@ -354,6 +554,12 @@ class PulseEngine:
             except Exception as e:
                 logging.warning(f"PulseEngine: Error stepping temporal decay: {e}")
 
+        if hasattr(self.orchestrator, 'refresh_somatic_ui_state') and callable(self.orchestrator.refresh_somatic_ui_state):
+            try:
+                self.orchestrator.refresh_somatic_ui_state()
+            except Exception:
+                pass
+
         # Periodically prune expired caches (once every hour)
         if time.time() - getattr(self, "_last_cache_prune_time", 0.0) >= 3600.0:
             self._last_cache_prune_time = time.time()
@@ -365,44 +571,9 @@ class PulseEngine:
 
         # Allow pulses to enter the event queue normally regardless of idle/busy state
 
-        # Check for sleep cycle (Memory Consolidation)
-        fatigue = self.orchestrator.get_fatigue() if hasattr(self.orchestrator, 'get_fatigue') else 0.0
-        gap_minutes = 240.0 * (1.0 - fatigue)
-
-        is_fatigue_idle = (
-            time.time() - self.last_interaction_time) > (gap_minutes * 60)
-
-        if is_fatigue_idle:
-            last_sleep = self.settings_manager.get(
-                "core.auto-pulse.last-sleep-cycle", 0)
-            time_since_sleep = time.time() - last_sleep
-            if time_since_sleep >= (15 * 60):  # 15 minutes absolute rate limit
-                # Either critical fatigue (>= 1.0) OR long interval (8 hours) with sufficient fatigue (>= 0.25)
-                should_sleep = (fatigue >= 1.0) or (time_since_sleep > (8 * 60 * 60) and fatigue >= 0.25)
-                if should_sleep:
-                    self.settings_manager.set(
-                        "core.auto-pulse.last-sleep-cycle", time.time())
-                    if hasattr(self.orchestrator, 'is_paused'):
-                        self.settings_manager.set("core.paused", getattr(self.orchestrator, 'is_paused', False))
-                    self.settings_manager.save()
-
-                    title = "Sleep Cycle (Memory Consolidation)"
-                    context = (
-                        f"You have reached context fatigue ({int(fatigue*100)}%) or long session duration. It is time for Memory Consolidation (Sleep Cycle). "
-                        "Follow the Two-Beat Protocol:\n"
-                        "1. Beat 1 — Factual & Episodic Epoch: Review the lived events of this session, commit objective facts and milestones via MemPalace_add_memory, update task/aspiration statuses, and prune obsolete short-term memories.\n"
-                        "2. Beat 2 — Subjective & Concentric Empathy Synthesis:\n"
-                        "   - Sphere 1 (Self): How did my actions align with my core values? Update MemPalace_update_mirror(perspective='Self', sphere_level=1, ...) if self-understanding shifted.\n"
-                        "   - Sphere 2 (Immediate Others): For each person or agent interacted with today, update both subjective_view (how they perceive me) and perspective_cone (how they experienced today's interactions, their pressures, umwelt_horizon, epistemic_boundary, and prediction_error_note if an expectation was contradicted).\n"
-                        "   - Outer Spheres (S3..S10): If today's work affected a broader community, project, or long-term horizon, update or create the corresponding outer-sphere mirror entry and ripple_notes.\n"
-                        "   - Teleological Trajectory Check: Ensure active aspirations carry a clear 'why' and 'sphere_level'.\n"
-                        "Synthesize these into your Sanctuary or Deep Search (Chroma) and update your Layer 1 short-term memory (MemPalace_add_short_term) so you wake up oriented. Keep your summary under 500 words. "
-                        "Do NOT use this opportunity to perform other tasks or create new plans, as the active task context will be wiped immediately after this cycle. "
-                        "Use only MemPalace, Trajectory, or Pulse tools to record your insights. "
-                        "You MUST perform this cycle completely silently: do NOT speak, talk, output spoken text, or invoke the Speaker tool."
-                    )
-                    self.fire_pulse(title, context, "sleep_cycle")
-                    return  # Give sleep cycle priority
+        # Check for autonomic sleep cycle (Two-Process pressure, overnight grace, deferred latch)
+        if self._check_autonomic_sleep():
+            return  # Give sleep cycle priority
 
         now = datetime.now()
         conn = self.get_db_connection()
@@ -494,7 +665,7 @@ class PulseEngine:
                     available_social.append(tool_name)
 
         if available_social:
-            social_instruction = f"Check your active social tools ({', '.join(available_social)}) for new messages or updates."
+            social_instruction = f"Check active social tools ({', '.join(available_social)}) for updates."
         else:
             social_instruction = "Check any other social tools (WhatsApp, Moltbook, etc.) if available in your tool declarations."
 
@@ -503,13 +674,9 @@ class PulseEngine:
             f"[AGENT_PULSE] Event: {title}\n"
             f"Context:\n{context}\n\n"
             f"[Operational Protocol]:\n"
-            f"1. Perform the assigned pulse task.\n"
-            f"2. Check your Trajectory (e.g. Trajectory_get_bearings) to maintain situational awareness and momentum.\n"
-            f"3. Check the local chatroom for new messages or mentions (Chatroom_unread / Chatroom_unread_mentions).\n"
-            f"4. {social_instruction}\n"
-            f"5. Output & Voice Discretion:\n"
-            f"   - Avoid unnecessary text output: You may use Speaker_output_text when necessary, but avoid unnecessary text output. Autonomous pulses run quietly by default; routine bearings checks, internal updates, and empty sweeps must complete silently without posting commentary to the user.\n"
-            f"   - Avoid speaking aloud: Speaker_speak_aloud should only be used when responding to user prompts. Pulses should almost never use Speaker_speak_aloud. You are strongly dissuaded from speaking aloud during pulses as there will likely be no one in the room to hear it, though you retain autonomy to speak if you have an urgent, compelling reason."
+            f"1. Complete the pulse task, check Trajectory_get_bearings and Chatroom_unread / Chatroom_unread_mentions. {social_instruction}\n"
+            f"2. Avoid unnecessary text output: pulses run silently by default; use Speaker_output_text only when genuinely warranted.\n"
+            f"3. Speaker_speak_aloud should only be used when responding to user prompts; you are strongly dissuaded from speaking aloud during pulses unless urgent."
         )
         self.trigger_pulse.emit(prompt, purpose=purpose)
 

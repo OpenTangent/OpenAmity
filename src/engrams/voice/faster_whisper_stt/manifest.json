@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "faster_whisper_stt",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Faster-Whisper Local STT",
+  "description": "Offline CPU int8 speech-to-text via faster-whisper (tiny.en) with FFmpeg decode and PyAV stub",
+  "required_capabilities": [
+    "filesystem_agent",
+    "subprocess"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [],
+    "voice_workers": [
+      "engram.worker:FasterWhisperSTTWorker"
+    ],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

@@ -196,7 +196,8 @@ class SidebarAgentButton(QPushButton):
         self.is_watching = is_watching
         self.is_selected = False
         self.is_paused = False
-        self.activity_state = "idle"  # "idle", "thinking", "speaking"
+        self.is_drowsy = False
+        self.activity_state = "idle"  # "idle", "async", "thinking", "speaking"
         self._is_hovered = False
 
         self.setFixedHeight(28 if is_sub_item else 36)
@@ -221,6 +222,11 @@ class SidebarAgentButton(QPushButton):
         self.secondary_dark = QColor("#705e2c")
         self.secondary_light = QColor("#faecc2")
 
+        self.async_base = QColor("#55555c")
+        self.async_dark = QColor("#2d2d31")
+        self.async_light = QColor("#54545c")
+        self.async_border_light = QColor("#8a8a94")
+
     def _on_pulse_tick(self):
         self.pulse_phase += 0.0943  # ~0.5 Hz full cycle
         if self.pulse_phase >= 2 * math.pi:
@@ -243,7 +249,7 @@ class SidebarAgentButton(QPushButton):
     def _sync_pulse_timer(self):
         should_pulse = (
             not self.is_paused
-            and self.activity_state in ("thinking", "speaking")
+            and self.activity_state in ("thinking", "speaking", "async")
             and self.isVisible()
         )
         if should_pulse:
@@ -254,6 +260,8 @@ class SidebarAgentButton(QPushButton):
             self.stop_animation()
 
     def set_activity_state(self, state: str):
+        if state not in ("idle", "async", "thinking", "speaking"):
+            state = "idle"
         if self.is_paused:
             state = "idle"
         if self.activity_state == state:
@@ -282,6 +290,15 @@ class SidebarAgentButton(QPushButton):
             self.is_watching = watching
             self.update()
 
+    def set_somatic_status(self, drowsy: bool, tooltip: str = ""):
+        drowsy_bool = bool(drowsy)
+        changed = (self.is_drowsy != drowsy_bool)
+        self.is_drowsy = drowsy_bool
+        if not self.is_sub_item:
+            self.setToolTip(tooltip)
+        if changed:
+            self.update()
+
     def enterEvent(self, event):
         self._is_hovered = True
         if self.activity_state == "idle":
@@ -303,13 +320,15 @@ class SidebarAgentButton(QPushButton):
         text_width = fm.horizontalAdvance(self.text())
         return QSize(max(80, text_width + 30), 28 if self.is_sub_item else 36)
 
-    def _compute_content_layout(self, draw_rect: QRect, fm):
-        """Returns (watch_center, pause_rect, text_rect) for right-aligned status indicators."""
+    def _compute_content_layout_with_drowsy(self, draw_rect: QRect, fm):
+        """Returns (watch_center, pause_rect, drowsy_rect, text_rect) for right-aligned status indicators."""
         show_watch = self.is_sub_item and self.is_watching
         show_pause = self.is_paused
+        show_drowsy = self.is_drowsy and not self.is_paused and self.activity_state == "idle"
         watch_radius = 3
         watch_center: Optional[QPoint] = None
         pause_rect: Optional[QRect] = None
+        drowsy_rect: Optional[QRect] = None
         leftmost_icon_left: Optional[int] = None
 
         if show_watch:
@@ -326,10 +345,25 @@ class SidebarAgentButton(QPushButton):
             pause_rect = QRect(pause_left, draw_rect.top() - 1, pause_width, draw_rect.height())
             leftmost_icon_left = pause_rect.left()
 
+        if show_drowsy:
+            drowsy_width = max(8, fm.horizontalAdvance("☾") + 2)
+            if leftmost_icon_left is not None:
+                drowsy_right = leftmost_icon_left - 5
+                drowsy_left = drowsy_right - drowsy_width + 1
+            else:
+                drowsy_left = min(draw_rect.right() - 10 - drowsy_width // 2, draw_rect.right() - 6 - drowsy_width + 1)
+            drowsy_rect = QRect(drowsy_left, draw_rect.top() - 1, drowsy_width, draw_rect.height())
+            leftmost_icon_left = drowsy_rect.left()
+
         left_pad = 10 if self.is_sub_item else 12
         text_left = draw_rect.left() + left_pad
         text_right = (leftmost_icon_left - 8) if leftmost_icon_left is not None else (draw_rect.right() - 8)
         text_rect = QRect(text_left, draw_rect.top(), max(0, text_right - text_left + 1), draw_rect.height())
+        return watch_center, pause_rect, drowsy_rect, text_rect
+
+    def _compute_content_layout(self, draw_rect: QRect, fm):
+        """Returns (watch_center, pause_rect, text_rect) for right-aligned status indicators."""
+        watch_center, pause_rect, _, text_rect = self._compute_content_layout_with_drowsy(draw_rect, fm)
         return watch_center, pause_rect, text_rect
 
     def paintEvent(self, event):
@@ -356,6 +390,11 @@ class SidebarAgentButton(QPushButton):
             bg_color = _interpolate_color(self.primary_dark, self.primary_light, factor)
             border_color = _interpolate_color(self.primary_base, self.primary_light, factor)
             text_color = QColor("#FFFFFF")
+        elif not self.is_paused and self.activity_state == "async":
+            factor = (math.sin(self.pulse_phase) + 1.0) / 2.0
+            bg_color = _interpolate_color(self.async_dark, self.async_light, factor)
+            border_color = _interpolate_color(self.async_base, self.async_border_light, factor)
+            text_color = QColor("#FFFFFF") if self.is_selected else QColor("#E4E4E8")
         else:
             if self.is_selected:
                 bg_color = QColor("#3a3a3a")
@@ -382,7 +421,9 @@ class SidebarAgentButton(QPushButton):
         font.setPointSize(9 if self.is_sub_item else 10)
         painter.setFont(font)
 
-        watch_center, pause_rect, text_rect = self._compute_content_layout(draw_rect, painter.fontMetrics())
+        watch_center, pause_rect, drowsy_rect, text_rect = self._compute_content_layout_with_drowsy(
+            draw_rect, painter.fontMetrics()
+        )
 
         if watch_center is not None:
             dot_color = QColor("#1b5e20") if (self.activity_state == "speaking" and not self.is_paused) else QColor("#66bb6a")
@@ -393,6 +434,10 @@ class SidebarAgentButton(QPushButton):
         if pause_rect is not None:
             painter.setPen(text_color)
             painter.drawText(pause_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter, "⏸")
+
+        if drowsy_rect is not None:
+            painter.setPen(QColor("#9c9ca4"))
+            painter.drawText(drowsy_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter, "☾")
 
         painter.setPen(text_color)
         elided = painter.fontMetrics().elidedText(
@@ -566,6 +611,8 @@ class CollapsedSidebarStrip(QPushButton):
         self.primary_light = QColor("#cf3832")
         self.secondary_dark = QColor("#705e2c")
         self.secondary_light = QColor("#faecc2")
+        self.async_dark = QColor("#4d4d54")
+        self.async_light = QColor("#9696a0")
 
         font = self.font()
         font.setFamily("Ubuntu, 'DejaVu Sans', 'Noto Sans Symbols', 'Noto Sans Symbols2', 'FreeSans', sans-serif")
@@ -592,10 +639,10 @@ class CollapsedSidebarStrip(QPushButton):
         self.setToolTip(f"{text} — Click to expand sidebar" if text else "Click to expand sidebar")
 
     def set_activity_state(self, state: str):
-        if state not in ("idle", "thinking", "speaking"):
+        if state not in ("idle", "async", "thinking", "speaking"):
             state = "idle"
         self.activity_state = state
-        if state in ("thinking", "speaking") and self.isVisible():
+        if state in ("thinking", "speaking", "async") and self.isVisible():
             if not self.pulse_timer.isActive():
                 self.pulse_phase = 0.0
                 self.pulse_timer.start()
@@ -605,7 +652,7 @@ class CollapsedSidebarStrip(QPushButton):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.activity_state in ("thinking", "speaking") and not self.pulse_timer.isActive():
+        if self.activity_state in ("thinking", "speaking", "async") and not self.pulse_timer.isActive():
             self.pulse_phase = 0.0
             self.pulse_timer.start()
 
@@ -640,12 +687,14 @@ class CollapsedSidebarStrip(QPushButton):
         painter.setPen(QPen(border_color, 1))
         painter.drawLine(rect.right(), rect.top(), rect.right(), rect.bottom())
 
-        if self.activity_state in ("speaking", "thinking"):
+        if self.activity_state in ("speaking", "thinking", "async"):
             factor = (math.sin(self.pulse_phase) + 1.0) / 2.0
             if self.activity_state == "speaking":
                 accent_color = _interpolate_color(self.secondary_dark, self.secondary_light, factor)
-            else:
+            elif self.activity_state == "thinking":
                 accent_color = _interpolate_color(self.primary_dark, self.primary_light, factor)
+            else:
+                accent_color = _interpolate_color(self.async_dark, self.async_light, factor)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(accent_color))
             painter.drawRoundedRect(QRectF(0, 4, 3, max(0, rect.height() - 8)), 1.5, 1.5)
@@ -706,6 +755,7 @@ class ChatroomSidebar(QWidget):
 
         self._agent_activity_states: Dict[str, str] = {}
         self._agent_paused_states: Dict[str, bool] = {}
+        self._agent_somatic_states: Dict[str, Tuple[bool, str]] = {}
         self._hamburger_menu: Optional[QMenu] = None
         self._is_collapsed = False
         self._agents_collapsed = False
@@ -1026,6 +1076,7 @@ class ChatroomSidebar(QWidget):
 
     def _compute_aggregate_activity(self) -> str:
         has_thinking = False
+        has_async = False
         for aid, state in self._agent_activity_states.items():
             if self._agent_paused_states.get(aid, False):
                 continue
@@ -1033,7 +1084,13 @@ class ChatroomSidebar(QWidget):
                 return "speaking"
             if state == "thinking":
                 has_thinking = True
-        return "thinking" if has_thinking else "idle"
+            elif state == "async":
+                has_async = True
+        if has_thinking:
+            return "thinking"
+        if has_async:
+            return "async"
+        return "idle"
 
     def _update_collapsed_strip_label(self):
         ctx_type, room_id = self.selected_context
@@ -1137,7 +1194,7 @@ class ChatroomSidebar(QWidget):
         return False
 
     @staticmethod
-    def _room_member_tooltip(is_watching: bool, is_paused: bool) -> str:
+    def _room_member_tooltip(is_watching: bool, is_paused: bool, somatic_tooltip: str = "") -> str:
         watch_line = (
             "Watching this room (notified of new messages)"
             if is_watching
@@ -1145,9 +1202,24 @@ class ChatroomSidebar(QWidget):
         )
         if is_paused:
             watch_line += " [Paused]"
+        if somatic_tooltip:
+            return f"{watch_line}\n{somatic_tooltip}\nClick to open 1-on-1 chat"
         return f"{watch_line}\nClick to open 1-on-1 chat"
 
+    def set_agent_somatic_status(self, agent_id: str, drowsy: bool, tooltip: str = ""):
+        drowsy_bool = bool(drowsy)
+        self._agent_somatic_states[agent_id] = (drowsy_bool, tooltip)
+        if agent_id in self.agent_buttons:
+            self.agent_buttons[agent_id].set_somatic_status(drowsy_bool, tooltip)
+        if agent_id in self.room_member_buttons:
+            sub_btn = self.room_member_buttons[agent_id]
+            sub_btn.set_somatic_status(drowsy_bool, tooltip)
+            is_paused = self._agent_paused_states.get(agent_id, False)
+            sub_btn.setToolTip(self._room_member_tooltip(sub_btn.is_watching, is_paused, tooltip))
+
     def set_agent_activity_state(self, agent_id: str, state: str):
+        if state not in ("idle", "async", "thinking", "speaking"):
+            state = "idle"
         if self._agent_paused_states.get(agent_id, False):
             state = "idle"
         self._agent_activity_states[agent_id] = state
@@ -1167,7 +1239,8 @@ class ChatroomSidebar(QWidget):
         if agent_id in self.room_member_buttons:
             sub_btn = self.room_member_buttons[agent_id]
             sub_btn.set_paused(paused)
-            sub_btn.setToolTip(self._room_member_tooltip(sub_btn.is_watching, paused))
+            _, somatic_tip = self._agent_somatic_states.get(agent_id, (False, ""))
+            sub_btn.setToolTip(self._room_member_tooltip(sub_btn.is_watching, paused, somatic_tip))
         self.collapsed_strip.set_activity_state(self._compute_aggregate_activity())
 
     def update_agent_names(self):
@@ -1182,6 +1255,7 @@ class ChatroomSidebar(QWidget):
     def remove_agent(self, agent_id: str):
         self._agent_activity_states.pop(agent_id, None)
         self._agent_paused_states.pop(agent_id, None)
+        self._agent_somatic_states.pop(agent_id, None)
         btn = self.agent_buttons.pop(agent_id, None)
         if btn is not None:
             btn.stop_animation()
@@ -1226,6 +1300,8 @@ class ChatroomSidebar(QWidget):
             self._agent_paused_states[aid] = is_paused
             btn.set_paused(is_paused)
             btn.set_activity_state(self._agent_activity_states.get(aid, "idle"))
+            drowsy, somatic_tip = self._agent_somatic_states.get(aid, (False, ""))
+            btn.set_somatic_status(drowsy, somatic_tip)
             btn.set_selected(curr_type == "all" and aid == self.selected_agent_id)
             self.agents_layout.addWidget(btn)
 
@@ -1286,7 +1362,9 @@ class ChatroomSidebar(QWidget):
                     )
                     sub_btn.set_paused(is_paused)
                     sub_btn.set_activity_state(self._agent_activity_states.get(aid, "idle"))
-                    sub_btn.setToolTip(self._room_member_tooltip(is_watching, is_paused))
+                    drowsy, somatic_tip = self._agent_somatic_states.get(aid, (False, ""))
+                    sub_btn.set_somatic_status(drowsy, somatic_tip)
+                    sub_btn.setToolTip(self._room_member_tooltip(is_watching, is_paused, somatic_tip))
                     sub_btn.clicked.connect(lambda checked=False, target_id=aid: self._on_room_member_clicked(target_id))
                     layout.addWidget(sub_btn)
                     self.room_member_buttons[aid] = sub_btn

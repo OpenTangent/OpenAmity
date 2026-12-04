@@ -691,3 +691,99 @@ def test_sidebar_agent_button_pauses_pulse_timer_when_hidden(qapp):
         qapp.processEvents()
 
 
+def test_sidebar_async_glow_state_drowsy_paint_and_aggregate_priority(qapp, temp_environment):
+    """Verify SidebarAgentButton and CollapsedSidebarStrip handle 'async' glow and 3-tier priority."""
+    from gui.chatroom_sidebar import SidebarAgentButton
+
+    agent_manager = AgentManager()
+    aid1 = agent_manager.create_new_agent()
+    aid2 = agent_manager.create_new_agent()
+    aid3 = agent_manager.create_new_agent()
+    uid1 = agent_manager.get_agent_uid(aid1)
+
+    cm = ChatroomManager()
+    r1 = cm.create_chatroom("Async Room", members=[{"agent_uid": uid1, "watch": True}])
+
+    sidebar = ChatroomSidebar(agent_manager)
+    sidebar.set_selected_chatroom(r1)
+    sidebar.show()
+    qapp.processEvents()
+
+    try:
+        btn1 = sidebar.agent_buttons[aid1]
+        sub_btn1 = sidebar.room_member_buttons[aid1]
+
+        # 1. Idle drowsy agent shows drowsy cue; 'async' starts pulse timer and hides drowsy cue
+        sidebar.set_agent_somatic_status(aid1, True, "Fatigue: 80%")
+        assert btn1.is_drowsy is True
+        _, _, drowsy_idle, _ = btn1._compute_content_layout_with_drowsy(
+            btn1.rect().adjusted(4, 2, -4, -2), btn1.fontMetrics()
+        )
+        assert drowsy_idle is not None
+
+        sidebar.set_agent_activity_state(aid1, "async")
+        qapp.processEvents()
+        assert btn1.activity_state == "async"
+        assert sub_btn1.activity_state == "async"
+        assert btn1.pulse_timer.isActive() is True
+        assert sub_btn1.pulse_timer.isActive() is True
+        assert btn1.sizeHint().width() == SidebarAgentButton(aid1, btn1.text()).sizeHint().width()
+        _, _, drowsy_async, _ = btn1._compute_content_layout_with_drowsy(
+            btn1.rect().adjusted(4, 2, -4, -2), btn1.fontMetrics()
+        )
+        assert drowsy_async is None
+
+        # Rendered pixels during 'async' differ from idle #292929 surface (subtle muted grey glow)
+        btn1.resize(180, 36)
+        btn1.pulse_phase = 1.57  # peak of sine wave -> async_light (#54545c)
+        async_img = btn1.grab().toImage()
+        async_pixel = async_img.pixelColor(90, 18)
+        assert async_pixel.name() != "#292929"
+        # Muted grey: R/G/B channels closely balanced (unlike crimson or gold)
+        assert abs(async_pixel.red() - async_pixel.blue()) <= 20
+        assert abs(async_pixel.green() - async_pixel.blue()) <= 20
+
+        # 2. Collapsed rail aggregate priority: speaking > thinking > async > idle
+        sidebar.set_collapsed(True)
+        sidebar.collapsed_strip.resize(28, 120)
+        qapp.processEvents()
+
+        # Only aid1 in 'async' -> collapsed rail pulses 'async'
+        assert sidebar.collapsed_strip.activity_state == "async"
+        assert sidebar.collapsed_strip.pulse_timer.isActive() is True
+        sidebar.collapsed_strip.pulse_phase = 1.57
+        rail_async = sidebar.collapsed_strip.grab().toImage().pixelColor(1, 60)
+        assert rail_async.name() != "#222222"
+        assert abs(rail_async.red() - rail_async.blue()) <= 20
+
+        # aid2 starts 'thinking' -> overrides 'async'
+        sidebar.set_agent_activity_state(aid2, "thinking")
+        assert sidebar.collapsed_strip.activity_state == "thinking"
+
+        # aid3 starts 'speaking' -> overrides 'thinking' and 'async'
+        sidebar.set_agent_activity_state(aid3, "speaking")
+        assert sidebar.collapsed_strip.activity_state == "speaking"
+
+        # aid3 finishes speaking, aid2 finishes thinking -> falls back to aid1 'async'
+        sidebar.set_agent_activity_state(aid3, "idle")
+        assert sidebar.collapsed_strip.activity_state == "thinking"
+        sidebar.set_agent_activity_state(aid2, "idle")
+        assert sidebar.collapsed_strip.activity_state == "async"
+
+        # Pausing aid1 clears 'async' to 'idle' and stops pulse timer
+        sidebar.set_agent_paused(aid1, True)
+        assert btn1.activity_state == "idle"
+        assert btn1.pulse_timer.isActive() is False
+        assert sidebar.collapsed_strip.activity_state == "idle"
+        assert sidebar.collapsed_strip.pulse_timer.isActive() is False
+
+        # Unknown state normalizes cleanly to 'idle'
+        sidebar.set_agent_paused(aid1, False)
+        sidebar.set_agent_activity_state(aid1, "unknown_state")
+        assert btn1.activity_state == "idle"
+    finally:
+        sidebar.close()
+        qapp.processEvents()
+
+
+

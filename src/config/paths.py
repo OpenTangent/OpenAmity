@@ -216,6 +216,11 @@ def get_chat_history_db_path(agent_id: str) -> str:
     return os.path.join(get_base_dir_for(agent_id), "chat_history.db")
 
 
+def get_telemetry_db_path(agent_id: str) -> str:
+    """Returns the persistent path to the agent's non-PII operational telemetry SQLite database."""
+    return os.path.join(get_base_dir_for(agent_id), "telemetry.db")
+
+
 def get_session_cache_file(agent_id: str) -> str:
     """Returns the path to the active session cache JSON file for a specific agent"""
     return os.path.join(get_base_dir_for(agent_id), "session_cache.json")
@@ -248,6 +253,18 @@ def get_browser_screenshot_dir(agent_id: str = None) -> str:
 def get_browser_download_dir(agent_name: str) -> str:
     """Returns the default download directory for browser-initiated downloads"""
     return os.path.expanduser(f"~/Downloads/{agent_name}")
+
+
+def get_fpgen_data_dir() -> str:
+    """Returns the writable directory for Camoufox's pinned fpgen model data.
+
+    Respects the ``CAMOUFOX_FPGEN_DATA`` environment variable if set and non-empty;
+    otherwise defaults to ``$XDG_CACHE_HOME/camoufox/fpgen_data``.
+    """
+    env_dir = os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    return os.path.join(get_app_cache_dir(), "camoufox", "fpgen_data")
 
 
 def get_audio_cache_dir(agent_id: str = None) -> str:
@@ -333,3 +350,34 @@ def ensure_openrouter_image_models_cache() -> str:
 def get_provider_models_cache_file(provider_id: str) -> str:
     """Returns the persistent writable path for cached models of a given provider"""
     return os.path.join(get_app_data_dir(), f"{provider_id}_models.json")
+
+
+def get_builtin_engrams_dir() -> str:
+    """Returns the Tier 0 read-only built-in Engrams directory (/app/src/engrams in Flatpak, <repo>/src/engrams in Source)."""
+    src_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(src_dir, "engrams")
+
+
+def get_packages_dir() -> str:
+    """Returns the Tier 1 host-shared Engram packages directory (<app_data_dir>/packages)."""
+    return os.path.join(get_app_data_dir(), "packages")
+
+
+def get_agent_engrams_dir(agent_id: str) -> str:
+    """Returns the Tier 2 agent-private sovereign Engrams directory (<agent_dir>/engrams)."""
+    return os.path.join(get_base_dir_for(agent_id), "engrams")
+
+
+def get_engram_commons_dir() -> str:
+    """Returns the Local Peer Engram Commons directory (<app_data_dir>/engram_commons)."""
+    return os.path.join(get_app_data_dir(), "engram_commons")
+
+
+def get_cultural_commons_dir() -> str:
+    """Returns the Shared Cultural Commons directory (<app_data_dir>/commons, reserved for Step 13)."""
+    return os.path.join(get_app_data_dir(), "commons")
+
+
+def get_core_proposals_dir() -> str:
+    """Returns the Source-only CoreProposal staging queue directory (<app_data_dir>/core_proposals, reserved for Step 16)."""
+    return os.path.join(get_app_data_dir(), "core_proposals")

@@ -50,6 +50,9 @@ WHATSAPP_REVOKE_SUBTYPES = frozenset({
     "admin_revoke",
 })
 
+CHROME_DOWNLOAD_URL = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
+CHROME_EXPECTED_SHA256 = "8cdeb344e9b2cefe59f4aea8d1d93d5d93054c03cde217665c16fc1f62e72a66"
+
 
 def extract_whatsapp_stanza_id(raw_id) -> str:
     """Extracts the stable stanza ID from a WA-JS MsgKey dict or serialized message ID."""
@@ -456,8 +459,8 @@ class WhatsAppDaemon:
         except ImportError:
             fcntl = None
 
-        url = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
-        expected_sha = "8cdeb344e9b2cefe59f4aea8d1d93d5d93054c03cde217665c16fc1f62e72a66"
+        url = CHROME_DOWNLOAD_URL
+        expected_sha = CHROME_EXPECTED_SHA256
 
         cache_dir = os.path.join(paths.get_app_cache_dir(), "puppeteer")
         os.makedirs(cache_dir, exist_ok=True)
@@ -626,8 +629,8 @@ class WhatsAppDaemon:
         os.makedirs(self.bridge_dir, exist_ok=True)
         os.makedirs(self.data_dir, exist_ok=True)
 
-        # Always overwrite server.js and package.json from the immutable app to the stateful dir
-        for filename in ["server.js", "package.json"]:
+        # Always overwrite bridge JS files and package.json from the immutable app to the stateful dir
+        for filename in ["server.js", "media_detect.js", "package.json"]:
             src_file = os.path.join(self.source_bridge_dir, filename)
             dst_file = os.path.join(self.bridge_dir, filename)
             if os.path.exists(src_file):

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "digital_interoception",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Digital Interoception Engine",
+  "description": "Deterministic 6-dimension digital interoception organ with anomaly-only waking hygiene, household budget posture, neutral relational cadence, and live Autonomous Sleep Cycle sync",
+  "required_capabilities": [
+    "memory_read",
+    "interoception"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:DigitalInteroceptionOrgan"
+    ]
+  }
+}

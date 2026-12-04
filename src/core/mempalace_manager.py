@@ -514,21 +514,83 @@ class MemPalaceManager:
             logging.warning(f"Could not get palace collection: {e}")
             return None
 
+    def _persist_migrated_morpho_leak(self, safe_leak: float, gamma: float, dissipation: float) -> bool:
+        """Persist a clamped/migrated morphological leak value to agent settings.json."""
+        self._morpho_settings["leak"] = safe_leak
+        try:
+            settings = SettingsManager(agent_id=self.agent_id)
+            updated = False
+            for key in ("core.morphological_memory", "core.morphological-memory"):
+                section = settings.get(key)
+                if not isinstance(section, dict):
+                    continue
+                stored_leak = section.get("leak")
+                if stored_leak is None:
+                    if 0.3575 >= (gamma + dissipation):
+                        settings.set(f"{key}.leak", safe_leak)
+                        updated = True
+                else:
+                    try:
+                        stored_l = float(stored_leak)
+                    except (TypeError, ValueError):
+                        continue
+                    if stored_l >= (gamma + dissipation):
+                        settings.set(f"{key}.leak", safe_leak)
+                        updated = True
+            if updated:
+                settings.save()
+            return updated
+        except Exception as e:
+            logging.warning(f"Failed to persist migrated morphological leak={safe_leak} to settings.json: {e}")
+            return False
+
     def _init_morphological_layer(self):
         try:
             from core.morphological_layer import MorphologicalMemoryLayer
+            _g = float(self._morpho_settings.get("gamma", 0.6))
+            _ds = float(self._morpho_settings.get("dissipation", 0.05))
+            _l = float(self._morpho_settings.get("leak", 0.3575))
+            if (_g + _ds) > 0.0 and _l >= (_g + _ds):
+                _safe_l = round(0.55 * (_g + _ds), 4)
+                if _safe_l >= (_g + _ds):
+                    _safe_l = 0.55 * (_g + _ds)
+                persisted = self._persist_migrated_morpho_leak(_safe_l, _g, _ds)
+                if persisted:
+                    logging.info(
+                        f"Migrated legacy supercritical morphological leak={_l} (>= gamma+dissipation={_g+_ds:.4f}) "
+                        f"to convergent PPR default leak={_safe_l} (alpha=0.55) in settings.json."
+                    )
+                else:
+                    logging.warning(
+                        f"Clamping supercritical morphological leak={_l} (>= gamma+dissipation={_g+_ds:.4f}) "
+                        f"to convergent PPR default leak={_safe_l} (alpha=0.55)."
+                    )
+                _l = _safe_l
             self.morpho_layer = MorphologicalMemoryLayer(
                 palace_path=self.palace_path,
-                gamma=float(self._morpho_settings.get("gamma", 0.6)),
-                leak=float(self._morpho_settings.get("leak", 0.8)),
+                gamma=_g,
+                leak=_l,
                 decay_rate=float(self._morpho_settings.get("decay_per_minute", 0.002)),
-                dissipation=float(self._morpho_settings.get("dissipation", 0.05)),
+                dissipation=_ds,
                 dt=float(self._morpho_settings.get("dt", 0.1)),
                 n_steps=int(self._morpho_settings.get("n_steps", 25)),
                 top_k=int(self._morpho_settings.get("top_k", 5)),
                 eta=float(self._morpho_settings.get("eta", 1.0)),
                 max_coactivation_set=int(self._morpho_settings.get("max_coactivation_set", 16)),
+                dialectical_surfacing_enabled=bool(self._morpho_settings.get("dialectical_surfacing_enabled", True)),
+                dialectical_min_weight=_safe_float(self._morpho_settings.get("dialectical_min_weight", 0.40), 0.40, 0.0, 10.0),
+                superseded_damping_factor=_safe_float(self._morpho_settings.get("superseded_damping_factor", 0.25), 0.25, 0.0, 1.0),
+                contradicts_decay_floor_mult=_safe_float(self._morpho_settings.get("contradicts_decay_floor_mult", 2.0), 2.0, 1.0, 20.0),
+                max_surprise_factor=_safe_float(self._morpho_settings.get("max_surprise_factor", 2.5), 2.5, 1.0, 10.0),
+                baseline_potential_enabled=bool(self._morpho_settings.get("baseline_potential_enabled", False)),
+                surprise_plasticity_enabled=bool(self._morpho_settings.get("surprise_plasticity_enabled", False)),
             )
+            # Auto-upgrade legacy v1/v2 morpho_graph.db to Schema v3 with pre-v3 snapshot
+            try:
+                if self.morpho_layer.get_schema_version() < 3:
+                    self.morpho_layer.migrate_v3(dry_run=False, pre_snapshot=True)
+            except Exception as mig_err:
+                logging.warning(f"MorphologicalMemoryLayer v3 migration skipped/failed: {mig_err}")
             # Backfill migration (§9.2)
             if self.morpho_layer.is_empty():
                 self._backfill_morphological_nodes()
@@ -601,21 +663,42 @@ class MemPalaceManager:
                 }
         valid_logical_ids = set(authoritative_nodes.keys())
 
+        from core.morphological_layer import resolve_wing_room_salience
+
         with self.morpho_layer._get_conn() as conn:
+            is_v3 = self.morpho_layer._is_v3_schema(conn)
             existing_graph_nodes = {r[0] for r in conn.execute("SELECT drawer_id FROM morpho_nodes").fetchall()}
             dangling = existing_graph_nodes - valid_logical_ids
             missing_nodes = valid_logical_ids - existing_graph_nodes
 
-            # 1. Repair missing authoritative nodes
+            # 1. Repair missing authoritative nodes (preserving all retained nodes' salience,
+            # baseline_potential, half_life_multiplier, superseded_by, and valid dialectical edges!)
+            has_pos_bp = False
             for mid in missing_nodes:
                 mdata = authoritative_nodes[mid]
-                conn.execute("""
-                INSERT OR IGNORE INTO morpho_nodes (drawer_id, wing, room, created_at, last_activated)
-                VALUES (?, ?, ?, ?, ?)
-                """, (mid, mdata["wing"], mdata["room"], now_iso, now_iso))
+                if is_v3:
+                    bp, sal, hlm = resolve_wing_room_salience(mdata["wing"], mdata["room"])
+                    if bp > 0.0:
+                        has_pos_bp = True
+                    conn.execute("""
+                    INSERT OR IGNORE INTO morpho_nodes (
+                        drawer_id, wing, room, baseline_potential, salience,
+                        half_life_multiplier, superseded_by, created_at, last_activated
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    """, (mid, mdata["wing"], mdata["room"], bp, sal, hlm, now_iso, now_iso))
+                else:
+                    conn.execute("""
+                    INSERT OR IGNORE INTO morpho_nodes (drawer_id, wing, room, created_at, last_activated)
+                    VALUES (?, ?, ?, ?, ?)
+                    """, (mid, mdata["wing"], mdata["room"], now_iso, now_iso))
+            if is_v3 and has_pos_bp:
+                self.morpho_layer._enforce_homeostatic_salience_cap(conn)
 
-            # 2. Prune only confirmed dangling nodes
+            # 2. Prune only confirmed dangling nodes (and clear dangling superseded_by pointers)
             for did in dangling:
+                if is_v3:
+                    conn.execute("UPDATE morpho_nodes SET superseded_by = NULL WHERE superseded_by = ?", (did,))
                 conn.execute("DELETE FROM morpho_edges WHERE source_id = ? OR target_id = ?", (did, did))
                 conn.execute("DELETE FROM morpho_nodes WHERE drawer_id = ?", (did,))
 
@@ -657,16 +740,39 @@ class MemPalaceManager:
                 self._init_morphological_layer()
             else:
                 try:
+                    _rg = self._morpho_settings.get("gamma")
+                    _rds = self._morpho_settings.get("dissipation")
+                    _rl = self._morpho_settings.get("leak")
+                    _eff_g = float(_rg) if _rg is not None else self.morpho_layer.gamma
+                    _eff_ds = float(_rds) if _rds is not None else self.morpho_layer.dissipation
+                    _eff_l = float(_rl) if _rl is not None else self.morpho_layer.leak
+                    if (_eff_g + _eff_ds) > 0.0 and _eff_l >= (_eff_g + _eff_ds):
+                        _safe_rl = round(0.55 * (_eff_g + _eff_ds), 4)
+                        if _safe_rl >= (_eff_g + _eff_ds):
+                            _safe_rl = 0.55 * (_eff_g + _eff_ds)
+                        logging.warning(
+                            f"Clamping supercritical morphological leak={_eff_l} (>= gamma+dissipation={_eff_g+_eff_ds:.4f}) "
+                            f"to convergent leak={_safe_rl} (alpha=0.55)."
+                        )
+                        _rl = _safe_rl
+                        self._persist_migrated_morpho_leak(_safe_rl, _eff_g, _eff_ds)
                     self.morpho_layer.update_parameters(
-                        gamma=self._morpho_settings.get("gamma"),
-                        leak=self._morpho_settings.get("leak"),
+                        gamma=_rg,
+                        leak=_rl,
                         decay_rate=self._morpho_settings.get("decay_per_minute"),
-                        dissipation=self._morpho_settings.get("dissipation"),
+                        dissipation=_rds,
                         dt=self._morpho_settings.get("dt"),
                         n_steps=self._morpho_settings.get("n_steps"),
                         top_k=self._morpho_settings.get("top_k"),
                         eta=self._morpho_settings.get("eta"),
                         max_coactivation_set=self._morpho_settings.get("max_coactivation_set"),
+                        dialectical_surfacing_enabled=self._morpho_settings.get("dialectical_surfacing_enabled"),
+                        dialectical_min_weight=self._morpho_settings.get("dialectical_min_weight"),
+                        superseded_damping_factor=self._morpho_settings.get("superseded_damping_factor"),
+                        contradicts_decay_floor_mult=self._morpho_settings.get("contradicts_decay_floor_mult"),
+                        max_surprise_factor=self._morpho_settings.get("max_surprise_factor"),
+                        baseline_potential_enabled=self._morpho_settings.get("baseline_potential_enabled"),
+                        surprise_plasticity_enabled=self._morpho_settings.get("surprise_plasticity_enabled"),
                     )
                 except Exception as e:
                     logging.warning(f"Error updating morphological layer parameters: {e}")
@@ -729,7 +835,9 @@ class MemPalaceManager:
                 lines.append(f" - {val}")
             lines.append("")
 
-            lines.append("Overarching Goals:")
+            # Layer 0 'Aspirations' are presented to users/agents under that label, while intentionally
+            # reading from legacy on-disk keys ('overarching_goals' in soul_jar.json and 'overarching-goals' in settings.json).
+            lines.append("Aspirations:")
             immutable_og = core_id.get("overarching_goals", [])
             mutable_og = soul_jar_settings.get("overarching-goals", [])
             for goal in immutable_og + mutable_og:
@@ -863,6 +971,8 @@ class MemPalaceManager:
 
             goals = []
             asp_sphere_by_id: Dict[str, int] = {}
+            # Trajectory 'Goals' are intentionally persisted in trajectory.json under the legacy
+            # 'aspirations' and 'aspiration_id' keys for backward compatibility.
             aspirations = traj_data.get("aspirations", {})
             for tier in ["short_term", "medium_term", "long_term"]:
                 for asp in aspirations.get(tier, []):
@@ -879,7 +989,7 @@ class MemPalaceManager:
                     if asp.get("status") == "active" and asp.get("description"):
                         asp_why = str(asp.get("why", "") or "").strip()
                         goal_text = f"{asp['description']} — Why: {asp_why}" if asp_why else asp["description"]
-                        goals.append((asp_id or f"asp_{uuid.uuid4().hex[:6]}", goal_text, sphere_lvl))
+                        goals.append((asp_id or f"goal_{uuid.uuid4().hex[:6]}", goal_text, sphere_lvl))
 
             for task in traj_data.get("tasks", []):
                 if not isinstance(task, dict):
@@ -891,6 +1001,7 @@ class MemPalaceManager:
                     goals.append((task.get("id", f"tsk_{uuid.uuid4().hex[:6]}"), task_text, task_sphere))
 
             perspective_injections: Dict[str, int] = {}
+            matched_perspective_labels: List[str] = []
             if active_perspectives:
                 try:
                     mirrors = self._load_mirrors()
@@ -903,6 +1014,7 @@ class MemPalaceManager:
                         ap_first = ap_norm.split()[0] if ap_norm else ""
                         active_norms.append((ap_norm, ap_first, " " in ap_norm))
                 if active_norms and isinstance(mirrors, dict):
+                    from core.morphological_layer import SPHERE_COUPLING_WEIGHTS as _SCW
                     for m_name, m_entry in mirrors.items():
                         if not isinstance(m_entry, dict):
                             continue
@@ -929,13 +1041,18 @@ class MemPalaceManager:
                             m_sphere = max(1, min(10, int(raw_msphere))) if not isinstance(raw_msphere, bool) else 2
                         except (ValueError, TypeError):
                             m_sphere = 2
+                        added_ref = False
                         for ref in m_entry.get("evidence_refs", []) or []:
                             ref_str = str(ref or "").strip()
                             if ref_str.startswith("drawer_"):
                                 cid = self.morpho_layer._canonical_id(ref_str)
                                 if cid:
+                                    added_ref = True
                                     if cid not in perspective_injections or m_sphere < perspective_injections[cid]:
                                         perspective_injections[cid] = m_sphere
+                        if added_ref:
+                            w_m = _SCW.get(m_sphere, 0.85)
+                            matched_perspective_labels.append(f"perspective:{m_name} (S{m_sphere}, w={w_m:.2f})")
 
             if not goals and not perspective_injections:
                 return ""
@@ -1110,14 +1227,110 @@ class MemPalaceManager:
                 min_potential = _safe_float(self._morpho_settings.get("prospective_min_potential", 0.25), 0.25, 0.0, 1.0)
 
             top_k = _safe_int(self._morpho_settings.get("top_k", 5), 5, min_val=1)
-            results = self.morpho_layer.relax_setpoint(
-                all_target_drawers,
-                top_k=top_k,
-                sphere_weights=sphere_weights,
-                perspective_injections=perspective_injections,
-                min_potential=min_potential,
-            )
-            if not results or not col:
+            dialectical_enabled = bool(self._morpho_settings.get("dialectical_surfacing_enabled", True))
+            try:
+                relax_out = self.morpho_layer.relax_setpoint(
+                    all_target_drawers,
+                    top_k=top_k,
+                    sphere_weights=sphere_weights,
+                    perspective_injections=perspective_injections,
+                    min_potential=min_potential,
+                    include_tensions=dialectical_enabled,
+                )
+            except TypeError:
+                relax_out = self.morpho_layer.relax_setpoint(
+                    all_target_drawers,
+                    top_k=top_k,
+                    sphere_weights=sphere_weights,
+                    perspective_injections=perspective_injections,
+                    min_potential=min_potential,
+                )
+
+            tensions: List[Dict[str, Any]] = []
+            superseded_damped: List[Dict[str, Any]] = []
+            if isinstance(relax_out, dict):
+                results = list(relax_out.get("attractors") or [])
+                tensions = list(relax_out.get("tensions") or [])
+                superseded_damped = list(relax_out.get("superseded_damped") or [])
+            else:
+                results = list(relax_out or [])
+
+            # Refine exact sphere tags on returned tensions from active goal/perspective maps
+            combined_spheres: Dict[str, int] = dict(drawer_spheres)
+            for pid, plvl in perspective_injections.items():
+                if pid not in combined_spheres or plvl < combined_spheres[pid]:
+                    combined_spheres[pid] = plvl
+            for t in tensions:
+                if isinstance(t, dict):
+                    aid = str(t.get("anchor_drawer_id") or "")
+                    if aid in combined_spheres:
+                        t["anchor_sphere"] = combined_spheres[aid]
+
+            # Step 7: Wake-up counter-memory hygiene — at most 1 line ONLY for open high-weight (>= 0.70)
+            # direct S1/S2 setpoint contradictions.
+            wake_counter_line = ""
+            if dialectical_enabled and tensions:
+                from core.morphological_layer import WAKE_CONTRADICTION_MIN_WEIGHT
+                best_t = None
+                best_w = -1.0
+                for t in tensions:
+                    if not isinstance(t, dict):
+                        continue
+                    if str(t.get("status", "open") or "open").lower() != "open":
+                        continue
+                    if not bool(t.get("is_direct_setpoint", False)):
+                        continue
+                    sp = t.get("anchor_sphere")
+                    if not (isinstance(sp, int) and not isinstance(sp, bool) and sp in (1, 2)):
+                        continue
+                    tw = float(t.get("weight", 0.0) or 0.0)
+                    if tw >= WAKE_CONTRADICTION_MIN_WEIGHT and tw > best_w:
+                        best_w = tw
+                        best_t = t
+                if best_t is not None:
+                    cid_t = str(best_t.get("counter_drawer_id") or "")
+                    aid_t = str(best_t.get("anchor_drawer_id") or "")
+                    sp_t = int(best_t.get("anchor_sphere", 1))
+                    rat_t = " ".join(str(best_t.get("rationale") or "").strip().split())
+                    if rat_t:
+                        wake_counter_line = (
+                            f"[Dialectical Counter-Memory: Drawer #{cid_t} contradicts "
+                            f"S{sp_t} anchor #{aid_t} (w={best_w:.2f}): {rat_t}]"
+                        )
+                    else:
+                        wake_counter_line = (
+                            f"[Dialectical Counter-Memory: Drawer #{cid_t} contradicts "
+                            f"S{sp_t} anchor #{aid_t} (w={best_w:.2f})]"
+                        )
+                    if len(wake_counter_line) > 280:
+                        wake_counter_line = wake_counter_line[:276].rstrip() + "...]"
+
+            # Step 6 & 7: Record read-only prospective attractor & dialectical traces strictly in memory
+            active_setpoints = [
+                f"{g_key} (S{g_sphere}, w={SPHERE_COUPLING_WEIGHTS.get(g_sphere, 1.0):.2f})"
+                for g_key, _g_text, g_sphere in goals
+            ] + matched_perspective_labels
+            self._last_prospective_trace = {
+                "active_setpoints": active_setpoints[:12],
+                "min_potential": round(float(min_potential), 4),
+                "top_candidates": [
+                    {
+                        "drawer_id": str(did),
+                        "potential": round(float(pot), 4),
+                        "passed_gate": bool(float(pot) >= min_potential),
+                    }
+                    for did, pot in (results or [])[:top_k]
+                ],
+            }
+            self._last_dialectical_trace = {
+                "superseded_damped": superseded_damped,
+                "contradicts_surfaced": tensions,
+                "wake_counter_memory": wake_counter_line,
+            }
+
+            if not results and not wake_counter_line:
+                return ""
+            if not col and not wake_counter_line:
                 return ""
 
             header = f"--- Morphological Memory (Prospective Attractors [Rev: {current_rev}]) ---"
@@ -1132,6 +1345,8 @@ class MemPalaceManager:
 
             for did, potential in results:
                 if float(potential) < min_potential:
+                    continue
+                if not col:
                     continue
                 doc_text = ""
                 try:
@@ -1168,6 +1383,16 @@ class MemPalaceManager:
                         clamped = doc_text[:avail - len(prefix) - 3] + "..."
                         lines.append(f"{prefix}{clamped}")
                     break
+
+            if wake_counter_line:
+                needed_c = len(wake_counter_line) + 1
+                if total_chars + needed_c <= max_total_chars:
+                    lines.append(wake_counter_line)
+                    total_chars += needed_c
+                else:
+                    avail_c = max_total_chars - (total_chars + 1)
+                    if avail_c >= 48:
+                        lines.append(wake_counter_line[: avail_c - 4].rstrip() + "...]")
 
             if len(lines) <= 1:
                 return ""
@@ -1210,7 +1435,7 @@ class MemPalaceManager:
             remaining = budget - len(supersession_note)
             context = self._get_prospective_memory_context(max_chars=remaining)
             if not context:
-                empty_msg = f"[Notice: Supersedes all prospective memory contexts prior to Rev: {rev}]\n[Rev: {rev}] Prospective memory refreshed: no active aspirations or matching attractors found."
+                empty_msg = f"[Notice: Supersedes all prospective memory contexts prior to Rev: {rev}]\n[Rev: {rev}] Prospective memory refreshed: no active goals or matching attractors found."
                 if len(empty_msg) > budget:
                     empty_msg = empty_msg[:budget - 3] + "..." if budget >= 3 else empty_msg[:budget]
                 return empty_msg
@@ -2447,7 +2672,7 @@ class MemPalaceManager:
             seed_memory = [{
                 "id": str(uuid.uuid4())[:8],
                 "date": datetime.datetime.now().isoformat(),
-                "content": "System initialized. My immediate goal is to understand who the user is, what their goals are, and how I play a role. I should populate my trajectory data with tasks and aspirations that move us towards our shared goals."
+                "content": "System initialized. My immediate focus is to understand who the user is, what their goals are, and how I play a role. I should populate my trajectory data with goals and tasks that advance our shared aspirations."
             }]
             try:
                 temp_path = f"{path}.tmp.{uuid.uuid4().hex}"
@@ -2563,8 +2788,35 @@ class MemPalaceManager:
         elif ensure_file and not os.path.exists(archive_path):
             atomic_json_write(archive_path, [])
 
+    @staticmethod
+    def _is_waking_intuition_stm(item: dict) -> bool:
+        """Returns True if an STM entry occupies the Beat 3 protected `waking_intuition` slot."""
+        if not isinstance(item, dict):
+            return False
+        if str(item.get("slot") or "").strip().lower() == "waking_intuition":
+            return True
+        if str(item.get("tag") or "").strip().lower() == "waking_intuition":
+            return True
+        tags = item.get("tags")
+        if isinstance(tags, (list, tuple, set)):
+            if any(str(t).strip().lower() == "waking_intuition" for t in tags):
+                return True
+        content = str(item.get("content") or "").lower()
+        if "[waking_intuition]" in content:
+            return True
+        return False
+
     @memory_state_operation
-    def add_short_term_memory(self, content: str, supersedes: list = None, priority: str = "normal", status: str = "active", expiry: Optional[str] = None) -> dict:
+    def add_short_term_memory(
+        self,
+        content: str,
+        supersedes: list = None,
+        priority: str = "normal",
+        status: str = "active",
+        expiry: Optional[str] = None,
+        tag: Optional[str] = None,
+        slot: Optional[str] = None,
+    ) -> dict:
         """Appends a new short-term memory with metadata and prunes prioritizing active/unresolved records."""
         if not content:
             raise ValueError("content is required")
@@ -2597,6 +2849,16 @@ class MemPalaceManager:
             }
             if expiry:
                 new_memory["expiry"] = expiry
+            clean_tag = str(tag).strip() if isinstance(tag, str) and tag.strip() else None
+            clean_slot = str(slot).strip() if isinstance(slot, str) and slot.strip() else None
+            if clean_tag and clean_tag.lower() == "waking_intuition" and not clean_slot:
+                clean_slot = "waking_intuition"
+            elif clean_slot and clean_slot.lower() == "waking_intuition" and not clean_tag:
+                clean_tag = "waking_intuition"
+            if clean_tag:
+                new_memory["tag"] = clean_tag
+            if clean_slot:
+                new_memory["slot"] = clean_slot
 
             memories.append(new_memory)
 
@@ -2610,7 +2872,8 @@ class MemPalaceManager:
             # R2: Timezone-aware expiry check
             now_dt = datetime.datetime.now(datetime.timezone.utc)
 
-            # Identify candidates for eviction: NEVER evict unresolved commitments!
+            # Identify candidates for eviction: NEVER evict unresolved commitments
+            # or the single newest protected `waking_intuition` slot!
             remaining_memories = list(memories)
             evicted_items = []
             if len(remaining_memories) > max_memories:
@@ -2626,12 +2889,24 @@ class MemPalaceManager:
                     return (s, p_val)
 
                 while len(remaining_memories) > max_memories:
+                    # Protect the latest active waking_intuition item (1 dedicated slot)
+                    intuition_idxs = [
+                        i for i, m in enumerate(remaining_memories)
+                        if self._is_waking_intuition_stm(m)
+                        and m.get("status") not in ("completed", "resolved", "cancelled", "done")
+                        and not self._is_stm_expired(m, now_dt, now_iso)
+                    ]
+                    protected_intuition_idx = (
+                        max(intuition_idxs, key=lambda idx: str(remaining_memories[idx].get("date", "")))
+                        if intuition_idxs
+                        else None
+                    )
                     evictable_indices = [
                         i for i, m in enumerate(remaining_memories)
-                        if m.get("status") != "unresolved"
+                        if m.get("status") != "unresolved" and i != protected_intuition_idx
                     ]
                     if not evictable_indices:
-                        # ALL remaining items are unresolved commitments: retain in durable storage!
+                        # ALL remaining items are unresolved/protected commitments: retain in durable storage!
                         break
                     best_evict_idx = min(evictable_indices, key=lambda idx: evict_score(remaining_memories[idx]))
                     evicted = remaining_memories.pop(best_evict_idx)
@@ -2645,6 +2920,10 @@ class MemPalaceManager:
             self._increment_corpus_revision()
 
             resp = {"success": True, "id": mem_id, "date": now_iso}
+            if clean_slot:
+                resp["slot"] = clean_slot
+            if clean_tag:
+                resp["tag"] = clean_tag
             if truncation_warning:
                 resp["warning"] = truncation_warning
             if len(remaining_memories) > max_memories:
@@ -2654,11 +2933,16 @@ class MemPalaceManager:
                 resp["archived_count"] = len(evicted_items)
             return resp
 
+    # Alias used by OrganRuntime & Step 8 consolidation beats
+    add_short_term = add_short_term_memory
+
     @memory_state_operation
     def compact_short_term_for_sleep(self, max_active: int = 5) -> dict:
         """
-        Post-sleep distillation compaction: archives expired, completed, and overflow normal
-        short-term items BEFORE updating active storage, while retaining all unresolved items.
+        Sleep distillation compaction: archives expired, completed, and overflow normal
+        short-term items BEFORE updating active storage, while retaining all unresolved
+        commitments AND 1 dedicated protected `waking_intuition` slot exempt from
+        same-cycle eviction even when `max_active` operational items already exist.
         """
         with self._cache_lock:
             memories = self._load_short_term_memories()
@@ -2668,6 +2952,7 @@ class MemPalaceManager:
                     "kept_count": 0,
                     "kept_unresolved_count": 0,
                     "kept_active_count": 0,
+                    "kept_waking_intuition_count": 0,
                     "archived_count": 0,
                 }
 
@@ -2678,6 +2963,7 @@ class MemPalaceManager:
 
             unresolved_indices = []
             archive_indices = set()
+            waking_intuition_candidates = []
             active_candidates = []
 
             for idx, m in enumerate(memories):
@@ -2686,10 +2972,21 @@ class MemPalaceManager:
                     unresolved_indices.append(idx)
                 elif self._is_stm_expired(m, now_dt, now_iso) or status in ("completed", "resolved", "cancelled", "done"):
                     archive_indices.add(idx)
+                elif self._is_waking_intuition_stm(m):
+                    waking_intuition_candidates.append(idx)
                 else:
                     active_candidates.append(idx)
 
-            # Rank active candidates by (priority DESC, date DESC), keeping at most max_active
+            # Protect at most 1 dedicated waking_intuition slot (newest wins)
+            waking_intuition_candidates.sort(
+                key=lambda idx: str(memories[idx].get("date", "")),
+                reverse=True,
+            )
+            kept_intuition_indices = waking_intuition_candidates[:1]
+            # Any older waking_intuition items beyond the 1 protected slot compete as normal active candidates
+            active_candidates.extend(waking_intuition_candidates[1:])
+
+            # Rank active operational candidates by (priority DESC, date DESC), keeping at most max_active
             active_candidates.sort(
                 key=lambda idx: (
                     prio_map.get(str(memories[idx].get("priority", "normal")).lower(), 2),
@@ -2701,7 +2998,7 @@ class MemPalaceManager:
             for overflow_idx in active_candidates[eff_max_active:]:
                 archive_indices.add(overflow_idx)
 
-            kept_index_set = set(unresolved_indices) | set(kept_active_indices)
+            kept_index_set = set(unresolved_indices) | set(kept_intuition_indices) | set(kept_active_indices)
             kept_memories = [m for idx, m in enumerate(memories) if idx in kept_index_set]
             to_archive = [m for idx, m in enumerate(memories) if idx in archive_indices]
 
@@ -2715,6 +3012,7 @@ class MemPalaceManager:
                 "kept_count": len(kept_memories),
                 "kept_unresolved_count": len(unresolved_indices),
                 "kept_active_count": len(kept_active_indices),
+                "kept_waking_intuition_count": len(kept_intuition_indices),
                 "archived_count": len(to_archive),
             }
 
@@ -2765,16 +3063,17 @@ class MemPalaceManager:
         if not memories:
             return ""
 
-        # Prioritize: unresolved commitments & critical corrections first, then high priority, then newest
+        # Prioritize: unresolved commitments, critical corrections & waking_intuition first, then high priority, then newest
         prio_map = {"low": 1, "normal": 2, "high": 3, "critical": 4}
         def inclusion_rank(m):
             st = m.get("status") or "active"
             content = m.get("content", "")
             is_unresolved = 1 if st == "unresolved" else 0
             is_correction = 1 if "CRITICAL_CORRECTION" in content else 0
+            is_intuition = 1 if self._is_waking_intuition_stm(m) else 0
             p_val = prio_map.get(str(m.get("priority", "normal")).lower(), 2)
             date_val = str(m.get("date", ""))
-            return (is_unresolved or is_correction, p_val, date_val)
+            return (is_unresolved or is_correction or is_intuition, p_val, date_val)
 
         # Select items by highest inclusion rank
         sorted_candidates = sorted(memories, key=inclusion_rank, reverse=True)
@@ -2782,7 +3081,8 @@ class MemPalaceManager:
         total_chars = 0
         for m in sorted_candidates:
             status_tag = f" [{m.get('status')}]" if m.get('status') and m.get('status') != 'active' else ""
-            header = f"[ID: {m.get('id', 'N/A')}]{status_tag} [Date: {m.get('date', 'N/A')}]\n"
+            slot_tag = " [waking_intuition]" if self._is_waking_intuition_stm(m) else ""
+            header = f"[ID: {m.get('id', 'N/A')}]{status_tag}{slot_tag} [Date: {m.get('date', 'N/A')}]\n"
             content = m.get('content', '')
             full_entry = f"{header}{content}"
             sep_len = 2 if selected else 0
@@ -2801,7 +3101,8 @@ class MemPalaceManager:
         lines = []
         for m in selected:
             status_tag = f" [{m.get('status')}]" if m.get('status') and m.get('status') != 'active' else ""
-            header = f"[ID: {m.get('id', 'N/A')}]{status_tag} [Date: {m.get('date', 'N/A')}]\n"
+            slot_tag = " [waking_intuition]" if self._is_waking_intuition_stm(m) else ""
+            header = f"[ID: {m.get('id', 'N/A')}]{status_tag}{slot_tag} [Date: {m.get('date', 'N/A')}]\n"
             lines.append(f"{header}{m.get('content', '')}")
 
         res = "\n\n".join(lines)
@@ -3063,8 +3364,11 @@ class MemPalaceManager:
             atomic_json_write(os.path.join(self.palace_path, "identity_approvals.json"), records)
         return ref
 
+    # Layer 0 'Aspirations' are stored on disk under the legacy 'core.agent.overarching-goals' key.
+    # Keep 'overarching_goals' as a backward-compatible alias for existing Ed25519-signed approvals/callers.
     _identity_sections = {
         "core_values": "core.agent.core-values",
+        "aspirations": "core.agent.overarching-goals",
         "overarching_goals": "core.agent.overarching-goals",
         "anti_patterns": "core.agent.anti-patterns",
     }
@@ -3273,8 +3577,12 @@ class MemPalaceManager:
             return f"Error: Identity transaction not completed: {exc}"
 
     @memory_state_operation
-    def flush_turn_coactivation(self, is_sleep_cycle: bool = False):
-        """Flushes turn touched drawers into morphological Hebbian layer using canonical IDs."""
+    def flush_turn_coactivation(self, is_sleep_cycle: bool = False, surprise_factor: float = 1.0):
+        """Flushes turn touched drawers into morphological Hebbian layer using canonical IDs.
+
+        Surprise-modulated Hebbian plasticity (`surprise_factor` clamped to `[1.0, max_surprise_factor]`)
+        is gated behind `core.morphological_memory.surprise_plasticity_enabled` (default `false` in v0.4.0).
+        """
         with self._cache_lock:
             touched = list(self._turn_touched)
             self._turn_touched.clear()
@@ -3286,20 +3594,61 @@ class MemPalaceManager:
             return
 
         try:
-            eta = float(self._morpho_settings.get("eta", 1.0))
-            self.morpho_layer.record_coactivation(touched, eta=eta)
+            base_eta = float(self._morpho_settings.get("eta", 1.0))
+            surprise_enabled = bool(self._morpho_settings.get("surprise_plasticity_enabled", False))
+            if surprise_enabled:
+                max_sf = _safe_float(self._morpho_settings.get("max_surprise_factor", 2.5), 2.5, 1.0, 10.0)
+                clamped_sf = _safe_float(surprise_factor, 1.0, 1.0, max_sf)
+                effective_eta = base_eta * clamped_sf
+            else:
+                effective_eta = base_eta
+            self.morpho_layer.record_coactivation(touched, eta=effective_eta)
         except Exception as e:
             logging.warning(f"Morphological layer error during flush_turn_coactivation: {e}")
 
     @memory_state_operation
     def step_temporal_decay(self, elapsed_minutes: Optional[float] = None):
-        """Step intrinsic temporal decay in the morphological graph."""
+        """Step intrinsic temporal decay in the morphological graph and return DecayDeltaSummary."""
         if not self._morpho_enabled or not self.morpho_layer:
-            return
+            return None
         try:
-            self.morpho_layer.apply_decay(elapsed_minutes=elapsed_minutes)
+            return self.morpho_layer.apply_decay(elapsed_minutes=elapsed_minutes)
         except Exception as e:
             logging.warning(f"Morphological layer error during step_temporal_decay: {e}")
+            return None
+
+    def get_last_decay_delta(self):
+        """Returns the latest persisted DecayDeltaSummary (or None)."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return None
+        try:
+            if hasattr(self.morpho_layer, "get_last_decay_delta"):
+                return self.morpho_layer.get_last_decay_delta()
+        except Exception as e:
+            logging.warning(f"Error reading last_decay_delta: {e}")
+        return None
+
+    def mark_decay_delta_observed(self):
+        """Marks the persisted DecayDeltaSummary as observed at wake."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return None
+        try:
+            if hasattr(self.morpho_layer, "mark_decay_delta_observed"):
+                return self.morpho_layer.mark_decay_delta_observed()
+        except Exception as e:
+            logging.warning(f"Error marking decay delta observed: {e}")
+        return None
+
+    def count_open_contradictions(self) -> int:
+        """Counts open dialectical `contradicts` edges in morpho_graph.db (Step 7 ready)."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return 0
+        try:
+            if hasattr(self.morpho_layer, "count_open_contradictions"):
+                return int(self.morpho_layer.count_open_contradictions() or 0)
+        except Exception as e:
+            logging.debug(f"Error counting open contradictions: {e}")
+        return 0
 
     def get_graph_status(self) -> dict:
         """Inspect the morphological associative graph."""
@@ -3310,6 +3659,121 @@ class MemPalaceManager:
         except Exception as e:
             logging.warning(f"Error getting graph status: {e}")
             return {"error": str(e)}
+
+    @memory_state_operation
+    def link_dialectic(
+        self,
+        source_drawer: str,
+        target_drawer: str,
+        relation: str = "contradicts",
+        rationale: str = "",
+        weight: float = 1.0,
+        resolve_contradiction_id: Optional[str] = None,
+        provenance: str = "agent_explicit",
+    ) -> Dict[str, Any]:
+        """Creates an explicit dialectical edge (`contradicts`, `supports`, `reframes`, `supersedes`)."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return {"success": False, "error": "Morphological memory is disabled."}
+        try:
+            res = self.morpho_layer.link_dialectic(
+                source_drawer=source_drawer,
+                target_drawer=target_drawer,
+                relation=relation,
+                rationale=rationale,
+                weight=weight,
+                resolve_contradiction_id=resolve_contradiction_id,
+                provenance=provenance,
+            )
+            self._corpus_revision = self.morpho_layer.get_corpus_revision()
+            return res
+        except Exception as e:
+            logging.warning(f"Error linking dialectical edge: {e}")
+            return {"success": False, "error": str(e)}
+
+    @memory_state_operation
+    def resolve_contradiction(
+        self,
+        source_drawer: str,
+        target_drawer: str,
+        new_status: str = "reframed",
+        resolved_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Marks an open `contradicts` edge as `reframed` or `superseded` while preserving history."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return {"success": False, "error": "Morphological memory is disabled."}
+        try:
+            res = self.morpho_layer.resolve_contradiction(
+                source_drawer=source_drawer,
+                target_drawer=target_drawer,
+                new_status=new_status,
+                resolved_by=resolved_by,
+            )
+            self._corpus_revision = self.morpho_layer.get_corpus_revision()
+            return res
+        except Exception as e:
+            logging.warning(f"Error resolving contradiction: {e}")
+            return {"success": False, "error": str(e)}
+
+    @memory_state_operation
+    def set_drawer_salience(
+        self,
+        drawer_id: str,
+        salience: float,
+        baseline_potential: Optional[float] = None,
+        half_life_multiplier: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Updates node salience, half_life_multiplier, and clamped baseline_potential under homeostatic cap."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return {"success": False, "error": "Morphological memory is disabled."}
+        try:
+            res = self.morpho_layer.set_drawer_salience(
+                drawer_id=drawer_id,
+                salience=salience,
+                baseline_potential=baseline_potential,
+                half_life_multiplier=half_life_multiplier,
+            )
+            self._corpus_revision = self.morpho_layer.get_corpus_revision()
+            return res
+        except Exception as e:
+            logging.warning(f"Error setting drawer salience: {e}")
+            return {"success": False, "error": str(e)}
+
+    def get_graph_tensions(self, limit: int = 10, include_resolved: bool = False) -> Dict[str, Any]:
+        """Read-only inspection of active `contradicts` and `supersedes` clusters."""
+        if not self._morpho_enabled or not self.morpho_layer:
+            return {
+                "schema_version": 0,
+                "open_contradictions_count": 0,
+                "resolved_contradictions_count": 0,
+                "superseded_nodes_count": 0,
+                "dialectical_edge_count": 0,
+                "contradictions": [],
+                "supersessions": [],
+            }
+        try:
+            return self.morpho_layer.get_graph_tensions(limit=limit, include_resolved=include_resolved)
+        except Exception as e:
+            logging.warning(f"Error getting graph tensions: {e}")
+            return {"error": str(e), "contradictions": [], "supersessions": []}
+
+    def get_last_dialectical_diagnostics(self) -> Dict[str, Any]:
+        """Returns read-only copies of recent `superseded_damped` & `contradicts_surfaced` diagnostics."""
+        import copy as _copy
+        mem_trace = getattr(self, "_last_dialectical_trace", None)
+        if isinstance(mem_trace, dict):
+            return _copy.deepcopy(mem_trace)
+        ml = getattr(self, "morpho_layer", None)
+        if ml is not None and hasattr(ml, "get_last_relaxation_trace"):
+            try:
+                rt = ml.get_last_relaxation_trace()
+                return {
+                    "superseded_damped": list(rt.get("superseded_damped") or []),
+                    "contradicts_surfaced": list(rt.get("tensions_surfaced") or []),
+                    "wake_counter_memory": "",
+                }
+            except Exception:
+                pass
+        return {"superseded_damped": [], "contradicts_surfaced": [], "wake_counter_memory": ""}
 
     @memory_state_operation
     def link_setpoint(self, goal_key: str, drawer_ids: list) -> str:
@@ -3346,17 +3810,47 @@ class MemPalaceManager:
             logging.warning(f"Error unlinking setpoint: {e}")
             return False
 
+    @staticmethod
+    def _parse_drawer_datetime(raw: str) -> Optional[datetime.datetime]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt
+        except ValueError:
+            pass
+        if len(text) >= 10:
+            try:
+                dt = datetime.datetime.strptime(text[:10], "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+                return dt
+            except ValueError:
+                pass
+        return None
+
+    @staticmethod
+    def _bound_bridge_excerpt(text: str, max_chars: int = 220) -> str:
+        clean = " ".join(str(text or "").strip().split())
+        if len(clean) <= max_chars:
+            return clean
+        return clean[: max(16, max_chars - 3)].rstrip() + "..."
+
     @memory_state_operation
     def consolidate_semantic_bridges(self, sem_threshold: float = 0.60, top_k: int = 2) -> Dict[str, Any]:
         """
-        WP4.3: Sleep-time sparse cross-session semantic bridge consolidation.
-        Reuses stored ChromaDB embeddings (zero re-embedding cost) and excludes same-session pairs.
+        WP4.3 + Step 08: Sleep-time sparse cross-session semantic bridge consolidation.
+        Reuses stored ChromaDB embeddings (zero re-embedding cost), strictly excludes
+        same-session / same-source pairs, upserts `semantic_bridge` edges into
+        `morpho_graph.db`, and returns structured candidate bridge metadata alongside
+        legacy keys (`status`, `drawers`, `edges_upserted`) for Pre-Beat-3 scoring.
         """
         if not getattr(self, "_morpho_enabled", False) or not getattr(self, "morpho_layer", None):
-            return {"status": "disabled", "edges_upserted": 0}
+            return {"status": "disabled", "edges_upserted": 0, "candidates": [], "candidate_count": 0}
         col = self._get_collection(create=False)
         if not col:
-            return {"status": "no_collection", "edges_upserted": 0}
+            return {"status": "no_collection", "edges_upserted": 0, "candidates": [], "candidate_count": 0}
 
         try:
             import numpy as np
@@ -3365,13 +3859,14 @@ class MemPalaceManager:
             all_ids = []
             all_embs = []
             all_metas = []
+            all_docs = []
             batch_size = 500
             current_offset = 0
             supports_offset = True
             total_items = col.count() if hasattr(col, "count") and callable(col.count) else None
 
             while True:
-                kwargs = {"include": ["embeddings", "metadatas"], "limit": batch_size}
+                kwargs = {"include": ["embeddings", "metadatas", "documents"], "limit": batch_size}
                 if supports_offset and current_offset > 0:
                     kwargs["offset"] = current_offset
                 try:
@@ -3385,10 +3880,14 @@ class MemPalaceManager:
                         b_ids = batch.get("ids") or []
                         b_embs = batch.get("embeddings")
                         b_metas = batch.get("metadatas") or [{}] * len(b_ids)
+                        b_docs = batch.get("documents")
+                        if b_docs is None or len(b_docs) != len(b_ids):
+                            b_docs = [""] * len(b_ids)
                         all_ids.extend(b_ids)
                         if b_embs is not None and len(b_embs) > 0:
                             all_embs.extend(list(b_embs))
                         all_metas.extend(b_metas)
+                        all_docs.extend(list(b_docs))
                         break
                     raise
 
@@ -3397,10 +3896,14 @@ class MemPalaceManager:
                     break
                 b_embs = batch.get("embeddings")
                 b_metas = batch.get("metadatas") or [{}] * len(b_ids)
+                b_docs = batch.get("documents")
+                if b_docs is None or len(b_docs) != len(b_ids):
+                    b_docs = [""] * len(b_ids)
                 all_ids.extend(b_ids)
                 if b_embs is not None and len(b_embs) > 0:
                     all_embs.extend(list(b_embs))
                 all_metas.extend(b_metas)
+                all_docs.extend(list(b_docs))
                 if not supports_offset or len(b_ids) < batch_size:
                     break
                 current_offset += len(b_ids)
@@ -3408,11 +3911,14 @@ class MemPalaceManager:
                     break
 
             if len(all_ids) < 2 or len(all_embs) != len(all_ids):
-                return {"status": "noop", "drawers": len(all_ids), "edges_upserted": 0}
+                return {"status": "noop", "drawers": len(all_ids), "edges_upserted": 0, "candidates": [], "candidate_count": 0}
 
             grouped_vecs: Dict[str, List[np.ndarray]] = {}
             grouped_keys: Dict[str, str] = {}
-            for pid, emb, meta in zip(all_ids, all_embs, all_metas):
+            grouped_meta: Dict[str, Dict[str, Any]] = {}
+            grouped_docs: Dict[str, List[str]] = {}
+
+            for pid, emb, meta, doc in zip(all_ids, all_embs, all_metas, all_docs):
                 if emb is None:
                     continue
                 meta = meta or {}
@@ -3420,19 +3926,35 @@ class MemPalaceManager:
                 if not lid:
                     continue
                 grouped_vecs.setdefault(lid, []).append(np.asarray(emb, dtype=np.float32))
+                if isinstance(doc, str) and doc.strip():
+                    grouped_docs.setdefault(lid, []).append(doc.strip())
                 if lid not in grouped_keys:
                     src_raw = str(meta.get("source_file") or "").strip()
                     src_base = os.path.basename(src_raw) if src_raw else ""
+                    ts_raw = str(
+                        meta.get("authored_at")
+                        or meta.get("filed_at")
+                        or meta.get("timestamp")
+                        or meta.get("created_at")
+                        or meta.get("date")
+                        or ""
+                    ).strip()
+                    day = ts_raw[:10] if len(ts_raw) >= 10 else ""
                     if not src_base or src_base == "agent_thoughts":
-                        ts = str(meta.get("authored_at") or meta.get("filed_at") or meta.get("timestamp") or meta.get("created_at") or "")
-                        day = ts[:10] if ts else ""
                         grouped_keys[lid] = f"{src_base or 'thought'}:{day}" if day else f"__id:{lid}"
                     else:
                         grouped_keys[lid] = src_base
+                    grouped_meta[lid] = {
+                        "wing": str(meta.get("wing") or "default").strip() or "default",
+                        "room": str(meta.get("room") or "general").strip() or "general",
+                        "date": day,
+                        "ts_raw": ts_raw,
+                        "source_file": src_base,
+                    }
 
             logical_ids = list(grouped_vecs.keys())
             if len(logical_ids) < 2:
-                return {"status": "noop", "drawers": len(logical_ids), "edges_upserted": 0}
+                return {"status": "noop", "drawers": len(logical_ids), "edges_upserted": 0, "candidates": [], "candidate_count": 0}
 
             emb_matrix = np.stack([np.mean(grouped_vecs[lid], axis=0) for lid in logical_ids], axis=0)
             group_keys = [grouped_keys[lid] for lid in logical_ids]
@@ -3443,33 +3965,140 @@ class MemPalaceManager:
                 sem_threshold=float(sem_threshold),
                 top_k=int(top_k),
             )
+
+            # Deduplicate undirected pairs and inspect pre-existing Hebbian/bridge topology BEFORE upsert
+            undirected_weights: Dict[Tuple[str, str], float] = {}
+            for u, v, w in edges:
+                if u == v:
+                    continue
+                pair = (u, v) if u < v else (v, u)
+                if w > undirected_weights.get(pair, 0.0):
+                    undirected_weights[pair] = float(w)
+
+            hebbian_pairs: Set[Tuple[str, str]] = set()
+            existing_bridge_weights: Dict[Tuple[str, str], float] = {}
+            if undirected_weights and hasattr(self.morpho_layer, "get_existing_bridge_and_hebbian_state"):
+                try:
+                    hebbian_pairs, existing_bridge_weights = self.morpho_layer.get_existing_bridge_and_hebbian_state(
+                        list(undirected_weights.keys())
+                    )
+                except Exception as hb_err:
+                    logging.debug(f"Pre-upsert bridge/hebbian state lookup skipped: {hb_err}")
+
             upserted = self.morpho_layer.upsert_semantic_bridges(edges)
-            return {"status": "ok", "drawers": len(logical_ids), "edges_upserted": upserted}
+
+            # Compute exact cosine similarity & structured candidate metadata from stored embeddings
+            id_to_idx = {lid: i for i, lid in enumerate(logical_ids)}
+            norms = np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-8
+            norm_matrix = emb_matrix / norms
+
+            candidates: List[Dict[str, Any]] = []
+            for (u, v), weight in sorted(undirected_weights.items()):
+                idx_u = id_to_idx.get(u)
+                idx_v = id_to_idx.get(v)
+                if idx_u is None or idx_v is None:
+                    continue
+                cos_sim = float(np.dot(norm_matrix[idx_u], norm_matrix[idx_v]))
+                cos_sim = max(-1.0, min(1.0, cos_sim))
+                meta_u = grouped_meta.get(u, {})
+                meta_v = grouped_meta.get(v, {})
+                dt_u = self._parse_drawer_datetime(meta_u.get("ts_raw", "") or meta_u.get("date", ""))
+                dt_v = self._parse_drawer_datetime(meta_v.get("ts_raw", "") or meta_v.get("date", ""))
+                if dt_u is not None and dt_v is not None:
+                    age_gap_days = round(abs((dt_u - dt_v).total_seconds()) / 86400.0, 2)
+                else:
+                    age_gap_days = 0.0
+
+                had_hebbian = (u, v) in hebbian_pairs
+                prev_bridge_w = existing_bridge_weights.get((u, v), 0.0)
+                is_new_or_upgraded = (prev_bridge_w <= 0.0) or (weight > prev_bridge_w + 1e-6)
+
+                excerpt_a = self._bound_bridge_excerpt(" ".join(grouped_docs.get(u, [])))
+                excerpt_b = self._bound_bridge_excerpt(" ".join(grouped_docs.get(v, [])))
+
+                candidates.append({
+                    "drawer_a": u,
+                    "drawer_b": v,
+                    "wing_a": meta_u.get("wing", "default"),
+                    "room_a": meta_u.get("room", "general"),
+                    "date_a": meta_u.get("date", ""),
+                    "wing_b": meta_v.get("wing", "default"),
+                    "room_b": meta_v.get("room", "general"),
+                    "date_b": meta_v.get("date", ""),
+                    "cosine_sim": round(cos_sim, 4),
+                    "weight": round(weight, 4),
+                    "had_direct_hebbian_edge": had_hebbian,
+                    "prior_hebbian_edge": had_hebbian,
+                    "is_new_or_upgraded": is_new_or_upgraded,
+                    "age_gap_days": age_gap_days,
+                    "excerpt_a": excerpt_a,
+                    "excerpt_b": excerpt_b,
+                })
+
+            return {
+                "status": "ok",
+                "drawers": len(logical_ids),
+                "edges_upserted": upserted,
+                "candidates": candidates,
+                "candidate_count": len(candidates),
+            }
         except Exception as e:
             logging.warning(f"Morphological semantic bridge consolidation warning: {e}")
-            return {"status": "error", "error": str(e), "edges_upserted": 0}
+            return {"status": "error", "error": str(e), "edges_upserted": 0, "candidates": [], "candidate_count": 0}
 
     @memory_state_operation
-    def prime_for_input(self, user_text: str, exclude_drawer_ids: Optional[Set[str]] = None) -> str:
+    def prime_for_input_with_trace(
+        self,
+        user_text: str,
+        exclude_drawer_ids: Optional[Set[str]] = None,
+        *,
+        near_miss_limit: Optional[int] = None,
+        preview_max_chars: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
         """
-        WP5: KV-cache-safe Perturbation-Driven Prospective Priming for real user input.
-        Silence-by-default: skips touch_drawers so silent probes never pollute co-activation.
+        WP5 + Step 6: KV-cache-safe Perturbation-Driven Prospective Priming returning
+        `(hint_text, trace_dict)`. Silence-by-default: skips `touch_drawers()` completely.
         """
         morpho_cfg = getattr(self, "_morpho_settings", None) or {}
+        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.45), 0.45, 0.0, 1.0)
+        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.35), 0.35, 0.0, 1.0)
+        morpho_min_pot = _safe_float(morpho_cfg.get("priming_morpho_min_potential", 0.32), 0.32, 0.0, 1.0)
+        default_trace = {
+            "fired": False,
+            "silence_reason": "disabled",
+            "thresholds": {
+                "sim_gate_strong": round(sim_strong, 4),
+                "sim_gate_corroborated": round(sim_corr, 4),
+                "morpho_potential_gate": round(morpho_min_pot, 4),
+            },
+            "fired_drawers": [],
+            "near_misses": [],
+        }
         if (
             not getattr(self, "_morpho_enabled", False)
             or not getattr(self, "morpho_layer", None)
             or not bool(morpho_cfg.get("perturbation_priming", True))
         ):
-            return ""
+            self._last_priming_trace = default_trace
+            return "", default_trace
 
         try:
-            from core.morphological_layer import prime_for_input as _morpho_prime_for_input
+            from core.morphological_layer import prime_for_input_with_trace as _morpho_prime_trace
 
-            sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.45), 0.45, 0.0, 1.0)
-            sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.35), 0.35, 0.0, 1.0)
-            morpho_min_pot = _safe_float(morpho_cfg.get("priming_morpho_min_potential", 0.32), 0.32, 0.0, 1.0)
             max_chars = _safe_int(morpho_cfg.get("priming_max_chars", 750), 750, 80, 4000)
+            eff_nm_limit = 3
+            eff_preview_max = 100
+            try:
+                settings = SettingsManager(agent_id=self.agent_id)
+                p_cfg = settings.get_perception_settings()
+                eff_nm_limit = int(p_cfg.get("near_miss_limit", 3))
+                eff_preview_max = int(p_cfg.get("preview_max_chars", 100))
+            except Exception:
+                pass
+            if near_miss_limit is not None:
+                eff_nm_limit = max(0, int(near_miss_limit))
+            if preview_max_chars is not None:
+                eff_preview_max = max(20, int(preview_max_chars))
 
             def _dense_search(q_text: str, k: int) -> List[Dict[str, Any]]:
                 col = self._get_collection(create=False)
@@ -3542,7 +4171,7 @@ class MemPalaceManager:
             def _morpho_relax(seeds: List[str], k: int) -> List[Tuple[str, float]]:
                 return self.morpho_layer.relax_setpoint(seeds, top_k=k, min_potential=morpho_min_pot)
 
-            return _morpho_prime_for_input(
+            hint, trace = _morpho_prime_trace(
                 user_text,
                 dense_search_fn=_dense_search,
                 bm25_search_fn=_bm25_search,
@@ -3553,7 +4182,259 @@ class MemPalaceManager:
                 morpho_potential_gate=morpho_min_pot,
                 max_chars=max_chars,
                 exclude_drawer_ids=list(exclude_drawer_ids) if exclude_drawer_ids else None,
+                near_miss_limit=eff_nm_limit,
+                preview_max_chars=eff_preview_max,
             )
+            self._last_priming_trace = trace
+            return hint, trace
         except Exception as e:
             logging.debug(f"Perturbation priming skipped: {e}")
-            return ""
+            err_trace = dict(default_trace)
+            err_trace["silence_reason"] = f"error:{type(e).__name__}"
+            self._last_priming_trace = err_trace
+            return "", err_trace
+
+    @memory_state_operation
+    def prime_for_input(self, user_text: str, exclude_drawer_ids: Optional[Set[str]] = None) -> str:
+        """
+        WP5: KV-cache-safe Perturbation-Driven Prospective Priming for real user input.
+        Silence-by-default: skips touch_drawers so silent probes never pollute co-activation.
+        """
+        hint, _ = self.prime_for_input_with_trace(
+            user_text,
+            exclude_drawer_ids=exclude_drawer_ids,
+        )
+        return hint
+
+    def get_fts_index_health(self) -> Dict[str, Any]:
+        """Read-only FTS5 vs ChromaDB index parity check (zero writes, zero touch_drawers)."""
+        fts_idx = getattr(self, "fts_index", None)
+        fts_avail = bool(fts_idx is not None and getattr(fts_idx, "available", False))
+        fts_count = 0
+        chroma_count = 0
+        if fts_avail:
+            try:
+                fts_count = int(fts_idx.count() or 0)
+            except Exception:
+                fts_count = 0
+        try:
+            col = self._get_collection(create=False)
+            if col is not None and hasattr(col, "count") and callable(col.count):
+                chroma_count = int(col.count() or 0)
+        except Exception:
+            chroma_count = 0
+        return {
+            "fts_available": fts_avail,
+            "fts_count": fts_count,
+            "chroma_count": chroma_count,
+        }
+
+    def get_last_perception_diagnostics(self) -> Dict[str, Any]:
+        """Returns read-only copies of the last in-memory priming & prospective traces (zero touch_drawers)."""
+        import copy as _copy
+        morpho_cfg = getattr(self, "_morpho_settings", None) or {}
+        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.45), 0.45, 0.0, 1.0)
+        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.35), 0.35, 0.0, 1.0)
+        morpho_min_pot = _safe_float(morpho_cfg.get("priming_morpho_min_potential", 0.32), 0.32, 0.0, 1.0)
+        priming = getattr(self, "_last_priming_trace", None)
+        if not isinstance(priming, dict):
+            priming = {
+                "fired": False,
+                "silence_reason": "not_evaluated",
+                "thresholds": {
+                    "sim_gate_strong": round(sim_strong, 4),
+                    "sim_gate_corroborated": round(sim_corr, 4),
+                    "morpho_potential_gate": round(morpho_min_pot, 4),
+                },
+                "fired_drawers": [],
+                "near_misses": [],
+            }
+        prospective = getattr(self, "_last_prospective_trace", None)
+        if not isinstance(prospective, dict):
+            prospective = {
+                "active_setpoints": [],
+                "min_potential": round(
+                    _safe_float(morpho_cfg.get("prospective_min_potential", 0.25), 0.25, 0.0, 1.0), 4
+                ),
+                "top_candidates": [],
+            }
+        return {
+            "priming_gate": _copy.deepcopy(priming),
+            "prospective_attractors": _copy.deepcopy(prospective),
+            "dialectical_memory": self.get_last_dialectical_diagnostics(),
+            "fts_status": self.get_fts_index_health(),
+        }
+
+    def get_identity_history(
+        self,
+        target_section: Optional[str] = None,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Read-only paginated genealogy of `identity_evolution.json` under `state_barrier`.
+
+        Never mutates files, `corpus_revision`, or Hebbian weights.
+        """
+        eff_limit = max(1, min(50, int(limit or 10)))
+        eff_offset = max(0, int(offset or 0))
+        norm_section = None
+        if target_section and str(target_section).strip():
+            raw_sec = str(target_section).strip().lower()
+            alias_map = {
+                "overarching_goals": "aspirations",
+                "overarching-goals": "aspirations",
+                "core-values": "core_values",
+                "anti-patterns": "anti_patterns",
+            }
+            norm_section = alias_map.get(raw_sec, raw_sec)
+
+        from core.state_barrier import state_barrier
+        with state_barrier(self.palace_path):
+            history_path = os.path.join(self.palace_path, "identity_evolution.json")
+            if not os.path.exists(history_path):
+                legacy_path = os.path.join(self.palace_path, "identity_evolution_log.json")
+                history_path = legacy_path if os.path.exists(legacy_path) else history_path
+            records: List[Dict[str, Any]] = []
+            if os.path.exists(history_path):
+                with open(history_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, list):
+                    records = [r for r in loaded if isinstance(r, dict)]
+
+        filtered: List[Dict[str, Any]] = []
+        for idx, rec in enumerate(records):
+            sec_raw = str(rec.get("target_section") or "").strip().lower()
+            sec_canon = {
+                "overarching_goals": "aspirations",
+                "overarching-goals": "aspirations",
+                "core-values": "core_values",
+                "anti-patterns": "anti_patterns",
+            }.get(sec_raw, sec_raw)
+            if norm_section and sec_canon != norm_section:
+                continue
+            before = rec.get("before_items") if isinstance(rec.get("before_items"), list) else []
+            after = rec.get("after_items") if isinstance(rec.get("after_items"), list) else []
+            added = [item for item in after if item not in before]
+            removed = [item for item in before if item not in after]
+            filtered.append({
+                "index": idx,
+                "timestamp": rec.get("timestamp", ""),
+                "target_section": rec.get("target_section", ""),
+                "delta_type": rec.get("delta_type", ""),
+                "content": rec.get("content", ""),
+                "rationale": rec.get("rationale", ""),
+                "authority": rec.get("authority", ""),
+                "approval_ref": rec.get("approval_ref", ""),
+                "added_items": added,
+                "removed_items": removed,
+            })
+
+        total = len(filtered)
+        page = filtered[eff_offset: eff_offset + eff_limit]
+        return {
+            "target_section": target_section,
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < total,
+            "entries": page,
+        }
+
+    def get_mirror_history(
+        self,
+        perspective: str,
+        limit: int = 15,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Read-only paginated genealogy of `mirrors.json` `<perspective>.history` under `state_barrier`.
+
+        Never mutates `mirrors.json`, `corpus_revision`, or Hebbian weights.
+        """
+        eff_limit = max(1, min(50, int(limit or 15)))
+        eff_offset = max(0, int(offset or 0))
+        query_p = str(perspective or "").strip()
+        if not query_p:
+            return {"found": False, "error": "perspective is required."}
+
+        from core.state_barrier import state_barrier
+        with state_barrier(self.palace_path):
+            mirrors = self._load_mirrors()
+
+        matched_key = None
+        if query_p in mirrors:
+            matched_key = query_p
+        else:
+            q_low = query_p.lower()
+            for k in mirrors.keys():
+                if isinstance(k, str) and k.strip().lower() == q_low:
+                    matched_key = k
+                    break
+
+        if matched_key is None or not isinstance(mirrors.get(matched_key), dict):
+            return {
+                "found": False,
+                "perspective": query_p,
+                "available_perspectives": sorted(str(k) for k in mirrors.keys()),
+                "total": 0,
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "has_more": False,
+                "entries": [],
+            }
+
+        entry = mirrors[matched_key]
+        raw_hist = entry.get("history") if isinstance(entry.get("history"), list) else []
+        formatted_all: List[Dict[str, Any]] = []
+        prev_snap: Optional[Dict[str, Any]] = None
+        for idx, snap in enumerate(raw_hist):
+            if not isinstance(snap, dict):
+                continue
+            item = {
+                "index": idx,
+                "date": snap.get("date", ""),
+                "subjective_view": snap.get("view", snap.get("subjective_view", "")),
+                "perspective_cone": snap.get("perspective_cone", ""),
+                "provenance": snap.get("provenance", "inferred"),
+                "confidence": snap.get("confidence", 1.0),
+                "evidence_refs": list(snap.get("evidence_refs", []) or []),
+                "contradicted_by": list(snap.get("contradicted_by", []) or []),
+            }
+            if prev_snap is not None:
+                changes = []
+                if item["subjective_view"] != prev_snap["subjective_view"]:
+                    changes.append("subjective_view")
+                if item["perspective_cone"] != prev_snap["perspective_cone"]:
+                    changes.append("perspective_cone")
+                if item["confidence"] != prev_snap["confidence"]:
+                    changes.append(f"confidence:{prev_snap['confidence']}->{item['confidence']}")
+                if item["provenance"] != prev_snap["provenance"]:
+                    changes.append(f"provenance:{prev_snap['provenance']}->{item['provenance']}")
+                if item["contradicted_by"] != prev_snap["contradicted_by"]:
+                    changes.append("contradicted_by")
+                if changes:
+                    item["changes_from_previous"] = changes
+            formatted_all.append(item)
+            prev_snap = item
+
+        total = len(formatted_all)
+        page = formatted_all[eff_offset: eff_offset + eff_limit]
+        return {
+            "found": True,
+            "perspective": matched_key,
+            "sphere_level": entry.get("sphere_level", 2),
+            "entity_type": entry.get("entity_type", "person"),
+            "current": {
+                "updated_at": entry.get("updated_at", entry.get("last_updated", "")),
+                "subjective_view": entry.get("subjective_view", entry.get("current_view", "")),
+                "perspective_cone": entry.get("perspective_cone", ""),
+                "provenance": entry.get("provenance", "inferred"),
+                "confidence": entry.get("confidence", 1.0),
+                "evidence_refs": list(entry.get("evidence_refs", []) or []),
+                "contradicted_by": list(entry.get("contradicted_by", []) or []),
+            },
+            "total": total,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < total,
+            "entries": page,
+        }

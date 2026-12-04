@@ -40,17 +40,28 @@ DISALLOWED_SENSITIVE_HOME_ENTRIES = (
     ".var",
 )
 
+SNAPSHOT_MANIFEST_VERSION = 4
+PENDING_WAKING_NOTIFICATIONS_FILE = "pending_system_notifications.json"
+
+_SQLITE_DB_PATTERN = re.compile(r"\.(?:db|sqlite\d*)$", re.IGNORECASE)
+
 EXCLUDED_DIR_NAMES = {
     "node_modules", "puppeteer_cache", ".wwebjs_cache", "__pycache__",
     "browser_data", "audio_cache", "generated_media", "media", "web_cache",
     "whatsapp_data", "whatsapp_bridge"
 }
+EXCLUDED_ENGRAM_DIR_NAMES = {"__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".git"}
 EXCLUDED_FILE_NAMES = {
     "SingletonLock", "SingletonCookie", "SingletonSocket",
     "daemon.pid", "daemon.port", ".last_engine_update",
     "chat_history.db", "session_cache.json", "somatic_state.json"
 }
-EXCLUDED_FILE_SUFFIXES = {".db-wal", ".db-shm", ".sqlite3-wal", ".sqlite3-shm"}
+EXCLUDED_FILE_SUFFIXES = {
+    ".db-wal", ".db-shm", ".db-journal",
+    ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+    ".pyc", ".pyo",
+}
 EXCLUDED_EXTERNAL_DIR_NAMES = {
     "node_modules", "puppeteer_cache", ".wwebjs_cache", "__pycache__",
     ".git", ".venv", "venv", ".cache", "audio_cache", "generated_media",
@@ -593,6 +604,513 @@ class BackupTaskManager:
             return list(self._tasks.values())
 
 
+def _is_sqlite_db_file(filename: str) -> bool:
+    """Returns True for any SQLite database filename (*.db, *.sqlite, *.sqlite3, etc.)."""
+    if not filename:
+        return False
+    low = filename.lower()
+    if any(low.endswith(sfx) for sfx in EXCLUDED_FILE_SUFFIXES):
+        return False
+    return bool(_SQLITE_DB_PATTERN.search(low))
+
+
+def _should_exclude_dir(dir_name: str, rel_parent: str) -> bool:
+    """Returns True if `dir_name` under `rel_parent` must be pruned from .oaa backups."""
+    if dir_name in EXCLUDED_DIR_NAMES:
+        return True
+    if dir_name.startswith((".staging_", ".rollback_")):
+        return True
+    norm_parent = rel_parent.replace(os.sep, "/").strip("/")
+    if norm_parent == "engrams" or norm_parent.startswith("engrams/"):
+        if dir_name in EXCLUDED_ENGRAM_DIR_NAMES:
+            return True
+    return False
+
+
+def _compute_engram_dir_digest(engram_dir: str) -> str:
+    """Computes a deterministic SHA-256 digest over an Engram directory's packable files."""
+    hasher = hashlib.sha256()
+    abs_root = os.path.abspath(engram_dir)
+    if not os.path.isdir(abs_root):
+        return ""
+    rel_files: List[Tuple[str, str]] = []
+    for root, dirs, files in os.walk(abs_root, followlinks=False):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in EXCLUDED_ENGRAM_DIR_NAMES and not d.startswith((".staging_", ".rollback_"))
+        )
+        for fname in sorted(files):
+            if fname == ".DS_Store" or fname.endswith((".pyc", ".pyo")):
+                continue
+            full_p = os.path.join(root, fname)
+            if os.path.islink(full_p) or not os.path.isfile(full_p):
+                continue
+            rel = os.path.relpath(full_p, abs_root).replace(os.sep, "/")
+            rel_files.append((rel, full_p))
+    rel_files.sort(key=lambda item: item[0])
+    for rel, full_p in rel_files:
+        f_hasher = hashlib.sha256()
+        with open(full_p, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                f_hasher.update(chunk)
+        hasher.update(f"{f_hasher.hexdigest()}  {rel}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def _collect_bundled_tier2_engrams(
+    agent_dir: str,
+    file_hashes: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Collects structured metadata for bundled Tier 2 Engrams inside `<agent_dir>/engrams/`."""
+    engrams_root = os.path.join(agent_dir, "engrams")
+    if not os.path.isdir(engrams_root):
+        return []
+    from core.oap_archive import validate_manifest_dict
+
+    bundled: List[Dict[str, Any]] = []
+    for entry in sorted(os.scandir(engrams_root), key=lambda e: e.name):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        if _should_exclude_dir(entry.name, "engrams"):
+            continue
+        manifest_path = os.path.join(entry.path, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            continue
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cannot bundle Tier 2 Engram '{entry.name}': corrupt manifest.json ({exc})"
+            ) from exc
+        ok, errs = validate_manifest_dict(manifest)
+        if not ok:
+            raise RuntimeError(
+                f"Cannot bundle Tier 2 Engram '{entry.name}': invalid manifest.json ({'; '.join(errs)})"
+            )
+        if manifest["engram_id"] != entry.name:
+            raise RuntimeError(
+                f"Cannot bundle Tier 2 Engram '{entry.name}': directory name does not match "
+                f"manifest engram_id '{manifest['engram_id']}'"
+            )
+        pillars_dict = manifest.get("pillars") or {}
+        active_pillars = sorted(p for p, eps in pillars_dict.items() if eps)
+        bundled.append({
+            "engram_id": manifest["engram_id"],
+            "version": str(manifest.get("version", "")),
+            "trust_tier": str(manifest.get("trust_tier", "agent_private")),
+            "pillars": active_pillars,
+            "required_capabilities": list(manifest.get("required_capabilities", [])),
+            "manifest_sha256": file_hashes.get(f"engrams/{entry.name}/manifest.json", ""),
+        })
+    return bundled
+
+
+def _collect_required_tier1_engrams(
+    agent_id: str,
+    agent_dir: str,
+    bundled_tier2_ids: Optional[set] = None,
+) -> List[Dict[str, Any]]:
+    """Queries EngramManager for active Tier 1 dependencies opted into by `agent_id`."""
+    from core.engram_manager import EngramManager
+    from core.runtime_governance import EngramTier
+
+    bundled_ids = bundled_tier2_ids or set()
+    state_path = os.path.join(agent_dir, "engrams", "engram_state.json")
+    tier1_opt_in: List[str] = []
+    disabled: set = set()
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as sf:
+                state_data = json.load(sf)
+            if isinstance(state_data, dict):
+                tier1_opt_in = [str(x) for x in state_data.get("tier1_opt_in", []) if isinstance(x, str)]
+                disabled = {str(x) for x in state_data.get("disabled_engrams", []) if isinstance(x, str)}
+        except Exception:
+            pass
+
+    if not tier1_opt_in:
+        return []
+
+    em = EngramManager(auto_reap=False)
+    t1_map = em.discover_tier(EngramTier.HOST_SHARED)
+    required: List[Dict[str, Any]] = []
+    for eid in sorted(set(tier1_opt_in)):
+        if eid in disabled or eid in bundled_ids:
+            continue
+        t1_entry = t1_map.get(eid)
+        if t1_entry is None:
+            continue
+        t1_path, t1_manifest = t1_entry
+        required.append({
+            "engram_id": eid,
+            "version": str(t1_manifest.get("version", "")),
+            "tier": 1,
+            "sha256": _compute_engram_dir_digest(t1_path),
+        })
+    return required
+
+
+def _evaluate_tier1_dependencies(
+    required_engrams: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Checks Manifest v4 `required_engrams` against local Tier 1 packages without mutating Tier 1."""
+    if not required_engrams:
+        return []
+    from core.engram_manager import EngramManager
+    from core.runtime_governance import EngramTier
+
+    em = EngramManager(auto_reap=False)
+    local_t1 = em.discover_tier(EngramTier.HOST_SHARED)
+    warnings: List[Dict[str, Any]] = []
+
+    for req in required_engrams:
+        if not isinstance(req, dict):
+            continue
+        eid = str(req.get("engram_id", "")).strip()
+        if not eid:
+            continue
+        req_ver = str(req.get("version", "")).strip()
+        req_sha = str(req.get("sha256", "")).strip()
+
+        local_entry = local_t1.get(eid)
+        if local_entry is None:
+            warnings.append({
+                "engram_id": eid,
+                "required_version": req_ver,
+                "installed_version": None,
+                "tier": 1,
+                "status": "missing",
+                "message": (
+                    f"Required Tier 1 Engram '{eid}' (v{req_ver or '?'}) is not installed in host packages/."
+                ),
+            })
+            continue
+
+        local_path, local_manifest = local_entry
+        inst_ver = str(local_manifest.get("version", "")).strip()
+        if req_ver and inst_ver != req_ver:
+            warnings.append({
+                "engram_id": eid,
+                "required_version": req_ver,
+                "installed_version": inst_ver,
+                "tier": 1,
+                "status": "version_mismatch",
+                "message": (
+                    f"Tier 1 Engram '{eid}' version mismatch: snapshot requires v{req_ver}, "
+                    f"host has v{inst_ver}."
+                ),
+            })
+        elif req_sha:
+            local_sha = _compute_engram_dir_digest(local_path)
+            if local_sha and local_sha != req_sha:
+                warnings.append({
+                    "engram_id": eid,
+                    "required_version": req_ver,
+                    "installed_version": inst_ver,
+                    "tier": 1,
+                    "status": "checksum_mismatch",
+                    "message": (
+                        f"Tier 1 Engram '{eid}' (v{inst_ver}) content hash differs from snapshot."
+                    ),
+                })
+
+    return warnings
+
+
+def build_restore_waking_notification(restore_warnings: List[Dict[str, Any]]) -> str:
+    """Formats a concise 1-line waking `[SYSTEM_NOTIFICATION]` listing offline/mismatched Tier 1 Engrams."""
+    if not restore_warnings:
+        return ""
+    parts = []
+    for w in restore_warnings:
+        eid = w.get("engram_id", "unknown")
+        status = w.get("status", "missing")
+        req_ver = w.get("required_version") or "?"
+        inst_ver = w.get("installed_version")
+        if status == "missing":
+            parts.append(f"{eid} (v{req_ver} missing)")
+        elif status == "version_mismatch":
+            parts.append(f"{eid} (v{req_ver} required, v{inst_ver or '?'} installed)")
+        else:
+            parts.append(f"{eid} ({status})")
+    summary = ", ".join(parts)
+    return (
+        f"[SYSTEM_NOTIFICATION] Restored from backup; offline/mismatched Tier 1 Engrams unavailable: "
+        f"{summary}. Do not assume these capabilities are active until reinstalled."
+    )
+
+
+def enqueue_pending_system_notification(
+    agent_id: str,
+    message: str,
+    *,
+    notification_type: str = "system_notification",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Atomically appends a waking `[SYSTEM_NOTIFICATION]` to `pending_system_notifications.json`."""
+    if not agent_id or not isinstance(message, str) or not message.strip():
+        return False
+    try:
+        from core.state_barrier import state_barrier
+        agent_dir = paths.get_agent_data_dir(agent_id)
+        os.makedirs(agent_dir, exist_ok=True)
+        notif_path = os.path.join(agent_dir, PENDING_WAKING_NOTIFICATIONS_FILE)
+        entry: Dict[str, Any] = {
+            "type": str(notification_type or "system_notification"),
+            "created_at": datetime.now().isoformat(),
+            "message": message.strip(),
+        }
+        if isinstance(metadata, dict) and metadata:
+            entry["diagnostics"] = dict(metadata)
+        with state_barrier(agent_dir):
+            existing_items: List[Any] = []
+            if os.path.isfile(notif_path):
+                try:
+                    with open(notif_path, "r", encoding="utf-8") as nf:
+                        raw = json.load(nf)
+                    if isinstance(raw, dict) and isinstance(raw.get("notifications"), list):
+                        existing_items = list(raw["notifications"])
+                except Exception:
+                    existing_items = []
+            existing_items.append(entry)
+            payload = {
+                "version": 1,
+                "notifications": existing_items,
+            }
+            atomic_json_write(notif_path, payload)
+        return True
+    except Exception as exc:
+        logging.debug(f"BackupManager: Failed enqueueing pending notification for '{agent_id}': {exc}")
+        return False
+
+
+def consume_pending_system_notifications(agent_id: str) -> List[str]:
+    """Reads and clears any queued waking `[SYSTEM_NOTIFICATION]` messages for `agent_id`."""
+    if not agent_id:
+        return []
+    try:
+        from core.state_barrier import state_barrier
+        agent_dir = paths.get_agent_data_dir(agent_id)
+        notif_path = os.path.join(agent_dir, PENDING_WAKING_NOTIFICATIONS_FILE)
+        if not os.path.isfile(notif_path):
+            return []
+        with state_barrier(agent_dir):
+            if not os.path.isfile(notif_path):
+                return []
+            with open(notif_path, "r", encoding="utf-8") as nf:
+                payload = json.load(nf)
+            try:
+                os.remove(notif_path)
+            except OSError:
+                pass
+        items = payload.get("notifications", []) if isinstance(payload, dict) else []
+        messages: List[str] = []
+        for entry in items:
+            if isinstance(entry, dict) and isinstance(entry.get("message"), str) and entry["message"].strip():
+                messages.append(entry["message"].strip())
+            elif isinstance(entry, str) and entry.strip():
+                messages.append(entry.strip())
+        return messages
+    except Exception as exc:
+        logging.debug(f"BackupManager: Failed consuming pending notifications for '{agent_id}': {exc}")
+        return []
+
+
+def _verify_staged_tier2_engrams(
+    actual_root: str,
+    manifest_data: Optional[Dict[str, Any]],
+    restored_settings: Optional[Dict[str, Any]],
+) -> Tuple[bool, str, int]:
+    """Fail-closed canary verification of bundled Tier 2 Engrams inside a staged restore directory.
+
+    Validates:
+      - `bundled_tier2_engrams` presence, version, and `manifest_sha256` parity
+      - Every subdirectory under `engrams/` has a valid `manifest.json` v1 matching its directory name
+      - No symlinks inside `engrams/`
+      - No shadowing of `system_protected: true` Tier 0 Engrams
+      - Internal `CHECKSUMS.sha256` verification when present
+      - `RuntimeGovernanceGuard.validate_capabilities()` against the agent's capability ceiling
+      - Isolated entrypoint/preset smoke validation (`_smoke_validate_engram_dir`, zero sys.modules leak)
+    """
+    from core.engram_manager import EngramManager, _smoke_validate_engram_dir
+    from core.oap_archive import (
+        compute_file_sha256,
+        parse_checksums,
+        validate_manifest_dict,
+    )
+    from core.runtime_governance import EngramTier, RuntimeGovernanceGuard
+
+    engrams_root = os.path.join(actual_root, "engrams")
+    declared_bundled = []
+    if isinstance(manifest_data, dict):
+        raw_bundled = manifest_data.get("bundled_tier2_engrams")
+        if raw_bundled is not None:
+            if not isinstance(raw_bundled, list):
+                return False, "Invalid bundled_tier2_engrams field in _snapshot_manifest.json", 0
+            declared_bundled = raw_bundled
+
+    if not os.path.isdir(engrams_root):
+        if declared_bundled:
+            missing_ids = [str(b.get("engram_id", "?")) for b in declared_bundled if isinstance(b, dict)]
+            return False, f"Bundled Tier 2 Engrams missing from archive: {', '.join(missing_ids)}", 0
+        return True, "", 0
+
+    em = EngramManager(auto_reap=False)
+    t0_map = em.discover_tier(EngramTier.SYSTEM)
+    governance = RuntimeGovernanceGuard()
+    agent_uid = ""
+    if isinstance(restored_settings, dict):
+        agent_uid = str(restored_settings.get("core", {}).get("agent", {}).get("uid", "") or "")
+    agent_ref = agent_uid or (
+        str(manifest_data.get("agent_id", "restored_agent"))
+        if isinstance(manifest_data, dict)
+        else "restored_agent"
+    )
+
+    discovered_dirs: Dict[str, str] = {}
+    for entry in sorted(os.scandir(engrams_root), key=lambda e: e.name):
+        if entry.is_symlink():
+            return False, f"Symlink not allowed inside bundled Tier 2 engrams/: {entry.name}", 0
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        if entry.name.startswith((".staging_", ".rollback_")) or entry.name in EXCLUDED_ENGRAM_DIR_NAMES:
+            return False, f"Disallowed staging/cache directory inside bundled Tier 2 engrams/: {entry.name}", 0
+        discovered_dirs[entry.name] = entry.path
+
+    # Verify every declared bundled Tier 2 Engram exists
+    declared_by_id: Dict[str, Dict[str, Any]] = {}
+    for b in declared_bundled:
+        if not isinstance(b, dict) or not b.get("engram_id"):
+            return False, "Malformed bundled_tier2_engrams entry in _snapshot_manifest.json", 0
+        eid = str(b["engram_id"])
+        declared_by_id[eid] = b
+        if eid not in discovered_dirs:
+            return False, f"Bundled Tier 2 Engram '{eid}' declared in manifest is missing from engrams/", 0
+
+    verified_count = 0
+    for eid, eng_path in sorted(discovered_dirs.items()):
+        # Ensure no symlinks anywhere under the Tier 2 Engram directory
+        for root, dirs, files in os.walk(eng_path, followlinks=False):
+            for d in dirs:
+                if os.path.islink(os.path.join(root, d)):
+                    return False, f"Symlink directory forbidden inside Tier 2 Engram '{eid}': {d}", verified_count
+            for f in files:
+                if os.path.islink(os.path.join(root, f)):
+                    return False, f"Symlink file forbidden inside Tier 2 Engram '{eid}': {f}", verified_count
+
+        manifest_path = os.path.join(eng_path, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            return False, f"Bundled Tier 2 Engram '{eid}' is missing manifest.json", verified_count
+
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                eng_manifest = json.load(mf)
+        except Exception as exc:
+            return False, f"Bundled Tier 2 Engram '{eid}' has corrupt manifest.json: {exc}", verified_count
+
+        ok_m, m_errs = validate_manifest_dict(eng_manifest)
+        if not ok_m:
+            return (
+                False,
+                f"Bundled Tier 2 Engram '{eid}' failed manifest.json v1 validation: {'; '.join(m_errs)}",
+                verified_count,
+            )
+
+        if eng_manifest["engram_id"] != eid:
+            return (
+                False,
+                f"Bundled Tier 2 Engram directory '{eid}' does not match manifest engram_id "
+                f"'{eng_manifest['engram_id']}'",
+                verified_count,
+            )
+
+        # Reject shadowing system_protected Tier 0 Engrams
+        if eid in t0_map and bool(t0_map[eid][1].get("system_protected", False)):
+            return (
+                False,
+                f"Bundled Tier 2 Engram '{eid}' attempts to shadow system_protected Tier 0 Engram",
+                verified_count,
+            )
+
+        # Verify metadata matches bundled_tier2_engrams when declared
+        if eid in declared_by_id:
+            decl = declared_by_id[eid]
+            if decl.get("version") and str(eng_manifest.get("version")) != str(decl.get("version")):
+                return (
+                    False,
+                    f"Bundled Tier 2 Engram '{eid}' version mismatch "
+                    f"(manifest={eng_manifest.get('version')}, snapshot={decl.get('version')})",
+                    verified_count,
+                )
+            if decl.get("manifest_sha256"):
+                actual_m_sha = compute_file_sha256(manifest_path)
+                if actual_m_sha != decl["manifest_sha256"]:
+                    return (
+                        False,
+                        f"Bundled Tier 2 Engram '{eid}' manifest.json SHA-256 mismatch",
+                        verified_count,
+                    )
+
+        # Verify internal CHECKSUMS.sha256 if present
+        checksums_path = os.path.join(eng_path, "CHECKSUMS.sha256")
+        if os.path.isfile(checksums_path):
+            try:
+                with open(checksums_path, "r", encoding="utf-8") as cf:
+                    expected_cs = parse_checksums(cf.read())
+                for rel_p, exp_sha in expected_cs.items():
+                    target_f = os.path.realpath(os.path.join(eng_path, *rel_p.split("/")))
+                    if not target_f.startswith(os.path.realpath(eng_path) + os.sep) or not os.path.isfile(target_f):
+                        return (
+                            False,
+                            f"Tier 2 Engram '{eid}' missing file listed in CHECKSUMS.sha256: {rel_p}",
+                            verified_count,
+                        )
+                    if compute_file_sha256(target_f) != exp_sha:
+                        return (
+                            False,
+                            f"Tier 2 Engram '{eid}' CHECKSUMS.sha256 mismatch for '{rel_p}'",
+                            verified_count,
+                        )
+            except Exception as cs_exc:
+                return (
+                    False,
+                    f"Tier 2 Engram '{eid}' failed CHECKSUMS.sha256 verification: {cs_exc}",
+                    verified_count,
+                )
+
+        # Validate declared capabilities against RuntimeGovernanceGuard
+        cap_res = governance.validate_capabilities(
+            agent_ref,
+            eng_manifest.get("required_capabilities", []),
+            settings_manager=restored_settings,
+            tier=EngramTier.AGENT_PRIVATE,
+        )
+        if not cap_res.allowed:
+            return (
+                False,
+                f"Bundled Tier 2 Engram '{eid}' violates capability policy: {cap_res.reason}",
+                verified_count,
+            )
+
+        # Canary smoke-validate entrypoints / preset JSON in throwaway namespace
+        try:
+            _smoke_validate_engram_dir(eng_path, eng_manifest)
+        except Exception as smoke_exc:
+            return (
+                False,
+                f"Bundled Tier 2 Engram '{eid}' failed canary validation: {smoke_exc}",
+                verified_count,
+            )
+
+        verified_count += 1
+
+    return True, "", verified_count
+
+
 def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
                         progress_callback=None, cancel_event=None):
     """Capture coherent participating state under barrier; archive outside it."""
@@ -605,8 +1123,9 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
         os.makedirs(stage)
         with state_barrier(source):
             for directory, dirs, files in os.walk(source):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIR_NAMES]
                 relative = os.path.relpath(directory, source)
+                rel_norm = "" if relative == "." else relative
+                dirs[:] = [d for d in dirs if not _should_exclude_dir(d, rel_norm)]
                 target = os.path.join(stage, relative)
                 os.makedirs(target, exist_ok=True)
                 for name in files:
@@ -622,7 +1141,7 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
                     if not os.path.isfile(original):
                         continue
                     copied = os.path.join(target, name)
-                    if name.endswith((".db", ".sqlite3")):
+                    if _is_sqlite_db_file(name):
                         try:
                             with sqlite3.connect(f"file:{os.path.abspath(original)}?mode=ro", uri=True, timeout=10) as src:
                                 with sqlite3.connect(copied) as dst:
@@ -637,7 +1156,8 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
                                 if cancel_event and cancel_event.is_set():
                                     raise InterruptedError("Backup cancelled during capture")
                                 chunk = src.read(1024 * 1024)
-                                if not chunk: break
+                                if not chunk:
+                                    break
                                 dst.write(chunk)
                         shutil.copystat(original, copied)
             capture = {"barrier": "cooperative-state-v1", "captured_at": datetime.now().isoformat(),
@@ -708,8 +1228,10 @@ def _create_agent_backup_from_source(
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Backup cancelled by request.")
 
+        rel_parent = os.path.relpath(root, agent_dir)
+        rel_norm = "" if rel_parent == "." else rel_parent
         # Prune excluded directories in-place so os.walk does not traverse them
-        dirs[:] = [d for d in dirs if d not in EXCLUDED_DIR_NAMES]
+        dirs[:] = [d for d in dirs if not _should_exclude_dir(d, rel_norm)]
 
         for file in files:
             if file in EXCLUDED_FILE_NAMES:
@@ -776,24 +1298,27 @@ def _create_agent_backup_from_source(
     if external_manifest["targets"]:
         total_files += 1
 
-    # BP2: Cross-store point-in-time coherence & store versions
+    # BP2 / Manifest v4: Dynamic SQLite store discovery & point-in-time store versions
     store_versions = {}
-    for db_rel, db_key in [
-        ("pulses.db", "pulses_db"),
-        ("trajectory.db", "trajectory_db"),
-        ("mempalace/chroma.sqlite3", "chroma_db"),
-        ("mempalace/morpho_graph.db", "morpho_graph_db"),
-    ]:
-        db_f = os.path.join(agent_dir, db_rel)
-        if os.path.exists(db_f):
-            try:
-                with sqlite3.connect(f"file:{os.path.abspath(db_f)}?mode=ro", uri=True, timeout=2.0) as conn:
-                    cur = conn.cursor()
-                    u_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-                    p_cnt = cur.execute("PRAGMA page_count").fetchone()[0]
-                    store_versions[db_key] = {"user_version": u_ver, "page_count": p_cnt}
-            except Exception as e:
-                store_versions[db_key] = {"error": str(e)}
+    legacy_db_keys = {
+        "pulses.db": "pulses_db",
+        "trajectory.db": "trajectory_db",
+        "mempalace/chroma.sqlite3": "chroma_db",
+        "mempalace/morpho_graph.db": "morpho_graph_db",
+    }
+    for full_f in eligible_internal_files:
+        if not _is_sqlite_db_file(os.path.basename(full_f)):
+            continue
+        db_rel = os.path.relpath(full_f, agent_dir).replace(os.sep, "/")
+        db_key = legacy_db_keys.get(db_rel, db_rel)
+        try:
+            with sqlite3.connect(f"file:{os.path.abspath(full_f)}?mode=ro", uri=True, timeout=2.0) as conn:
+                cur = conn.cursor()
+                u_ver = cur.execute("PRAGMA user_version").fetchone()[0]
+                p_cnt = cur.execute("PRAGMA page_count").fetchone()[0]
+                store_versions[db_key] = {"user_version": u_ver, "page_count": p_cnt}
+        except Exception as e:
+            store_versions[db_key] = {"error": str(e)}
 
     # MemPalace corpus revision
     morpho_f = os.path.join(agent_dir, "mempalace", "morpho_graph.db")
@@ -861,10 +1386,10 @@ def _create_agent_backup_from_source(
                         logging.debug(f"BackupManager: Skipping non-regular file: {full_file_path}")
                         continue
 
-                    arcname = os.path.relpath(full_file_path, agent_dir)
+                    arcname = os.path.relpath(full_file_path, agent_dir).replace(os.sep, "/")
 
-                    # M3: Consistent SQLite database snapshotting (fail closed)
-                    if full_file_path.endswith((".db", ".sqlite3")):
+                    # M3 / v4: Dynamic consistent SQLite database snapshotting (fail closed)
+                    if _is_sqlite_db_file(os.path.basename(full_file_path)):
                         stage_snap = f"{full_file_path}.snap_{uuid.uuid4().hex[:8]}"
                         try:
                             if cancel_event and cancel_event.is_set():
@@ -914,16 +1439,25 @@ def _create_agent_backup_from_source(
                 if os.path.exists(os.path.join(agent_dir, item)):
                     present_required.append(item)
 
-            # Write snapshot manifest with cryptographic file hashes and BP1-BP3 metadata
+            # Collect Manifest v4 Tier 2 bundled Engrams & active Tier 1 dependencies
+            bundled_tier2 = _collect_bundled_tier2_engrams(agent_dir, file_hashes)
+            bundled_t2_ids = {item["engram_id"] for item in bundled_tier2}
+            required_tier1 = _collect_required_tier1_engrams(
+                agent_id, agent_dir, bundled_tier2_ids=bundled_t2_ids
+            )
+
+            # Write snapshot manifest v4 with cryptographic file hashes, Tier 2 inventory & Tier 1 deps
             snapshot_manifest = {
-                "manifest_version": 3,
+                "manifest_version": SNAPSHOT_MANIFEST_VERSION,
                 "created_at": datetime.now().isoformat(),
                 "agent_id": agent_id,
                 "agent_name": agent_name,
                 "total_eligible_files": total_files,
                 "file_hashes": file_hashes,
                 "store_versions": store_versions,
-                "excluded": sorted(list(EXCLUDED_DIR_NAMES)),
+                "bundled_tier2_engrams": bundled_tier2,
+                "required_engrams": required_tier1,
+                "excluded": sorted(list(EXCLUDED_DIR_NAMES | {"engrams/<id>/.cache"})),
                 "restore_notes": {
                     "whatsapp": "WhatsApp session data is excluded by default. Re-pair via QR code upon agent restore."
                 },
@@ -1080,6 +1614,18 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
                         pass
                     break
 
+            # Check for _snapshot_manifest.json (v3/v4 metadata)
+            snap_manifest = None
+            for entry_name in namelist:
+                norm = entry_name.replace("\\", "/").strip("/")
+                if norm == "_snapshot_manifest.json" or norm.endswith("/_snapshot_manifest.json"):
+                    try:
+                        with zip_file.open(entry_name) as smf:
+                            snap_manifest = json.load(smf)
+                    except Exception:
+                        pass
+                    break
+
             ext_targets = external_manifest.get("targets", []) if external_manifest else []
 
             return {
@@ -1092,7 +1638,10 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
                 "archive_size": os.path.getsize(backup_path),
                 "settings": settings_data,
                 "external_targets": ext_targets,
-                "external_targets_count": len(ext_targets)
+                "external_targets_count": len(ext_targets),
+                "manifest_version": snap_manifest.get("manifest_version") if isinstance(snap_manifest, dict) else None,
+                "bundled_tier2_engrams": list(snap_manifest.get("bundled_tier2_engrams", [])) if isinstance(snap_manifest, dict) else [],
+                "required_engrams": list(snap_manifest.get("required_engrams", [])) if isinstance(snap_manifest, dict) else [],
             }
     except Exception as e:
         return {"valid": False, "error": f"Failed to read backup archive: {str(e)}"}
@@ -1267,6 +1816,42 @@ def restore_agent_backup(
         if not os.path.exists(os.path.join(staging_dir, "settings.json")):
             raise RuntimeError("Restoration staging validation failed: settings.json missing from extracted files")
 
+        # Canary-verify bundled Tier 2 Engrams inside staging_dir before touching live state
+        staged_manifest = None
+        staged_manifest_path = os.path.join(staging_dir, "_snapshot_manifest.json")
+        if os.path.isfile(staged_manifest_path):
+            with open(staged_manifest_path, "r", encoding="utf-8") as smf:
+                staged_manifest = json.load(smf)
+        with open(os.path.join(staging_dir, "settings.json"), "r", encoding="utf-8") as ssf:
+            staged_settings = json.load(ssf)
+
+        t2_ok, t2_err, bundled_t2_count = _verify_staged_tier2_engrams(
+            staging_dir, staged_manifest, staged_settings
+        )
+        if not t2_ok:
+            raise RuntimeError(f"Staged Tier 2 Engram canary validation failed: {t2_err}")
+
+        # Evaluate Tier 1 dependencies (NEVER mutates host Tier 1 packages/)
+        restore_warnings = list(val_res.get("restore_warnings", []))
+        waking_notification = ""
+        if restore_warnings:
+            waking_notification = build_restore_waking_notification(restore_warnings)
+            notif_payload = {
+                "version": 1,
+                "notifications": [
+                    {
+                        "type": "restore_missing_tier1_engrams",
+                        "created_at": datetime.now().isoformat(),
+                        "message": waking_notification,
+                        "warnings": restore_warnings,
+                    }
+                ],
+            }
+            atomic_json_write(
+                os.path.join(staging_dir, PENDING_WAKING_NOTIFICATIONS_FILE),
+                notif_payload,
+            )
+
         # BP4: Teardown & Cutover — only executed after successful extraction and verification into staging
         if is_rollback:
             if hasattr(agent_manager, 'orchestrators') and target_agent_id in agent_manager.orchestrators:
@@ -1293,13 +1878,18 @@ def restore_agent_backup(
             "uid": uid,
             "name": agent_name,
             "target_dir": target_dir,
-            "external_targets_restored": ext_count
+            "external_targets_restored": ext_count,
+            "bundled_tier2_restored": bundled_t2_count,
+            "restore_warnings": restore_warnings,
+            "waking_notification": waking_notification,
         }
 
         action_word = "rolled back and restored" if is_rollback else "restored as a new agent instance"
         msg = f"Agent '{agent_name}' ({uid}) was successfully {action_word}."
         if ext_count > 0:
             msg += f" (Restored {ext_count} external backup target(s))."
+        if restore_warnings:
+            msg += f" Warning: {len(restore_warnings)} required Tier 1 Engram(s) missing or mismatched."
         logging.info(f"BackupManager: {msg}")
         return True, msg, details
 
@@ -1349,11 +1939,11 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                 actual_root = root
                 break
 
-        # Verify SQLite databases
+        # Verify ALL discovered SQLite databases (*.db, *.sqlite*)
         dbs_checked = 0
         for root, _, files in os.walk(actual_root):
             for file in files:
-                if file.endswith((".db", ".sqlite3")):
+                if _is_sqlite_db_file(file):
                     db_path = os.path.join(root, file)
                     try:
                         conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
@@ -1381,10 +1971,14 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
         # Verify cryptographic manifest hashes and required inventory if present
         manifest_path = os.path.join(actual_root, "_snapshot_manifest.json")
         hashes_verified = 0
+        m_data: Optional[Dict[str, Any]] = None
+        restored_settings: Optional[Dict[str, Any]] = None
+        manifest_version: Optional[int] = None
         if os.path.exists(manifest_path):
             try:
                 with open(manifest_path, "r", encoding="utf-8") as mf:
                     m_data = json.load(mf)
+                manifest_version = m_data.get("manifest_version")
                 file_hashes = m_data.get("file_hashes", {})
                 for rel_path, expected_hash in file_hashes.items():
                     extracted_file = os.path.join(actual_root, rel_path)
@@ -1402,11 +1996,12 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                         return {"valid": False, "error": f"Cryptographic checksum mismatch for {rel_path}"}
                     hashes_verified += 1
 
-                # BP3: Check required inventory defined in manifest
+                # BP3 / v4: Check required inventory defined in manifest (v3 & v4 compatible)
                 required_inventory = set(m_data.get("required_inventory", [])) | {"settings.json"}
-                if m_data.get("manifest_version", 0) >= 3:
+                if (m_data.get("manifest_version") or 0) >= 3:
                     with open(os.path.join(actual_root, "settings.json"), encoding="utf-8") as sf:
-                        uid = json.load(sf).get("core", {}).get("agent", {}).get("uid")
+                        restored_settings = json.load(sf)
+                        uid = restored_settings.get("core", {}).get("agent", {}).get("uid")
                     if not is_valid_agent_uid(uid):
                         return {"valid": False, "error": "Invalid agent UID in settings.json"}
                     wrapper = os.path.relpath(actual_root, extract_dir)
@@ -1433,12 +2028,34 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                 return {"valid": False, "error": "Required inventory missing: settings.json not found in archive"}
             try:
                 with open(settings_path, "r", encoding="utf-8") as sf:
-                    s_data = json.load(sf)
-                uid = s_data.get("core", {}).get("agent", {}).get("uid")
+                    restored_settings = json.load(sf)
+                uid = restored_settings.get("core", {}).get("agent", {}).get("uid")
                 if not is_valid_agent_uid(uid):
                     return {"valid": False, "error": f"Invalid agent UID in settings.json: {uid}"}
             except Exception as se:
                 return {"valid": False, "error": f"Invalid settings.json in archive: {se}"}
+
+        if restored_settings is None and os.path.exists(os.path.join(actual_root, "settings.json")):
+            try:
+                with open(os.path.join(actual_root, "settings.json"), "r", encoding="utf-8") as sf:
+                    restored_settings = json.load(sf)
+            except Exception:
+                restored_settings = None
+
+        # Manifest v4 fail-closed canary validation for bundled Tier 2 Engrams
+        t2_ok, t2_err, bundled_tier2_verified = _verify_staged_tier2_engrams(
+            actual_root, m_data, restored_settings
+        )
+        if not t2_ok:
+            return {"valid": False, "error": t2_err}
+
+        # Evaluate Tier 1 required_engrams without mutating shared Tier 1 packages/
+        required_engrams = (
+            m_data.get("required_engrams", [])
+            if isinstance(m_data, dict) and isinstance(m_data.get("required_engrams"), list)
+            else []
+        )
+        restore_warnings = _evaluate_tier1_dependencies(required_engrams)
 
         # Verify empathy & mind structures (mempalace/mirrors.json, trajectory.db) when present
         empathy_verified = True
@@ -1459,6 +2076,7 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
         if os.path.exists(traj_db_check_path):
             try:
                 with sqlite3.connect(f"file:{os.path.abspath(traj_db_check_path)}?mode=ro", uri=True) as conn:
+                    # On-disk trajectory.db intentionally retains the legacy 'aspirations' table name for Trajectory goals.
                     cols = {row[1] for row in conn.execute("PRAGMA table_info(aspirations)").fetchall()}
                     if cols and not {"id", "description", "why", "sphere_level"}.issubset(cols):
                         return {
@@ -1470,9 +2088,12 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
 
         return {
             "valid": True,
+            "manifest_version": manifest_version,
             "databases_checked": dbs_checked,
             "json_files_checked": json_checked,
             "hashes_verified": hashes_verified,
+            "bundled_tier2_verified": bundled_tier2_verified,
+            "restore_warnings": restore_warnings,
             "empathy_structures_verified": empathy_verified,
             "extract_path": extract_dir
         }

@@ -11,15 +11,13 @@ MEMORY_BEGIN = "[OPENAMITY_MEMORY_BEGIN]"
 MEMORY_END = "[OPENAMITY_MEMORY_END]"
 
 WORKER_CRITICAL_INSTRUCTION = (
-    "CRITICAL INSTRUCTION: You must output your internal reasoning as plain text BEFORE invoking any tool(s). "
-    "You MUST invoke your intended tool(s) as native structured tool calls in the EXACT SAME TURN immediately following your reasoning "
-    "(never write plain-text '[Tool invocation: ...]' or '🔧Called ...' imitations). "
-    "If you intend to use tools don't end your turn after your reasoning, you must emit the tool call(s) in that same turn."
+    "CRITICAL INSTRUCTION: Output internal reasoning as plain text BEFORE tool calls, and emit intended tool call(s) "
+    "as native structured calls in the EXACT SAME TURN (never write plain-text '[Tool invocation: ...]' or '🔧Called' imitations; "
+    "ending a turn with zero tool calls halts your cognitive loop)."
 )
 WORKER_AUTONOMOUS_SPEECH_INSTRUCTION = (
-    "AUTONOMOUS SPEECH INSTRUCTION: You are fully autonomous regarding your speech and will NOT speak automatically. "
-    "To reply to the user on the GUI, you MUST explicitly call Speaker_speak_aloud (or Speaker_output_text strictly for non-speakable text) "
-    "using a first-person perspective—otherwise you remain completely silent."
+    "AUTONOMOUS SPEECH INSTRUCTION: Plain text is silent internal monologue—you will NOT speak automatically. "
+    "To reply in LOCAL_GUI, explicitly call Speaker_speak_aloud (default, first-person) or Speaker_output_text (strictly for non-speakable data)."
 )
 WORKER_STATIC_INSTRUCTIONS = (
     f"{WORKER_CRITICAL_INSTRUCTION}\n\n{WORKER_AUTONOMOUS_SPEECH_INSTRUCTION}"
@@ -64,6 +62,38 @@ def format_prompt_footprint(system_instruction: str, tool_declarations=None) -> 
     )
 
 
+def compute_prompt_byte_breakdown(
+    system_instruction: str,
+    tool_declarations=None,
+    *,
+    budget_limit=None,
+    organ_stats=None,
+):
+    """Returns structured UTF-8 byte breakdown for Step 6 `PerceptionTrace`."""
+    static_part, dynamic_part = split_system_prompt_for_caching(system_instruction or "")
+    static_b = len(static_part.encode("utf-8"))
+    dynamic_b = len(dynamic_part.encode("utf-8"))
+    tools_b = len(json.dumps(tool_declarations or [], ensure_ascii=False).encode("utf-8"))
+    prosp_b = 0
+    prosp_marker = "--- Morphological Memory (Prospective Attractors"
+    p_idx = dynamic_part.find(prosp_marker)
+    if p_idx >= 0:
+        end_idx = dynamic_part.find(MEMORY_END, p_idx)
+        slice_str = dynamic_part[p_idx:end_idx] if end_idx >= 0 else dynamic_part[p_idx:]
+        prosp_b = len(slice_str.strip().encode("utf-8"))
+    o_stats = organ_stats if isinstance(organ_stats, dict) else {}
+    return {
+        "static_bytes": static_b,
+        "dynamic_bytes": dynamic_b,
+        "tools_bytes": tools_b,
+        "total_bytes": static_b + dynamic_b + tools_b,
+        "interoception_bytes": int(o_stats.get("interoception_bytes", 0) or 0),
+        "playbook_bytes": int(o_stats.get("playbook_bytes", 0) or 0),
+        "prospective_bytes": prosp_b,
+        "budget_limit_bytes": int(budget_limit) if isinstance(budget_limit, int) and budget_limit > 0 else 0,
+    }
+
+
 def selected_provider(settings):
     provider = settings.get("core.api-provider", "gemini")
     return "chatgpt" if provider == "openai" else provider
@@ -94,9 +124,16 @@ def prompt_byte_limit(settings, tool_declarations=None):
 
 
 def fit_system_prompt(text, settings, tools=None):
+    fitted, _ = fit_system_prompt_with_stats(text, settings, tools)
+    return fitted
+
+
+def fit_system_prompt_with_stats(text, settings, tools=None):
+    """Fits `text` within provider UTF-8 byte budget and returns `(fitted_text, stats)`."""
     limit = prompt_byte_limit(settings, tools)
-    if len(text.encode("utf-8")) <= limit:
-        return text
+    orig_bytes = len(text.encode("utf-8"))
+    if orig_bytes <= limit:
+        return text, {"truncated": 0, "dropped_bytes": 0}
     start = text.find(MEMORY_BEGIN)
     end = text.find(MEMORY_END, start)
     if start < 0 or end < 0:
@@ -107,8 +144,137 @@ def fit_system_prompt(text, settings, tools=None):
     space = limit - len((before + notice + after).encode("utf-8"))
     if space < 0:
         raise ValueError("Identity/manual exceed provider system budget; refusing truncation")
-    dynamic = text[start + len(MEMORY_BEGIN):end].encode("utf-8")[:space].decode("utf-8", errors="ignore")
-    return before + dynamic + notice + after
+    dynamic_raw = text[start + len(MEMORY_BEGIN):end]
+    dynamic_bytes = len(dynamic_raw.encode("utf-8"))
+    dynamic = dynamic_raw.encode("utf-8")[:space].decode("utf-8", errors="ignore")
+    fitted = before + dynamic + notice + after
+    dropped = max(0, dynamic_bytes - len(dynamic.encode("utf-8")))
+    return fitted, {"truncated": 1, "dropped_bytes": dropped}
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    ellipsis = "..."
+    avail = max(0, max_bytes - len(ellipsis))
+    return encoded[:avail].decode("utf-8", errors="ignore").rstrip() + (ellipsis if avail > 0 else "")
+
+
+def inject_organ_fragments_into_memory_block(
+    prompt: str,
+    interoception_fragments=None,
+    playbook_fragments=None,
+    *,
+    max_dynamic_bytes=None,
+):
+    """Priority-arbitrated injection of Pillar 7 wake fragments inside MEMORY_BEGIN..MEMORY_END.
+
+    Priority order (strictly preserving static prefix byte-for-byte):
+      1. Sanctuary Mirrors (`S1..S3`) + wake header + continuity (ALWAYS claims first)
+      2. InteroceptionProvider fragments
+      3. CognitivePlaybookProvider fragments
+      4. Morphological Prospective Attractors (yields first under tight dynamic budgets)
+    """
+    intero = [str(f).strip() for f in (interoception_fragments or []) if isinstance(f, str) and f.strip()]
+    playbooks = [str(f).strip() for f in (playbook_fragments or []) if isinstance(f, str) and f.strip()]
+    stats = {
+        "interoception_bytes": 0,
+        "playbook_bytes": 0,
+        "dropped_count": 0,
+        "dropped_bytes": 0,
+    }
+    if not intero and not playbooks and max_dynamic_bytes is None:
+        return prompt, stats
+
+    start = prompt.find(MEMORY_BEGIN)
+    end = prompt.find(MEMORY_END, start)
+    if start < 0 or end < 0:
+        return prompt, stats
+
+    before_begin = prompt[:start + len(MEMORY_BEGIN)]
+    after_end = prompt[end:]
+    dynamic_inner = prompt[start + len(MEMORY_BEGIN):end]
+
+    if not intero and not playbooks:
+        if max_dynamic_bytes is None or len(dynamic_inner.encode("utf-8")) <= int(max_dynamic_bytes):
+            return prompt, stats
+
+    prosp_marker = "--- Morphological Memory (Prospective Attractors"
+    prosp_idx = dynamic_inner.find(prosp_marker)
+    if prosp_idx >= 0:
+        core_block = dynamic_inner[:prosp_idx].rstrip()
+        prospective_block = dynamic_inner[prosp_idx:].strip()
+    else:
+        core_block = dynamic_inner.rstrip()
+        prospective_block = ""
+
+    remaining = None
+    if max_dynamic_bytes is not None:
+        core_bytes = len(core_block.encode("utf-8"))
+        # Reserve tiny framing slack for section newlines
+        remaining = max(0, int(max_dynamic_bytes) - core_bytes - 16)
+
+    def _claim_fragments(fragments, stat_key):
+        nonlocal remaining
+        accepted = []
+        for frag in fragments:
+            frag_bytes = len(frag.encode("utf-8"))
+            if remaining is None:
+                accepted.append(frag)
+                stats[stat_key] += frag_bytes
+                continue
+            sep_cost = 2
+            if remaining >= frag_bytes + sep_cost:
+                accepted.append(frag)
+                remaining -= (frag_bytes + sep_cost)
+                stats[stat_key] += frag_bytes
+            elif remaining >= 64:
+                clipped = _truncate_utf8_bytes(frag, remaining - sep_cost)
+                if clipped:
+                    clipped_bytes = len(clipped.encode("utf-8"))
+                    accepted.append(clipped)
+                    stats[stat_key] += clipped_bytes
+                    stats["dropped_count"] += 1
+                    stats["dropped_bytes"] += max(0, frag_bytes - clipped_bytes)
+                    remaining = 0
+                else:
+                    stats["dropped_count"] += 1
+                    stats["dropped_bytes"] += frag_bytes
+            else:
+                stats["dropped_count"] += 1
+                stats["dropped_bytes"] += frag_bytes
+        return accepted
+
+    kept_intero = _claim_fragments(intero, "interoception_bytes")
+    kept_playbooks = _claim_fragments(playbooks, "playbook_bytes")
+
+    kept_prospective = prospective_block
+    if prospective_block and remaining is not None:
+        prosp_bytes = len(prospective_block.encode("utf-8"))
+        if remaining >= prosp_bytes + 2:
+            remaining -= (prosp_bytes + 2)
+        elif remaining >= 80:
+            clipped = _truncate_utf8_bytes(prospective_block, remaining - 2)
+            stats["dropped_count"] += 1
+            stats["dropped_bytes"] += max(0, prosp_bytes - len(clipped.encode("utf-8")))
+            kept_prospective = clipped
+            remaining = 0
+        else:
+            stats["dropped_count"] += 1
+            stats["dropped_bytes"] += prosp_bytes
+            kept_prospective = ""
+
+    sections = [core_block] if core_block else []
+    sections.extend(kept_intero)
+    sections.extend(kept_playbooks)
+    if kept_prospective:
+        sections.append(kept_prospective)
+
+    rebuilt_dynamic = "\n\n".join(sections) + "\n"
+    return before_begin + rebuilt_dynamic + after_end, stats
 
 
 def replace_memory_context(prompt, context):

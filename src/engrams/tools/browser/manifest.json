@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "browser",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "BrowserSkill",
+  "description": "Stealth Camoufox interactive browser with Set-of-Marks",
+  "required_capabilities": [
+    "network",
+    "filesystem_agent"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:BrowserSkill"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

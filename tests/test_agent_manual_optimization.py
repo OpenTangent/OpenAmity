@@ -44,18 +44,15 @@ def test_agent_manual_index_compact_and_topics_complete():
     with open(MANUAL_INDEX_PATH, "r", encoding="utf-8") as f:
         index_text = f.read()
 
-    assert len(index_text) < 8200, f"Core index grew too large: {len(index_text)} chars"
-    assert "Use your tools natively" in index_text
-    assert "## 2. Tool Use & Invocation Rules" in index_text
-    assert "Same-Turn Execution" in index_text
-    assert "EXACT SAME TURN" in index_text
-    assert "Zero tool calls will cause your cognitive cycle to halt" in index_text
+    assert len(index_text) < 4800, f"Core index grew too large: {len(index_text)} chars"
+    assert "## 1. Core Invariants" in index_text
+    assert "## 2. Execution, Fatigue & `LOCAL_GUI` Replies" in index_text
+    assert "## 3. Detailed Manual Topics" in index_text
+    assert "native structured tool calls" in index_text
+    assert "exact same turn" in index_text
     assert "System_contemplate" in index_text
-    assert "Batch Independent Operations" in index_text
     assert "independent, idempotent" in index_text
-    assert "Always use quotes around string arguments in tool calls" in index_text
-    assert "[Tool invocation:" in index_text
-    assert "Fatigue & Token Budget" in index_text
+    assert "quote string arguments" in index_text
     assert "Speaker_speak_aloud" in index_text
     assert "Speaker_output_text" in index_text
     assert "already automatically captioned" in index_text
@@ -66,6 +63,11 @@ def test_agent_manual_index_compact_and_topics_complete():
     assert "24 hours" in index_text
     assert ".sh" in index_text
     assert "never ask them to copy-paste output" in index_text
+    assert "WhatsApp_start_chat" not in index_text
+    assert "provider-side model thinking/reasoning is disabled" not in index_text
+    assert "skip fetching when a tool's schema suffices" not in index_text
+    assert "batch it in parallel" in index_text.lower()
+
     for topic, meta in MANUAL_TOPICS.items():
         assert f"`{topic}`" in index_text
         topic_file = os.path.join(MANUAL_DIR, meta["file"])
@@ -73,6 +75,8 @@ def test_agent_manual_index_compact_and_topics_complete():
         with open(topic_file, "r", encoding="utf-8") as tf:
             content = tf.read().strip()
         assert len(content) > 200
+        assert "WhatsApp_start_chat" not in content
+        assert "Provider-side native thinking is disabled" not in content
 
     with open(os.path.join(MANUAL_DIR, "memory.md"), "r", encoding="utf-8") as f:
         assert "MemPalace_update_mirror" in f.read()
@@ -108,7 +112,7 @@ def test_soul_jar_operational_protocols_valid_and_complete():
         "MemPalace_update_mirror",
         "S1..S10",
         "Trajectory_get_bearings",
-        "Trajectory_manage_aspirations",
+        "Trajectory_manage_goals",
         "Sphere 1 Horizon Guard",
     ):
         assert token in rendered
@@ -145,8 +149,13 @@ def test_system_read_manual_declaration_and_execution_no_alias():
     assert "Two-Tier Web Strategy" in tool.execute("read_manual", topic="browser")
     assert "Two-Tier Web Strategy" in tool.execute("read_manual", topic="web")
     assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="mempalace")
+    assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="morphological")
+    assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="setpoints")
     assert "Host Command Delegation" in tool.execute("read_manual", topic="terminal")
     assert "Gemini 3.8 Flash TTS" in tool.execute("read_manual", topic="speaker")
+    assert "Gemini 3.8 Flash TTS" in tool.execute("read_manual", topic="email")
+    assert "Gemini 3.8 Flash TTS" in tool.execute("read_manual", topic="mastodon")
+    assert "Gemini 3.8 Flash TTS" in tool.execute("read_manual", topic="moltbook")
     assert "Sphere 1 Horizon Guard" in tool.execute("read_manual", topic="pulses")
     assert "System_api_docs" in tool.execute("read_manual", topic="backup")
 
@@ -175,7 +184,7 @@ def test_cerebrum_cwd_independent_resolution_and_tool_filtering(monkeypatch, tmp
     assert "memory" in cerebrum.list_manual_topics(enabled_only=True)
 
     filtered_manual = cerebrum.get_agent_manual()
-    assert "# The Agent Manual (Core Index)" in filtered_manual
+    assert "# Agent Manual (Core Index)" in filtered_manual
     assert "| `browser` |" not in filtered_manual
     assert "| `memory` |" in filtered_manual
 
@@ -200,19 +209,163 @@ def test_sleep_cycle_allows_system_read_manual():
 
     fake_tool = SimpleNamespace(icon="⚙️", color="#78909C", is_command_async=lambda *a: False)
     cerebrum = SimpleNamespace(
-        tools={"System": fake_tool},
-        execute_tool_call=MagicMock(return_value="Available Agent Manual Topics:\n- `memory`"),
+        tools={"System": fake_tool, "Pulse": fake_tool},
+        execute_tool_call=MagicMock(side_effect=[
+            "Available Agent Manual Topics:\n- `memory`",
+            "Success: Pulse 'Morning Review' scheduled with ID 1.",
+        ]),
     )
     orch.cerebrum = cerebrum
 
-    orch._async_tool_execution([SimpleNamespace(name="System_read_manual", args={"topic": "memory"})], 0.0)
+    orch._async_tool_execution(
+        [
+            SimpleNamespace(name="System_read_manual", args={"topic": "memory"}),
+            SimpleNamespace(name="PulseTool_add_pulse", args={"title": "Morning Review"}),
+        ],
+        0.0,
+    )
 
-    cerebrum.execute_tool_call.assert_called_once()
+    assert cerebrum.execute_tool_call.call_count == 2
     assert orch.on_tool_execution_finished.called
     args, _ = orch.on_tool_execution_finished.call_args
     responses = args[0]
     assert responses[0][0] == "System_read_manual"
     assert "Available Agent Manual Topics" in responses[0][1]["result"]
+    assert responses[1][0] == "PulseTool_add_pulse"
+    assert "Success: Pulse" in responses[1][1]["result"]
+
+
+def test_tool_declarations_footprint_and_safety_invariants(tmp_path, monkeypatch):
+    import importlib
+    import inspect
+    from config import paths
+    from core.cerebrum import Tool
+
+    monkeypatch.setattr(paths, "get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(paths, "get_config_file", lambda: str(tmp_path / "config.json"))
+    monkeypatch.setattr(
+        paths,
+        "get_agent_data_dir",
+        lambda aid="default": str(tmp_path / "agents" / (aid or "default")),
+    )
+    monkeypatch.setattr(
+        paths,
+        "get_base_dir_for",
+        lambda aid=None: str(tmp_path / "agents" / aid) if aid else str(tmp_path),
+    )
+    monkeypatch.setattr(
+        paths,
+        "get_mempalace_dir",
+        lambda aid=None: str(tmp_path / "agents" / (aid or "default") / "mempalace"),
+    )
+
+    tools_dir = os.path.join(REPO_ROOT, "src", "tools")
+    per_tool_bytes = {}
+    all_decls = []
+
+    for fn in sorted(os.listdir(tools_dir)):
+        if fn.endswith(".py") and not fn.startswith("__"):
+            mod = importlib.import_module(f"tools.{fn[:-3]}")
+            for _, obj in inspect.getmembers(mod):
+                if inspect.isclass(obj) and issubclass(obj, Tool) and obj is not Tool:
+                    try:
+                        inst = obj(orchestrator=None)
+                    except (TypeError, ValueError):
+                        inst = obj(orchestrator=None, agent_id="footprint_agent")
+                    decls = inst.get_tool_declarations()
+                    per_tool_bytes[inst.name] = len(json.dumps(decls, ensure_ascii=False).encode("utf-8"))
+                    all_decls.extend(decls)
+
+    social_tools = {"Moltbook", "Mastodon", "WhatsApp", "Email"}
+    default_bytes = sum(b for name, b in per_tool_bytes.items() if name not in social_tools)
+    total_bytes = sum(per_tool_bytes.values())
+
+    assert len(all_decls) == 162
+    assert default_bytes < 32_000, f"Default 12 tools too large: {default_bytes} B"
+    assert total_bytes < 52_000, f"All 16 tools too large: {total_bytes} B"
+
+    decl_map = {d["name"]: d for d in all_decls}
+    for decl in all_decls:
+        assert isinstance(decl.get("description"), str) and decl["description"].strip()
+        assert isinstance(decl.get("parameters"), dict)
+
+    for sensitive_cmd in ("System_platform_info", "System_settings", "System_get_external_ip"):
+        assert "confidential" in decl_map[sensitive_cmd]["description"].lower()
+
+    assert "browser" in decl_map["Browser_navigate"]["description"]
+    assert "memory" in decl_map["MemPalace_update_mirror"]["description"]
+    assert "memory" in decl_map["MemPalace_apply_identity_delta"]["description"]
+    assert "Trajectory_manage_goals" in decl_map
+    assert "Trajectory_manage_aspirations" not in decl_map
+    assert "backups_api" in decl_map["System_set_custom_voice"]["description"]
+    assert "backups_api" in decl_map["System_create_backup"]["description"]
+    assert "System_api_docs" in decl_map["System_generate_api_key"]["description"]
+
+
+def test_jit_manual_hints_on_tool_friction(tmp_path, monkeypatch):
+    from config import paths
+    from tools.browser_tool import BrowserSkill
+    from tools.chatroom_tool import ChatroomSkill
+
+    # 1. Browser stale element / timeout error appends browser manual tip without mutating caller dict
+    browser_tool = BrowserSkill()
+    stale_payload = {"error": "Element [99] not found on the page.", "tree": "[1] button"}
+    fake_browser_mgr = MagicMock()
+    fake_browser_mgr.click.return_value = stale_payload
+    browser_tool.manager = fake_browser_mgr
+
+    browser_res = browser_tool.execute("click", element_id=99)
+    assert "Element [99] not found" in browser_res["error"]
+    assert "System_read_manual(topic='browser')" in browser_res["error"]
+    assert "System_read_manual" not in stale_payload["error"]
+
+    # 2. System_set_custom_voice nudges backups_api only on empty or header/negative prompts
+    monkeypatch.setattr(paths, "get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(paths, "get_config_file", lambda: str(tmp_path / "config.json"))
+    monkeypatch.setattr(
+        paths,
+        "get_agent_data_dir",
+        lambda aid="default": str(tmp_path / "agents" / (aid or "default")),
+    )
+    monkeypatch.setattr(
+        paths,
+        "get_base_dir_for",
+        lambda aid=None: str(tmp_path / "agents" / aid) if aid else str(tmp_path),
+    )
+
+    sys_tool = SystemTool(orchestrator=SimpleNamespace(agent_id="voice_hint_agent"))
+    empty_res = sys_tool.execute("set_custom_voice", custom_prompt="")
+    assert "System_read_manual(topic='backups_api')" in empty_res
+
+    bad_header_res = sys_tool.execute("set_custom_voice", custom_prompt="# AUDIO PROFILE\nWarm tone")
+    assert "successfully activated" in bad_header_res
+    assert "System_read_manual(topic='backups_api')" in bad_header_res
+
+    negative_res = sys_tool.execute("set_custom_voice", custom_prompt="Do NOT speak fast.")
+    assert "successfully activated" in negative_res
+    assert "System_read_manual(topic='backups_api')" in negative_res
+
+    clean_res = sys_tool.execute("set_custom_voice", custom_prompt="Warm, calm Scottish accent with clear pacing.")
+    assert "successfully activated" in clean_res
+    assert "System_read_manual" not in clean_res
+
+    # 3. ChatroomSkill nudges Chatroom_list_rooms and channels manual on empty rooms / non-member access
+    fake_chat_mgr = MagicMock()
+    fake_chat_mgr.get_agent_chatrooms.return_value = []
+    fake_chat_mgr.get_unread_messages.return_value = []
+    fake_chat_mgr.is_member.return_value = False
+    chat_tool = ChatroomSkill(orchestrator=SimpleNamespace(agent_uid="+OA-TEST-0001"))
+    chat_tool.manager = fake_chat_mgr
+
+    list_empty = chat_tool.execute("list_rooms")
+    assert "System_read_manual(topic='channels')" in list_empty
+
+    unread_empty = chat_tool.execute("unread")
+    assert "Chatroom_list_rooms" in unread_empty
+
+    non_member_err = chat_tool.execute("recent", chatroom_id=99)
+    assert "Chatroom_list_rooms" in non_member_err
+    assert "System_read_manual(topic='channels')" in non_member_err
 
 
 def test_static_first_prompt_order_conditional_low_token_and_refresh_stability():

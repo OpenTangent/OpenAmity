@@ -30,6 +30,10 @@ if [ -n "$FLATPAK_ID" ]; then
         fi
     fi
 
+    # Redirect Camoufox's fpgen model data to writable XDG cache (read-only /app in Flatpak)
+    export CAMOUFOX_FPGEN_DATA="${CAMOUFOX_FPGEN_DATA:-$XDG_CACHE_HOME/camoufox/fpgen_data}"
+    mkdir -p "$CAMOUFOX_FPGEN_DATA"
+
     # Set Camoufox binary path if bundled
     if [ -f "/app/share/camoufox/camoufox-bin" ]; then
         export CAMOUFOX_BINARY_PATH="/app/share/camoufox/camoufox-bin"

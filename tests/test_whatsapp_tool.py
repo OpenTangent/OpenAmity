@@ -1105,3 +1105,391 @@ def test_whatsapp_on_message_revoked_forwarding(mock_whatsapp_tool):
     ]
 
 
+def test_js_browser_serialize_message_media_captions_in_node():
+    """Regression: serializeMsgInBrowser extracts media captions and never leaks base64 msg.body thumbnails."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    server_js_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "src", "tools", "whatsapp_node", "server.js")
+    )
+    with open(server_js_path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    match = re.search(
+        r"(const browserSerializeMessage = `[\s\S]*?`;)\s*\n\s*async function downloadAndSaveMedia",
+        src,
+    )
+    assert match is not None, "Could not locate browserSerializeMessage in server.js"
+    helper_decl = match.group(1)
+
+    node_script = r"""
+const assert = require('assert');
+const helperStr = (new Function(process.env.HELPER_DECL + '; return browserSerializeMessage;'))();
+eval(helperStr);
+
+global.window = {
+    WPP: {
+        contact: {
+            get: async (id) => ({ name: 'Alice', pushname: 'Alice' }),
+            getPnLidEntry: async () => null
+        }
+    }
+};
+
+(async () => {
+    const fakeJpegThumb = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==';
+    const fakePngThumb = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const chat = { id: { _serialized: '120363024851923214@g.us', user: '120363024851923214' }, name: 'Dev Group' };
+
+    // 1. Image with base64 thumbnail in body AND caption with @mention -> caption preserved, zero base64 leaked
+    const imgRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG1' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        author: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'image',
+        isMedia: true,
+        hasMedia: true,
+        body: fakeJpegThumb,
+        caption: 'Look at this schematic @Amity!',
+        t: 1776158101
+    }, chat);
+    assert.strictEqual(imgRes.type, 'image');
+    assert.strictEqual(imgRes.hasMedia, true);
+    assert.strictEqual(imgRes.content, 'Look at this schematic @Amity!');
+    assert.strictEqual(imgRes.caption, 'Look at this schematic @Amity!');
+    assert.ok(!imgRes.content.includes('/9j/'));
+
+    // 2. Video and document with base64 thumbnail in body AND caption
+    const vidRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_VID1' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Bob',
+        type: 'video',
+        isMedia: true,
+        body: fakeJpegThumb,
+        caption: 'Demo clip for @262320127250573',
+        t: 1776158102
+    }, chat);
+    assert.strictEqual(vidRes.content, 'Demo clip for @262320127250573');
+    assert.strictEqual(vidRes.caption, 'Demo clip for @262320127250573');
+    assert.strictEqual(vidRes.hasMedia, true);
+
+    const docRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_DOC1' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Carol',
+        type: 'document',
+        hasMedia: true,
+        body: fakePngThumb,
+        caption: 'Q4 budget spreadsheet',
+        t: 1776158103
+    }, chat);
+    assert.strictEqual(docRes.content, 'Q4 budget spreadsheet');
+    assert.strictEqual(docRes.caption, 'Q4 budget spreadsheet');
+    assert.ok(!docRes.content.includes('iVBOR'));
+
+    // 3. Caption stored only in msg._data.caption, msg.attributes.caption, or msg.get('caption')
+    const dataCapRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG2' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'image',
+        isMedia: true,
+        body: fakeJpegThumb,
+        _data: { caption: 'Caption inside _data' },
+        t: 1776158104
+    }, chat);
+    assert.strictEqual(dataCapRes.content, 'Caption inside _data');
+    assert.strictEqual(dataCapRes.caption, 'Caption inside _data');
+
+    const attrCapRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG3' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'image',
+        isMedia: true,
+        body: fakeJpegThumb,
+        attributes: { caption: 'Caption inside attributes' },
+        t: 1776158105
+    }, chat);
+    assert.strictEqual(attrCapRes.content, 'Caption inside attributes');
+    assert.strictEqual(attrCapRes.caption, 'Caption inside attributes');
+
+    const getterCapRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG4' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'video',
+        body: fakeJpegThumb,
+        get: (k) => (k === 'caption' ? 'Caption via getter()' : undefined),
+        t: 1776158106
+    }, chat);
+    assert.strictEqual(getterCapRes.content, 'Caption via getter()');
+    assert.strictEqual(getterCapRes.caption, 'Caption via getter()');
+
+    // 4. Image / sticker / ptv with base64 thumbnail in body and NO caption -> content == '', caption == ''
+    const noCapImg = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG5' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'image',
+        isMedia: true,
+        hasMedia: true,
+        body: fakeJpegThumb,
+        t: 1776158107
+    }, chat);
+    assert.strictEqual(noCapImg.content, '');
+    assert.strictEqual(noCapImg.caption, '');
+    assert.strictEqual(noCapImg.hasMedia, true);
+
+    const ptvRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_PTV1' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'ptv',
+        body: fakeJpegThumb,
+        t: 1776158108
+    }, chat);
+    assert.strictEqual(ptvRes.type, 'ptv');
+    assert.strictEqual(ptvRes.hasMedia, true);
+    assert.strictEqual(ptvRes.content, '');
+    assert.strictEqual(ptvRes.caption, '');
+
+    // Media message with msg.comment fallback when caption absent
+    const commentRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_IMG6' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'image',
+        isMedia: true,
+        body: fakeJpegThumb,
+        comment: 'Fallback comment text',
+        t: 1776158109
+    }, chat);
+    assert.strictEqual(commentRes.content, 'Fallback comment text');
+    assert.strictEqual(commentRes.caption, '');
+
+    // 5. Regular text chat message -> content == msg.body unchanged
+    const textRes = await serializeMsgInBrowser({
+        id: { _serialized: 'false_120363024851923214@g.us_TXT1' },
+        chatId: { _serialized: '120363024851923214@g.us' },
+        from: { _serialized: '27821112222@c.us' },
+        notifyName: 'Alice',
+        type: 'chat',
+        isMedia: false,
+        hasMedia: false,
+        body: 'Hello world! Plain text unchanged.',
+        t: 1776158110
+    }, chat);
+    assert.strictEqual(textRes.type, 'chat');
+    assert.strictEqual(textRes.hasMedia, false);
+    assert.strictEqual(textRes.content, 'Hello world! Plain text unchanged.');
+    assert.strictEqual(textRes.caption, '');
+
+    console.log(JSON.stringify({ ok: true }));
+})().catch(err => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+    env = dict(os.environ, HELPER_DECL=helper_decl)
+    proc = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True, env=env, timeout=15)
+    assert proc.returncode == 0, f"Node serializeMsgInBrowser test failed: {proc.stderr}\n{proc.stdout}"
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data == {"ok": True}
+
+
+def test_whatsapp_format_media_captions_across_unread_recent_and_recent_chat(mock_whatsapp_tool, tmp_path):
+    tool, _ = mock_whatsapp_tool
+    img_file = tmp_path / "photo.jpg"
+    img_file.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+    vid_file = tmp_path / "clip.mp4"
+    vid_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32)
+
+    mock_status_resp = MagicMock()
+    mock_status_resp.json.return_value = {"ready": True}
+
+    raw_ts = 1776158101
+    expected_ts = WhatsAppSkill._format_timestamp(raw_ts)
+
+    sample_messages = [
+        {
+            "id": "msg_img_cap",
+            "chatId": "120363024851923214@g.us",
+            "chatName": "Dev Group",
+            "senderName": "Alice",
+            "senderNumber": "27821112222",
+            "timestamp": raw_ts,
+            "type": "image",
+            "hasMedia": True,
+            "mediaPath": str(img_file),
+            "content": "Check this screenshot @Amity",
+            "caption": "Check this screenshot @Amity",
+        },
+        {
+            "id": "msg_vid_nocap",
+            "chatId": "120363024851923214@g.us",
+            "chatName": "Dev Group",
+            "senderName": "Bob",
+            "senderNumber": "27823334444",
+            "timestamp": raw_ts,
+            "type": "video",
+            "hasMedia": True,
+            "mediaPath": str(vid_file),
+            "content": "",
+            "caption": "",
+        },
+        {
+            "id": "msg_doc_cap_only",
+            "chatId": "120363024851923214@g.us",
+            "chatName": "Dev Group",
+            "senderName": "Carol",
+            "senderNumber": "27825556666",
+            "timestamp": raw_ts,
+            "type": "document",
+            "hasMedia": True,
+            "mediaPath": None,
+            "content": "",
+            "caption": "Updated architecture PDF",
+        },
+    ]
+
+    mock_unread_resp = MagicMock()
+    mock_unread_resp.json.return_value = {"unread": sample_messages}
+    mock_recent_resp = MagicMock()
+    mock_recent_resp.json.return_value = {"messages": sample_messages}
+
+    def fake_get(url, *args, **kwargs):
+        if url.endswith("/status"):
+            return mock_status_resp
+        if url.endswith("/unread"):
+            return mock_unread_resp
+        if "/recent" in url:
+            return mock_recent_resp
+        return MagicMock()
+
+    expected_img_line = (
+        f"- [CHANNEL: WHATSAPP_GROUP] [SOURCE_ID: 120363024851923214@g.us] [Dev Group] "
+        f"[TIMESTAMP: {expected_ts}] Alice (+27821112222): [Image (Path: {img_file})] "
+        f"Check this screenshot @Amity (MsgID: msg_img_cap)"
+    )
+    expected_vid_line = (
+        f"- [CHANNEL: WHATSAPP_GROUP] [SOURCE_ID: 120363024851923214@g.us] [Dev Group] "
+        f"[TIMESTAMP: {expected_ts}] Bob (+27823334444): [Video (Path: {vid_file})] "
+        f"(MsgID: msg_vid_nocap)"
+    )
+    expected_doc_line = (
+        f"- [CHANNEL: WHATSAPP_GROUP] [SOURCE_ID: 120363024851923214@g.us] [Dev Group] "
+        f"[TIMESTAMP: {expected_ts}] Carol (+27825556666): [Media: document] "
+        f"Updated architecture PDF (MsgID: msg_doc_cap_only)"
+    )
+
+    with patch("requests.get", side_effect=fake_get):
+        for res in (
+            tool.execute("unread"),
+            tool.execute("recent", n=10),
+            tool.execute("recent_chat", target="Dev Group", n=10),
+        ):
+            assert isinstance(res, str)
+            assert expected_img_line in res
+            assert expected_vid_line in res
+            assert expected_doc_line in res
+            # No ugly double spaces when a media message has no caption
+            assert f"[Video (Path: {vid_file})]  (MsgID:" not in res
+
+
+def test_whatsapp_format_message_line_defensively_strips_leaked_base64(mock_whatsapp_tool, tmp_path):
+    tool, _ = mock_whatsapp_tool
+    img_file = tmp_path / "thumb.jpg"
+    img_file.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16)
+
+    leaked_blobs = [
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9aw==",
+        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        "UklGRhIAAABXRUJQVlA4TAYAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdEfGhIjKlMnOpQrStUvWxYz0123==",
+    ]
+
+    for idx, blob in enumerate(leaked_blobs):
+        # 1. Legacy payload leaks base64 into content alongside caption -> caption shown, base64 stripped
+        line_with_cap = tool._format_message_line(
+            {
+                "id": f"msg_leak_cap_{idx}",
+                "chatId": "123@c.us",
+                "chatName": "Alice",
+                "senderName": "Alice",
+                "senderNumber": "123",
+                "timestamp": 1776158101,
+                "type": "image",
+                "hasMedia": True,
+                "mediaPath": str(img_file),
+                "content": blob,
+                "caption": "Here is the real caption!",
+            }
+        )
+        assert blob[:12] not in line_with_cap
+        assert f"[Image (Path: {img_file})] Here is the real caption! (MsgID: msg_leak_cap_{idx})" in line_with_cap
+
+        # 2. Legacy payload leaks base64 into content with NO caption -> base64 stripped, no double space
+        line_no_cap = tool._format_message_line(
+            {
+                "id": f"msg_leak_nocap_{idx}",
+                "chatId": "123@c.us",
+                "chatName": "Alice",
+                "senderName": "Alice",
+                "senderNumber": "123",
+                "timestamp": 1776158101,
+                "type": "image",
+                "hasMedia": True,
+                "mediaPath": str(img_file),
+                "content": blob,
+            }
+        )
+        assert blob[:12] not in line_no_cap
+        assert f"[Image (Path: {img_file})] (MsgID: msg_leak_nocap_{idx})" in line_no_cap
+        assert f"[Image (Path: {img_file})]  (MsgID:" not in line_no_cap
+
+    # 3. Normal captions (including long text, URLs, and excited repeated letters) must NOT be stripped
+    normal_captions = [
+        "Check https://example.com/some/very/long/path/with/query?a=1&b=2",
+        "A" * 120,
+        "Look at this photo from our hike in Kloof Gorge!",
+    ]
+    for idx, cap in enumerate(normal_captions):
+        line = tool._format_message_line(
+            {
+                "id": f"msg_normal_{idx}",
+                "chatId": "123@c.us",
+                "chatName": "Alice",
+                "senderName": "Alice",
+                "senderNumber": "123",
+                "timestamp": 1776158101,
+                "type": "image",
+                "hasMedia": True,
+                "mediaPath": str(img_file),
+                "content": cap,
+                "caption": cap,
+            }
+        )
+        assert f"[Image (Path: {img_file})] {cap} (MsgID: msg_normal_{idx})" in line
+
+
+

@@ -32,6 +32,7 @@ class AudioService:
         self.recording_thread = None
         self.abort_flag = False
         self.finish_flag = False
+        self.last_modality_fidelity = None
 
     def start_initialization(self):
         threading.Thread(target=self._initialize_thread, daemon=True).start()
@@ -164,11 +165,25 @@ class AudioService:
                 if not text or text.startswith("Failed"):
                     raise Exception(f"Local STT error: {text}")
                 text = self._correct_phonetic_errors(text)
+                self.last_modality_fidelity = LocalSTT.build_fidelity_record(
+                    temp_wav,
+                    channel="LOCAL_GUI",
+                    reason="low_token_mode",
+                )
                 logging.info(f"Local STT transcription result: '{text}'")
                 if text and not self.abort_flag:
                     self.transcription_finished.emit(text)
                     self.audio_prompt_ready.emit(text, temp_wav)
             else:
+                from .perception import ModalityFidelityRecord
+                self.last_modality_fidelity = ModalityFidelityRecord(
+                    input_type="audio",
+                    channel="LOCAL_GUI",
+                    ingestion_mode="native_multimodal",
+                    engine="native",
+                    prosody_preserved=True,
+                    filename=os.path.basename(temp_wav),
+                )
                 logging.info(f"Direct multimodal audio ready at '{temp_wav}'. Emitting audio prompt.")
                 if not self.abort_flag:
                     self.audio_prompt_ready.emit("[Voice Message]", temp_wav)

@@ -820,6 +820,23 @@ eval(helperStr);
     }, 'Amity');
     assert.strictEqual(r.mentioned, false);
 
+    // 2l. Media caption in _data.caption / attributes.caption and ptv media type
+    r = await detectMessageMentionInBrowser({
+        type: 'image',
+        isMedia: true,
+        body: '/9j/4AAQbase64thumbnail',
+        _data: { caption: 'Check this @Amity' }
+    }, 'Amity');
+    assert.strictEqual(r.mentioned, true);
+    assert.strictEqual(r.reason, 'text_handle');
+
+    r = await detectMessageMentionInBrowser({
+        type: 'ptv',
+        body: 'base64 @Amity fake ptv body',
+        attributes: { caption: 'Just a video note' }
+    }, 'Amity');
+    assert.strictEqual(r.mentioned, false);
+
     // 3. LID-only mention when UserPrefs has NO LID getter at all -> resolved solely via getPnLidEntry
     global.window.WPP.whatsapp.UserPrefs = { getMaybeMeUser: () => myPnWid };
     r = await detectMessageMentionInBrowser({

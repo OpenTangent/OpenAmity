@@ -32,39 +32,39 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Agent.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Agent.png</image>
       <caption>Main conversational interface with active speech and thought monitoring</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Chatroom.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Chatroom.png</image>
       <caption>Multi-agent collaborative chatroom environment with team message feed</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-NewAgent.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-NewAgent.png</image>
       <caption>Creating a new agent persona with customizable archetypes</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Provider.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Provider.png</image>
       <caption>Configuring cognitive AI providers including Gemini, Claude, ChatGPT, DeepSeek, and OpenRouter</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Settings.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Settings.png</image>
       <caption>Agent settings panel managing fatigue budgets, Low Token Mode, and autonomous behavior</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Snapshots.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Snapshots.png</image>
       <caption>Managing portable Open Amity Agent (.oaa) snapshots for backup, export, and migration</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Social.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Social.png</image>
       <caption>Social communication integrations including WhatsApp, Email, Mastodon, and Moltbook</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Values.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Values.png</image>
       <caption>Tracking agent core values, aspirations, and behavioral guidelines</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.3.9/src/assets/screenshots/sc-Voice.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.0/src/assets/screenshots/sc-Voice.png</image>
       <caption>Configuring local and cloud voice synthesis options</caption>
     </screenshot>
   </screenshots>
@@ -95,6 +95,23 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.4.0" date="2026-12-04">
+      <description>
+        <p>Open Amity v0.4.0 restructures the core framework around a modular 3-tier Sovereign Engram architecture and introduces digital-native phenomenology, dialectical memory, and three-beat sleep consolidation:</p>
+        <ul>
+          <li>Restructured cognitive workers, tools, voice/media engines, presets, and Mind Organs into a 3-tier Sovereign Engram architecture with capability-scoped runtime governance and local .oap packaging</li>
+          <li>Added the Local Engram Manager UI for per-agent extension control, quarantine diagnostics, upstream fork-drift diffs, local .oap sideload/export, and human-confirmed Peer Engram Commons adoption</li>
+          <li>Introduced the multi-dimensional Digital Interoception engine tracking fatigue, epistemic tension, temporal memory decay, cognitive stagnation, channel sensor health, and optional rolling token budgets</li>
+          <li>Added Substrate, Modality Fidelity, Context Truncation, and Instrument Transparency alongside on-demand perception inspection and read-only identity and mirror genealogy</li>
+          <li>Enabled real single-turn System_contemplate reasoning effort escalation with automatic revert and fatigue/budget safeguards</li>
+          <li>Upgraded Morphological Memory to dialectical morpho_graph.db v3 with typed contradiction, reframing, and supersession edges plus differential Sanctuary decay protection</li>
+          <li>Upgraded Sleep Consolidation to a Three-Beat pipeline with Autonomous Sleep quiet-hours sync, protected waking intuition continuity, and empirically calibrated remote-bridge recombination</li>
+          <li>Upgraded portable .oaa snapshots to Manifest v4 with dynamic SQLite WAL staging and full agent-private Tier 2 Engram portability</li>
+          <li>Fixed stealth browser (fpgen) initialization on read-only Flatpak filesystems and refined Engram Manager, daytime sleep thresholds, and epistemic tension stability</li>
+        </ul>
+      </description>
+    </release>
+
     <release version="0.3.9" date="2026-11-23">
       <description>
         <p>Open Amity v0.3.9 strengthens agent identity and proactive empathy, upgrades Morphological Memory, and refreshes the sidebar and speech controls:</p>

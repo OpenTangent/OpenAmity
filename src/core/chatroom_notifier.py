@@ -173,12 +173,9 @@ class ChatroomWatchNotifier:
             f"[CHANNEL: CHATROOM_WATCH]\n"
             f"[AGENT_PULSE] Event: New message in chatroom \"{room_name}\" (chatroom_id: {room_id})\n"
             f"Purpose: {room_purpose}\n"
-            f"There is new activity in this chatroom. Use Chatroom_unread(chatroom_id={room_id}) to review.\n\n"
-            f"[Directive]:\n"
-            f"You are receiving this notification to stay informed.\n"
-            f"You should NOT reply unless it is genuinely necessary, you were directly addressed, or you possess critical information.\n"
-            f"Do NOT acknowledge, thank, or reply with superficial confirmations.\n"
-            f"Keep autonomous cognition quiet and focused. Do not use Speaker tools for this pulse."
+            f"Call Chatroom_unread(chatroom_id={room_id}) to review.\n\n"
+            f"[Directive]: Stay silent unless directly addressed, genuinely needed, or holding critical info. "
+            f"Skip superficial acknowledgements and do not call Speaker tools."
         )
 
         orch.process_pulse(pulse_prompt, purpose="Chatroom message received")

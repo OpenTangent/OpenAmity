@@ -635,5 +635,30 @@ def test_local_stt_truncated_and_missing_file_safety(tmp_path):
     assert "14 bytes" in res_stub
 
 
+def test_media_transcribe_audio_accepts_m4a_saved_as_mp4(media_tool_fixture, tmp_path):
+    tool, _, _, _ = media_tool_fixture
+    m4a_bytes = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isommp42" + b"\x00" * 32
+    misnamed = tmp_path / "podcast.mp4"
+    misnamed.write_bytes(m4a_bytes)
+
+    mock_stt = MagicMock()
+    mock_stt.transcribe.return_value = "Podcast transcript"
+
+    with patch("core.local_stt.LocalSTT", return_value=mock_stt):
+        res = tool.execute("transcribe_audio", file_path=str(misnamed))
+        assert "Audio Transcription (podcast.mp4):" in res["result"]
+        assert "Podcast transcript" in res["result"]
+
+
+def test_media_read_accepts_audio_saved_with_bin_extension(media_tool_fixture, tmp_path):
+    tool, _, _, _ = media_tool_fixture
+    opus_file = tmp_path / "voice_note.bin"
+    opus_file.write_bytes(b"OggS" + b"\x00" * 24 + b"OpusHead" + b"\x00" * 16)
+
+    res = tool.execute("read", file_path=str(opus_file))
+    assert res["result"] == f"Successfully attached media file: {str(opus_file)}"
+    assert res["media"] == [str(opus_file)]
+
+
 
 

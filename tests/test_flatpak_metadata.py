@@ -610,3 +610,91 @@ def test_reconcile_python_requirements_detects_changed_specifier_extras_or_runti
     assert "markdown>=99.0" in details
     assert pyreq_file.read_text(encoding="utf-8") == original_text
 
+
+def test_flatpak_readonly_tier0_fork_and_oap_unpack_produce_writable_files(tmp_path, monkeypatch):
+    """Regression test: forking from a read-only Tier 0 tree (/app/src/engrams) or unpacking an .oap
+    packed from read-only files must produce owner-writable files in writable XDG Tier 2 storage."""
+    import stat
+    from core.engram_manager import EngramManager
+    from core.oap_archive import build_default_manifest, pack_oap_archive, unpack_oap_archive
+    from core.runtime_governance import EngramTier, RuntimeGovernanceGuard, RuntimeMode
+
+    xdg_data = tmp_path / "xdg_data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    ro_builtin_root = tmp_path / "ro_builtin_engrams"
+    engram_src = ro_builtin_root / "organs" / "ro_sample"
+    engram_pkg = engram_src / "engram"
+    engram_pkg.mkdir(parents=True)
+
+    manifest = build_default_manifest(
+        "ro_sample",
+        version="1.0.0",
+        trust_tier="official",
+        system_protected=False,
+        required_capabilities=["memory_read"],
+        pillars={"cognitive_organs": ["engram.organ:SampleOrgan"]},
+    )
+    manifest_file = engram_src / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    init_file = engram_pkg / "__init__.py"
+    init_file.write_text("", encoding="utf-8")
+    organ_file = engram_pkg / "organ.py"
+    organ_file.write_text("class SampleOrgan:\n    pass\n", encoding="utf-8")
+    rationale_file = engram_src / "RATIONALE.md"
+    rationale_file.write_text("Original rationale\n", encoding="utf-8")
+
+    # Lock source tree read-only (simulating Flatpak /app/src/engrams)
+    for f in (manifest_file, init_file, organ_file, rationale_file):
+        os.chmod(f, 0o444)
+    for d in (engram_pkg, engram_src, ro_builtin_root / "organs", ro_builtin_root):
+        os.chmod(d, 0o555)
+
+    try:
+        gov = RuntimeGovernanceGuard(runtime_mode=RuntimeMode.FLATPAK)
+        em = EngramManager(
+            governance=gov,
+            builtin_dir=str(ro_builtin_root),
+            packages_dir=str(xdg_data / "packages"),
+            commons_dir=str(xdg_data / "engram_commons"),
+            auto_reap=False,
+        )
+
+        # 1. Fork read-only Tier 0 Engram into agent Tier 2 workspace
+        forked = em.fork_to_agent("ro_sample", "flatpak_agent", actor="agent")
+        assert forked.tier == EngramTier.AGENT_PRIVATE
+        forked_organ = os.path.join(forked.path, "engram", "organ.py")
+        forked_rationale = os.path.join(forked.path, "RATIONALE.md")
+        assert os.stat(forked_organ).st_mode & stat.S_IWUSR
+        assert os.stat(forked_rationale).st_mode & stat.S_IWUSR
+
+        # 2. Export to commons overriding rationale must succeed even if Tier 2 RATIONALE.md is read-only
+        os.chmod(forked_rationale, 0o444)
+        oap_path = em.export_to_commons(
+            "ro_sample",
+            "flatpak_agent",
+            rationale="Updated rationale for Peer Commons.",
+        )
+        assert os.path.isfile(oap_path)
+
+        # 3. Pack directly from the read-only Tier 0 tree and unpack -> unpacked files must be owner-writable
+        ro_oap = str(tmp_path / "from_readonly.oap")
+        pack_oap_archive(str(engram_src), ro_oap, require_rationale=True)
+        unpack_dest = tmp_path / "unpacked_dest"
+        unpack_oap_archive(ro_oap, str(unpack_dest), require_rationale=True)
+        unpacked_organ = unpack_dest / "engram" / "organ.py"
+        assert os.stat(unpacked_organ).st_mode & stat.S_IWUSR
+    finally:
+        # Restore permissions so pytest tmp_path cleanup succeeds cleanly
+        for d in (ro_builtin_root, ro_builtin_root / "organs", engram_src, engram_pkg):
+            try:
+                os.chmod(d, 0o755)
+            except OSError:
+                pass
+        for f in (manifest_file, init_file, organ_file, rationale_file):
+            try:
+                os.chmod(f, 0o644)
+            except OSError:
+                pass
+
+

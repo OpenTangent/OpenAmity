@@ -1,0 +1,31 @@
+{
+  "manifest_version": 1,
+  "engram_id": "email",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "EmailTool",
+  "description": "IMAP/SMTP/OAuth2 email with local archive and dormant monitor",
+  "required_capabilities": [
+    "network",
+    "credentials",
+    "filesystem_agent",
+    "pulse_emit"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:EmailTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

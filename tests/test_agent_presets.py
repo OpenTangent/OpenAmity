@@ -35,8 +35,8 @@ def temp_environment(monkeypatch):
 
 def test_all_eight_presets_exist_and_valid():
     """Verify that all 8 required presets exist and adhere to structure contracts."""
-    assert len(AGENT_PRESETS) == 8
-    expected_ids = ["amy", "alex", "nova", "sage", "rowan", "iris", "marcus", "maya"]
+    assert len(AGENT_PRESETS) == 9
+    expected_ids = ["amy", "alex", "nova", "sage", "rowan", "iris", "marcus", "maya", "clara"]
     assert list(AGENT_PRESETS.keys()) == expected_ids
 
     for pid in expected_ids:
@@ -84,7 +84,7 @@ def test_all_eight_presets_exist_and_valid():
 def test_get_preset_and_list_presets():
     """Verify get_preset and list_presets utility functions."""
     all_presets = list_presets()
-    assert len(all_presets) == 8
+    assert len(all_presets) == 9
 
     # Case insensitivity
     assert get_preset("NOVA")["name"] == "Nova"
@@ -96,7 +96,7 @@ def test_get_preset_and_list_presets():
 def test_preset_selection_prepopulates_ui(qapp):
     """Verify that selecting presets in SettingsPanelWidget pre-populates all subsequent panels."""
     panel = SettingsPanelWidget()
-    assert len(panel.preset_cards) == 8
+    assert len(panel.preset_cards) == 9
 
     # 1. Select Nova (Research Partner)
     panel.select_preset("nova")
@@ -285,7 +285,7 @@ def test_preset_cards_selected_style_and_visibility(qapp):
     panel.show()
     qapp.processEvents()
 
-    assert len(panel.preset_cards) == 8
+    assert len(panel.preset_cards) == 9
 
     # All cards must be visible (no accordion collapsing) and have minimum height 155
     for pid, card in panel.preset_cards.items():

@@ -7,9 +7,9 @@ import qrcode
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton,
                                QLabel, QLineEdit, QTextEdit, QComboBox, QCheckBox,
                                QRadioButton, QButtonGroup, QStackedWidget, QListWidget, QInputDialog, QSlider,
-                               QSpinBox, QScrollArea, QFrame, QFileDialog, QMessageBox, QDialog,
+                               QSpinBox, QTimeEdit, QScrollArea, QFrame, QFileDialog, QMessageBox, QDialog,
                                QProgressBar)
-from PySide6.QtCore import Qt, Signal, QObject, QEvent, QTimer, QThread, QUrl
+from PySide6.QtCore import Qt, Signal, QObject, QEvent, QTimer, QThread, QUrl, QTime
 from PySide6.QtGui import QPixmap, QImage
 try:
     from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -1413,7 +1413,7 @@ class SettingsPanelWidget(QWidget):
 
         guide = QLabel(
             "Select an agent preset archetype to begin. Selecting a preset pre-populates your agent's "
-            "name, personality, core values, overarching goals, and voice profile. You can customize "
+            "name, personality, core values, aspirations, and voice profile. You can customize "
             "any of these settings in the following wizard steps."
         )
         guide.setWordWrap(True)
@@ -1459,7 +1459,7 @@ class SettingsPanelWidget(QWidget):
         if hasattr(self, 'ui_base_personality'):
             self.ui_base_personality.setPlainText(preset.get("base_personality", ""))
 
-        # Values & Goals
+        # Values & Aspirations (legacy preset key 'overarching_goals' and attribute 'ui_overarching_goals' retained for backward compatibility)
         if hasattr(self, 'ui_core_values'):
             self.ui_core_values.set_items(preset.get("core_values", []))
         if hasattr(self, 'ui_overarching_goals'):
@@ -1560,7 +1560,7 @@ class SettingsPanelWidget(QWidget):
 
     def build_agent_values_goals(self):
         panel, main_layout, _ = self.create_panel_container(
-            "Agent Values and Goals")
+            "Agent Values and Aspirations")
 
         # 1. Core Values Card
         card_values, layout_values = self.create_card_container()
@@ -1588,17 +1588,17 @@ class SettingsPanelWidget(QWidget):
 
         main_layout.addSpacing(10)
 
-        # 2. Overarching Goals Card
+        # 2. Aspirations Card (persisted under legacy 'core.agent.overarching-goals' key for backward compatibility)
         card_goals, layout_goals = self.create_card_container()
 
-        self.lbl_goals_header = QLabel("<b>Overarching Goals</b>")
+        self.lbl_goals_header = QLabel("<b>Aspirations</b>")
         self.lbl_goals_header.setStyleSheet(
             "background-color: transparent; font-size: 16px;")
         layout_goals.addWidget(self.lbl_goals_header)
 
         guide_goals = QLabel(
-            "The persistent long-term missions and strategic aspirations your agent proactively strives to accomplish.<br>"
-            "<i>Recommended: 2–4 overarching goals for sustained agency across conversations and autonomy pulses.</i>")
+            "The persistent long-term missions and guiding aspirations your agent proactively strives toward.<br>"
+            "<i>Recommended: 2–4 aspirations for sustained agency across conversations and autonomy pulses.</i>")
         guide_goals.setTextFormat(Qt.RichText)
         guide_goals.setWordWrap(True)
         guide_goals.setStyleSheet(
@@ -1606,9 +1606,9 @@ class SettingsPanelWidget(QWidget):
         layout_goals.addWidget(guide_goals)
 
         self.ui_overarching_goals = EditableItemListWidget(
-            add_button_text="+ Add Goal",
+            add_button_text="+ Add Aspiration",
             placeholder_text="e.g. Eradicate Communication Silos (Proactively bridge gaps between isolated groups)",
-            empty_message="No overarching goals defined yet. Click '+ Add Goal' below to add one.")
+            empty_message="No aspirations defined yet. Click '+ Add Aspiration' below to add one.")
         layout_goals.addWidget(self.ui_overarching_goals)
         main_layout.addWidget(card_goals)
 
@@ -1619,7 +1619,7 @@ class SettingsPanelWidget(QWidget):
 
         def update_goals_header(count):
             self.lbl_goals_header.setText(
-                f"<b>Overarching Goals</b> <span style='color: #888; font-size: 14px;'>({count})</span>")
+                f"<b>Aspirations</b> <span style='color: #888; font-size: 14px;'>({count})</span>")
 
         self.ui_core_values.count_changed.connect(update_values_header)
         self.ui_overarching_goals.count_changed.connect(update_goals_header)
@@ -2909,6 +2909,32 @@ class SettingsPanelWidget(QWidget):
         layout1.addWidget(self.ui_agency_limit)
         layout1.addWidget(self.create_tip(
             "Sets the maximum token consumption before the agent becomes fully fatigued and must execute an autonomous sleep cycle to consolidate memories and reset context. Default: 400,000 tokens.<br><i>Tip: Most modern models support 500k to 1M+ tokens, but some models or providers have smaller context windows. Ensure your limit leaves enough room in your model's context window for a sleep cycle to run without interruption.</i>"))
+
+        self.ui_quiet_hours_enabled = QCheckBox("Enable Circadian Quiet Hours (Overnight Auto-Sleep)")
+        self.ui_quiet_hours_enabled.setChecked(True)
+        layout1.addWidget(self.ui_quiet_hours_enabled)
+
+        qh_row = QHBoxLayout()
+        qh_row.addWidget(QLabel("Quiet Hours Window:"))
+        self.ui_quiet_hours_start = QTimeEdit()
+        self.ui_quiet_hours_start.setDisplayFormat("HH:mm")
+        self.ui_quiet_hours_start.setTime(QTime(22, 0))
+        qh_row.addWidget(self.ui_quiet_hours_start)
+        qh_row.addWidget(QLabel("to"))
+        self.ui_quiet_hours_end = QTimeEdit()
+        self.ui_quiet_hours_end.setDisplayFormat("HH:mm")
+        self.ui_quiet_hours_end.setTime(QTime(6, 0))
+        qh_row.addWidget(self.ui_quiet_hours_end)
+        qh_row.addStretch()
+        layout1.addLayout(qh_row)
+
+        def _sync_quiet_hours_inputs(checked: bool):
+            self.ui_quiet_hours_start.setEnabled(bool(checked))
+            self.ui_quiet_hours_end.setEnabled(bool(checked))
+
+        self.ui_quiet_hours_enabled.toggled.connect(_sync_quiet_hours_inputs)
+        layout1.addWidget(self.create_tip(
+            "During quiet hours, unattended non-empty sessions automatically consolidate after ~25 minutes of inactivity so agents wake up refreshed each morning without interrupting active chats."))
 
         main_layout.addWidget(card1)
 
@@ -4735,6 +4761,7 @@ class SettingsPanelWidget(QWidget):
                 ]
             self.ui_core_values.set_items(core_values)
 
+            # User/agent-facing 'Aspirations' are intentionally stored under the legacy 'core.agent.overarching-goals' key on disk.
             goals = self.settings.get("core.agent.overarching-goals", [])
             if not goals:
                 goals = [
@@ -5046,6 +5073,18 @@ class SettingsPanelWidget(QWidget):
             self.ui_agency_limit.setValue(limit)
             self.ui_agency_limit_val.setText(f"{limit:,} tokens")
 
+            if hasattr(self, 'ui_quiet_hours_enabled'):
+                qh_enabled = bool(self.settings.get("core.somatic.quiet-hours-enabled", True))
+                self.ui_quiet_hours_enabled.setChecked(qh_enabled)
+                start_str = str(self.settings.get("core.somatic.quiet-hours-start", "22:00") or "22:00")
+                end_str = str(self.settings.get("core.somatic.quiet-hours-end", "06:00") or "06:00")
+                t_start = QTime.fromString(start_str, "HH:mm")
+                t_end = QTime.fromString(end_str, "HH:mm")
+                self.ui_quiet_hours_start.setTime(t_start if t_start.isValid() else QTime(22, 0))
+                self.ui_quiet_hours_end.setTime(t_end if t_end.isValid() else QTime(6, 0))
+                self.ui_quiet_hours_start.setEnabled(qh_enabled)
+                self.ui_quiet_hours_end.setEnabled(qh_enabled)
+
             whitelist = self.settings.get("core.auto-pulse.whitelist", [])
             self.ui_whatsapp_whitelist.clear()
             self.ui_whatsapp_whitelist.addItems(whitelist)
@@ -5109,6 +5148,7 @@ class SettingsPanelWidget(QWidget):
 
             core_values = self.ui_core_values.get_items()
             self.settings.set("core.agent.core-values", core_values)
+            # User/agent-facing 'Aspirations' are intentionally persisted under the legacy 'core.agent.overarching-goals' key on disk.
             goals = self.ui_overarching_goals.get_items()
             self.settings.set("core.agent.overarching-goals", goals)
 
@@ -5313,6 +5353,10 @@ class SettingsPanelWidget(QWidget):
             self.settings.set("core.somatic.token-usage-limit", limit_val)
             self.settings.set("core.somatic.session-token-cap", limit_val)
             self.settings.set("core.somatic.cognitive-budget", limit_val)
+            if hasattr(self, 'ui_quiet_hours_enabled'):
+                self.settings.set("core.somatic.quiet-hours-enabled", self.ui_quiet_hours_enabled.isChecked())
+                self.settings.set("core.somatic.quiet-hours-start", self.ui_quiet_hours_start.time().toString("HH:mm"))
+                self.settings.set("core.somatic.quiet-hours-end", self.ui_quiet_hours_end.time().toString("HH:mm"))
             whitelist = [self.ui_whatsapp_whitelist.item(
                 i).text() for i in range(self.ui_whatsapp_whitelist.count())]
             self.settings.set("core.auto-pulse.whitelist", whitelist)

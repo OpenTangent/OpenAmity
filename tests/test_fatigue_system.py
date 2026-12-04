@@ -165,18 +165,17 @@ def test_hysteresis_threshold_alerts(tmp_path):
     assert "SYSTEM ALERT" not in resp_text
     assert orch._last_notified_fatigue_threshold == 0
 
-    # 2. Cross 50% (55%) -> 50% threshold alert attached
+    # 2. Cross 50% (55%) -> 50% imperative alert retired (passive bearings/stamps used instead)
     orch.session_fatigue_tokens = 220000
     calls = [DummyCall("DateTime_now", {"tz": "UTC"})]
     orch._async_tool_execution(calls, current_weight=220000)
 
     sent_responses = orch.gemini_worker.send_function_responses.call_args[0][0]
     resp_text = sent_responses[0][1]["result"]
-    assert "SYSTEM ALERT: Fatigue is at 55%" in resp_text
-    assert "Pulse_schedule_pulse" in resp_text
-    assert orch._last_notified_fatigue_threshold == 50
+    assert "SYSTEM ALERT" not in resp_text
+    assert orch._last_notified_fatigue_threshold == 0
 
-    # 3. Still between 50% and 90% (70%) -> Hysteresis suppresses duplicate alert
+    # 3. Still below 90% (70%) -> No alert
     orch.session_fatigue_tokens = 280000
     calls = [DummyCall("DateTime_now", {"tz": "GMT"})]
     orch._async_tool_execution(calls, current_weight=280000)
@@ -184,17 +183,18 @@ def test_hysteresis_threshold_alerts(tmp_path):
     sent_responses = orch.gemini_worker.send_function_responses.call_args[0][0]
     resp_text = sent_responses[0][1]["result"]
     assert "SYSTEM ALERT" not in resp_text
-    assert orch._last_notified_fatigue_threshold == 50
+    assert "Somatic notice" not in resp_text
+    assert orch._last_notified_fatigue_threshold == 0
 
-    # 4. Cross 90% (92%) -> Critical alert attached
+    # 4. Cross 90% (92%) -> Concise factual 90% somatic notice attached
     orch.session_fatigue_tokens = 368000
     calls = [DummyCall("DateTime_now", {"format": "iso"})]
     orch._async_tool_execution(calls, current_weight=368000)
 
     sent_responses = orch.gemini_worker.send_function_responses.call_args[0][0]
     resp_text = sent_responses[0][1]["result"]
-    assert "SYSTEM ALERT: Fatigue is at 92%" in resp_text
-    assert "Critical fatigue reached" in resp_text
+    assert "Somatic notice: 92% token capacity reached" in resp_text
+    assert "System_sleep" in resp_text
     assert orch._last_notified_fatigue_threshold == 90
 
 
@@ -238,10 +238,12 @@ def test_post_sleep_reset_and_reprimand(tmp_path):
     assert orch._last_notified_fatigue_threshold == 0
     assert orch._hard_fatigue_limit_hit is False
 
-    # Reprimand notice should be present in last_action_result
+    # Calm factual emergency recovery notice should be present in last_action_result
     assert orch.last_action_result is not None
-    assert "You failed to adequately halt cognition before your fatigue limit was reached" in orch.last_action_result
-    assert "System_sleep" in orch.last_action_result
+    assert "Completed emergency consolidation at 100% token capacity" in orch.last_action_result
+    assert "failed to adequately halt cognition" not in orch.last_action_result
+    assert orch.settings_manager.set.called
+    assert orch.settings_manager.set.call_args[0][0] == "core.auto-pulse.last-sleep-cycle"
 
     # Case B: Post-sleep after normal scheduled sleep cycle
     orch._is_sleep_cycle = True
@@ -349,7 +351,7 @@ def test_somatic_voice_modulation_subdued(tmp_path):
 
 
 def test_explicit_sleep_cycle_trigger(tmp_path):
-    """Verify orchestrator trigger_sleep_cycle fires sleep pulse, sets timestamp, and validates guards."""
+    """Verify orchestrator trigger_sleep_cycle fires sleep pulse, tracks attempt backoff, and does NOT stamp last-sleep-cycle prematurely."""
     orch = _create_mock_orchestrator(tmp_path, token_limit=400000)
 
     # 1. Normal invocation with reason
@@ -361,12 +363,9 @@ def test_explicit_sleep_cycle_trigger(tmp_path):
     assert "Idle for 1.5 hours with 60% fatigue" in call_args[0][1]
     assert call_args[0][2] == "sleep_cycle"
 
-    # Verify settings timestamp updated
-    assert orch.settings_manager.set.called
-    set_args = orch.settings_manager.set.call_args[0]
-    assert set_args[0] == "core.auto-pulse.last-sleep-cycle"
-    assert set_args[1] > 0
-    assert orch.settings_manager.save.called
+    # Attempt timestamp recorded, persistent last-sleep-cycle NOT stamped until confirmed completion
+    assert getattr(orch, "_last_sleep_attempt_ts", 0.0) > 0
+    assert not orch.settings_manager.set.called
 
     # 2. Guard: Cannot trigger when already in sleep cycle
     orch._is_sleep_cycle = True

@@ -45,6 +45,7 @@ def test_all_tools_have_icons_and_colors():
     # Subagent and Terminal must declare their respective async commands
     subagent_cls = Tool.get_tool_class("Subagent")
     assert "spawn" in subagent_cls.async_commands
+    assert "message" in subagent_cls.async_commands
 
     terminal_cls = Tool.get_tool_class("Terminal")
     assert "run_async" in terminal_cls.async_commands
@@ -330,5 +331,138 @@ def test_execute_tool_call_call_id_routing():
         call_id="pip-async-99"
     )
     assert received_kwargs.get("_call_id") == "pip-async-99"
+
+
+def test_tool_pip_tooltip_deletion_no_uaf(qapp):
+    """Verify deleting ToolPips after tooltip hover does not trigger QTipLabel UAF on mouseMove."""
+    import gc
+    from PySide6.QtWidgets import QWidget, QToolTip
+    from PySide6.QtCore import QEvent, QPoint, QPointF
+    from PySide6.QtGui import QEnterEvent, QMouseEvent
+
+    parent_win = QWidget()
+    parent_win.resize(300, 200)
+    parent_win.show()
+
+    mgr = ToolPipManager(container=parent_win, overlay_parent=parent_win)
+    mgr.add_pip("p1", "Terminal", "💻", "#F39C12", "Terminal_run: ls", is_async=False)
+    mgr.add_pip("p2", "MemPalace", "🧠", "#CD853F", "MemPalace_get_memory: id=1", is_async=False)
+    qapp.processEvents()
+
+    pip1, pip2 = mgr.sync_pips
+    enter_ev = QEnterEvent(QPointF(12, 12), QPointF(12, 12), QPointF(50, 50))
+    qapp.sendEvent(pip1, enter_ev)
+    qapp.processEvents()
+    qapp.sendEvent(pip2, enter_ev)
+    qapp.processEvents()
+    assert QToolTip.isVisible()
+
+    # Clear pips (hide + deleteLater) while QTipLabel's 300ms hide timer is pending
+    mgr.clear()
+    del pip1, pip2
+    gc.collect()
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    for tl in qapp.topLevelWidgets():
+        if tl.metaObject().className() == "QTipLabel" and tl.isVisible():
+            move_ev = QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(5, 5),
+                QPointF(55, 55),
+                Qt.NoButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            )
+            qapp.sendEvent(tl, move_ev)
+
+    # Also verify standalone ToolPip with parent=None survives deletion while tooltip is open
+    standalone = ToolPip(
+        call_id="solo",
+        tool_name="Browser",
+        icon="🌍",
+        color="#3B82F6",
+        call_text="Browser_navigate: url='https://example.com'",
+        is_async=False,
+        parent=None,
+    )
+    standalone.show()
+    qapp.processEvents()
+    qapp.sendEvent(standalone, enter_ev)
+    qapp.processEvents()
+    QToolTip.hideText()
+    standalone.hide()
+    standalone.deleteLater()
+    del standalone
+    gc.collect()
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    for tl in qapp.topLevelWidgets():
+        if tl.metaObject().className() == "QTipLabel" and tl.isVisible():
+            move_ev = QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(5, 5),
+                QPointF(55, 55),
+                Qt.NoButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            )
+            qapp.sendEvent(tl, move_ev)
+
+    parent_win.close()
+    parent_win.deleteLater()
+    qapp.processEvents()
+
+
+def test_tool_pip_fading_blocks_tooltip_and_preserves_other_pip_tooltip(qapp):
+    """Verify fading pips suppress tooltips and only dismiss their own active tooltip."""
+    from PySide6.QtWidgets import QWidget, QToolTip
+    from PySide6.QtCore import QEvent, QPoint, QPointF
+    from PySide6.QtGui import QEnterEvent, QHelpEvent
+
+    parent_win = QWidget()
+    parent_win.resize(300, 200)
+    parent_win.show()
+
+    pip1 = ToolPip("f1", "Terminal", "💻", "#F39C12", "Terminal_run: pwd", False, parent=parent_win)
+    pip2 = ToolPip("f2", "WebSearch", "🔍", "#00BCD4", "WebSearch_search: q='test'", False, parent=parent_win)
+    pip1.move(2, 2)
+    pip2.move(30, 2)
+    pip1.show()
+    pip2.show()
+    qapp.processEvents()
+
+    # 1. Hover pip2 so its tooltip is visible, then fade pip1 -> pip2's tooltip must stay visible
+    enter_ev = QEnterEvent(QPointF(12, 12), QPointF(12, 12), QPointF(50, 50))
+    qapp.sendEvent(pip2, enter_ev)
+    qapp.processEvents()
+    assert QToolTip.isVisible()
+    assert "WebSearch" in QToolTip.text()
+
+    pip1.start_fade()
+    qapp.processEvents()
+    assert QToolTip.isVisible()
+    assert "WebSearch" in QToolTip.text()
+
+    # 2. Attempting to trigger enterEvent or QEvent.ToolTip on fading pip1 must not show pip1's tooltip
+    qapp.sendEvent(pip1, enter_ev)
+    help_ev = QHelpEvent(QEvent.ToolTip, QPoint(12, 12), QPoint(50, 50))
+    qapp.sendEvent(pip1, help_ev)
+    qapp.processEvents()
+    assert "Terminal" not in QToolTip.text()
+    assert "WebSearch" in QToolTip.text()
+
+    # 3. Fading pip2 dismisses its own tooltip even when underMouse() is False
+    pip2.start_fade()
+    deadline = time.monotonic() + 0.6
+    while QToolTip.isVisible() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert not QToolTip.isVisible()
+
+    parent_win.close()
+    parent_win.deleteLater()
+    qapp.processEvents()
 
 

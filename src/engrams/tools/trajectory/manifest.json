@@ -1,0 +1,30 @@
+{
+  "manifest_version": 1,
+  "engram_id": "trajectory",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": true,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "TrajectoryTool",
+  "description": "Teleological goals, tasks, bearings, and horizon guard",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "interoception"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:TrajectoryTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

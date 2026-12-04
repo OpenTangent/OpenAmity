@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "openrouter_worker",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "OpenRouterWorker",
+  "description": "OpenRouter unified cognitive worker",
+  "required_capabilities": [
+    "network",
+    "credentials"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [
+      "engram.worker:OpenRouterWorker"
+    ],
+    "tools": [],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

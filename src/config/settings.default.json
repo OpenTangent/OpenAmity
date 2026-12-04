@@ -172,7 +172,7 @@
       "decay_per_minute": 0.002,
       "max_coactivation_set": 16,
       "gamma": 0.6,
-      "leak": 0.8,
+      "leak": 0.3575,
       "dissipation": 0.05,
       "dt": 0.1,
       "n_steps": 25,
@@ -183,7 +183,14 @@
       "priming_morpho_min_potential": 0.32,
       "priming_max_chars": 750,
       "search_associative_hint": true,
-      "search_associative_min_potential": 0.35
+      "search_associative_min_potential": 0.35,
+      "dialectical_surfacing_enabled": true,
+      "dialectical_min_weight": 0.40,
+      "superseded_damping_factor": 0.25,
+      "contradicts_decay_floor_mult": 2.0,
+      "max_surprise_factor": 2.5,
+      "baseline_potential_enabled": false,
+      "surprise_plasticity_enabled": false
     },
     "memory_budgets": {
       "sanctuary_max_chars": 4800,
@@ -193,7 +200,36 @@
     },
     "somatic": {
       "token-usage-limit": 400000,
-      "session-token-cap": 400000
+      "session-token-cap": 400000,
+      "quiet-hours-enabled": true,
+      "quiet-hours-start": "22:00",
+      "quiet-hours-end": "06:00",
+      "sleep-episodes-threshold": 20,
+      "sleep-messages-threshold": 180,
+      "sleep-wake-hours-threshold": 14.0
+    },
+    "sleep": {
+      "beat3_enabled": true,
+      "beat3_on_emergency": false,
+      "beat3_min_age_gap_days": 3,
+      "beat3_min_novelty_score": 0.75,
+      "beat3_max_bridges": 3
+    },
+    "interoception": {
+      "enabled": true,
+      "stale_stm_hours": 72,
+      "pred_error_max_age_days": 7.0,
+      "wake_line_max_chars": 320
+    },
+    "perception": {
+      "substrate_notices_enabled": true,
+      "modality_fidelity_notices": true,
+      "trace_buffer_size": 5,
+      "near_miss_limit": 3
+    },
+    "budget": {
+      "rolling_daily_token_cap": 0,
+      "rolling_weekly_token_cap": 0
     },
     "auto-pulse": {
       "whitelist": [],

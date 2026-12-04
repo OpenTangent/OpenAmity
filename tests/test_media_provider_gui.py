@@ -150,7 +150,7 @@ def test_cognitive_provider_panel_order_and_voice_autofill(qapp, tmp_path, monke
     # 0: Agent Presets
     # 1: Cognitive Provider
     # 2: Basic Agent Settings
-    # 3: Agent Values and Goals
+    # 3: Agent Values and Aspirations
     # 4: Agent Voice
     # 5: Media Provider
     # 6: Social Accounts

@@ -308,7 +308,7 @@ def test_weighted_degree_normalisation(temp_agent_environment):
     A hub with 20 weak edges (W=1) does not out-rank a specific neighbour with one strong edge (W=8) to the target.
     """
     palace_path = os.path.join(temp_agent_environment, "palace")
-    layer = MorphologicalMemoryLayer(palace_path=palace_path, gamma=0.6, leak=0.8, dissipation=0.05, dt=0.1, n_steps=25)
+    layer = MorphologicalMemoryLayer(palace_path=palace_path, gamma=0.6, leak=0.3575, dissipation=0.05, dt=0.1, n_steps=25)
 
     layer.register_drawer("target_T")
     layer.register_drawer("neighbor_N")
@@ -317,19 +317,19 @@ def test_weighted_degree_normalisation(temp_agent_environment):
     # Neighbor N has 1 strong edge to Target T: W = 8.0
     now = "2026-09-18T00:00:00+00:00"
     with layer._get_conn() as conn:
-        conn.execute("INSERT INTO morpho_edges VALUES ('target_T', 'neighbor_N', 8.0, ?, ?)", (now, now))
-        conn.execute("INSERT INTO morpho_edges VALUES ('neighbor_N', 'target_T', 8.0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES ('target_T', 'neighbor_N', 8.0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES ('neighbor_N', 'target_T', 8.0, ?, ?)", (now, now))
 
         # Hub H has 1 weak edge to Target T: W = 1.0
-        conn.execute("INSERT INTO morpho_edges VALUES ('target_T', 'hub_H', 1.0, ?, ?)", (now, now))
-        conn.execute("INSERT INTO morpho_edges VALUES ('hub_H', 'target_T', 1.0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES ('target_T', 'hub_H', 1.0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES ('hub_H', 'target_T', 1.0, ?, ?)", (now, now))
 
         # Hub H has 19 other weak edges: W = 1.0
         for i in range(19):
             other = f"other_{i}"
             conn.execute("INSERT INTO morpho_nodes (drawer_id, wing, room, created_at, last_activated) VALUES (?, 'default', 'general', ?, ?)", (other, now, now))
-            conn.execute("INSERT INTO morpho_edges VALUES ('hub_H', ?, 1.0, ?, ?)", (other, now, now))
-            conn.execute("INSERT INTO morpho_edges VALUES (?, 'hub_H', 1.0, ?, ?)", (other, now, now))
+            conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES ('hub_H', ?, 1.0, ?, ?)", (other, now, now))
+            conn.execute("INSERT INTO morpho_edges (source_id, target_id, weight, created_at, last_reinforced) VALUES (?, 'hub_H', 1.0, ?, ?)", (other, now, now))
 
     results = layer.relax_setpoint(["target_T"], n_steps=25, top_k=5)
     potentials = {did: pot for did, pot in results}
@@ -372,3 +372,78 @@ def test_mempalace_tool_commands(temp_agent_environment):
     assert "drawer_g1" in sp["target_drawers"]
     assert "drawer_g2" in sp["target_drawers"]
 
+
+def test_strict_contraction_rejects_supercritical_leak(temp_agent_environment):
+    """v1.0.0 mathematical repair: supercritical leak >= gamma + dissipation must be rejected."""
+    import pytest
+    palace_path = os.path.join(temp_agent_environment, "palace_contraction")
+    with pytest.raises(ValueError, match="Supercritical coupling"):
+        MorphologicalMemoryLayer(palace_path=palace_path, gamma=0.6, leak=0.8, dissipation=0.05, dt=0.1)
+
+    layer = MorphologicalMemoryLayer(palace_path=palace_path)
+    assert layer.leak == 0.3575
+    with pytest.raises(ValueError, match="Supercritical coupling"):
+        layer.update_parameters(leak=0.65)
+    assert layer.leak == 0.3575
+
+
+def test_legacy_supercritical_leak_migration_persists_once(temp_agent_environment, caplog):
+    """Legacy supercritical leak in settings.json must migrate and persist once without repeating warnings."""
+    import json
+    import logging
+    from core.settings_manager import SettingsManager
+
+    agent_id = "test-legacy-leak-agent"
+    SettingsManager.remove_instance(agent_id=agent_id)
+    settings = SettingsManager(agent_id=agent_id)
+    settings.set("core.morphological_memory.leak", 0.8)
+    settings.save()
+    settings_path = settings.settings_file
+    SettingsManager.remove_instance(agent_id=agent_id)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        mgr = MemPalaceManager(agent_id=agent_id)
+    assert mgr.morpho_layer is not None
+    assert mgr.morpho_layer.leak == pytest.approx(0.3575)
+
+    with open(settings_path, "r", encoding="utf-8") as f:
+        disk_data = json.load(f)
+    assert disk_data["core"]["morphological_memory"]["leak"] == pytest.approx(0.3575)
+
+    assert any(
+        r.levelno == logging.INFO and "supercritical" in r.message.lower()
+        for r in caplog.records
+    )
+    assert not any(
+        r.levelno >= logging.WARNING and "supercritical" in r.message.lower()
+        for r in caplog.records
+    )
+
+    # Simulate a second startup: no migration or supercritical log should appear
+    caplog.clear()
+    SettingsManager.remove_instance(agent_id=agent_id)
+    with caplog.at_level(logging.INFO):
+        mgr2 = MemPalaceManager(agent_id=agent_id)
+    assert mgr2.morpho_layer is not None
+    assert mgr2.morpho_layer.leak == pytest.approx(0.3575)
+    assert not any("supercritical" in r.message.lower() for r in caplog.records)
+
+    # Mutate back to a supercritical leak and reload_settings(): should clamp and persist
+    sm = SettingsManager(agent_id=agent_id)
+    sm.set("core.morphological_memory.leak", 0.9)
+    sm.save()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        mgr2.reload_settings()
+    assert mgr2.morpho_layer.leak == pytest.approx(0.3575)
+    with open(settings_path, "r", encoding="utf-8") as f:
+        disk_data_reloaded = json.load(f)
+    assert disk_data_reloaded["core"]["morphological_memory"]["leak"] == pytest.approx(0.3575)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        mgr2.reload_settings()
+    assert not any("supercritical" in r.message.lower() for r in caplog.records)
+    SettingsManager.remove_instance(agent_id=agent_id)

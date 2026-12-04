@@ -46,6 +46,8 @@ class ToolPip(QWidget):
         self.target_x = 2.0
         self.current_opacity = 1.0
         self.pulse_phase = 0.0
+        self._tooltip_html: str = ""
+        self._tooltip_active: bool = False
 
         # Rich HTML tooltip (max 512 characters with trailing ellipses)
         self._setup_tooltip()
@@ -66,31 +68,70 @@ class ToolPip(QWidget):
             f"{escaped_call}</div>"
             f"</div>"
         )
+        self._tooltip_html = tooltip_html
         self.setToolTip(tooltip_html)
+
+    def _show_tooltip(self, global_pos: QPoint):
+        """Show this pip's tooltip safely if the pip is still active and visible."""
+        if self.state != "visible" or not self.isVisible():
+            return
+        tooltip_text = self._tooltip_html or self.toolTip()
+        if not tooltip_text:
+            return
+        # Qt 6's singleton QTipLabel stores the `widget` arg as an unguarded raw pointer
+        # and only dereferences it in QTipLabel::mouseMoveEvent when a non-null rect
+        # is supplied. Anchor to the long-lived parent and omit rect to avoid UAF on
+        # pip deletion while QToolTip's 300ms hide timer is still pending.
+        anchor = self.parentWidget() or self
+        QToolTip.showText(global_pos, tooltip_text, anchor)
+        self._tooltip_active = True
+
+    def _hide_tooltip(self):
+        """Dismiss the tooltip if it belongs to this pip, without disturbing peers."""
+        was_active = self._tooltip_active
+        self._tooltip_active = False
+        if not self._tooltip_html:
+            return
+        if QToolTip.isVisible():
+            if QToolTip.text() == self._tooltip_html:
+                QToolTip.hideText()
+        elif was_active or self.underMouse():
+            QToolTip.hideText()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.ToolTip:
+            if self.state == "visible" and self.isVisible():
+                self._show_tooltip(event.globalPos())
+            else:
+                self._hide_tooltip()
+            event.accept()
+            return True
+        return super().event(event)
 
     def enterEvent(self, event):
         super().enterEvent(event)
-        tooltip_text = self.toolTip()
-        if tooltip_text:
-            # Display tooltip instantly on hover without waiting for Qt default delay
-            QToolTip.showText(QCursor.pos(), tooltip_text, self, self.rect())
+        # Display tooltip instantly on hover without waiting for Qt default delay
+        self._show_tooltip(QCursor.pos())
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        QToolTip.hideText()
+        self._hide_tooltip()
 
     def hideEvent(self, event):
+        self._hide_tooltip()
         super().hideEvent(event)
-        if self.underMouse():
-            QToolTip.hideText()
+
+    def closeEvent(self, event):
+        self._hide_tooltip()
+        super().closeEvent(event)
 
     def start_fade(self):
         if self.state != "fading":
             self.state = "fading"
             self.fade_start_time = time.monotonic()
             self.fade_start_opacity = self.current_opacity
-            if self.underMouse():
-                QToolTip.hideText()
+            self._hide_tooltip()
+            self.setToolTip("")
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -346,6 +387,8 @@ class ToolPipManager(QObject):
 
         for pip in dead_pips:
             self.fading_pips.remove(pip)
+            pip.state = "dead"
+            pip._hide_tooltip()
             pip.hide()
             pip.deleteLater()
 
@@ -357,6 +400,8 @@ class ToolPipManager(QObject):
         self.animation_timer.stop()
         all_pips = self.sync_pips + self.async_pips + self.fading_pips
         for pip in all_pips:
+            pip.state = "dead"
+            pip._hide_tooltip()
             pip.hide()
             pip.deleteLater()
         self.sync_pips.clear()

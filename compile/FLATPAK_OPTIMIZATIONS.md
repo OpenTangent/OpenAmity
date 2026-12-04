@@ -29,6 +29,7 @@ The unoptimized baseline Flatpak weighed **~3,435 MB (~3.44 GB)** installed. Thr
 - **Behavior**:
   - `BrowserManager` enforces `os="linux"` when launching `AsyncCamoufox`. On Linux hosts, authentic Linux fingerprints avoid anti-bot OS/TCP-stack mismatches.
   - If Camoufox is not yet installed, `BrowserManager` emits a one-time message `[System: Downloading stealth browser engine (one-time setup)...]` to the conversation log, sets `effective_timeout = page_timeout + 300s`, downloads Camoufox via `camoufox.pkgman.camoufox_path()`, and immediately deletes `fonts/macos` and `fonts/windows` from the extracted directory.
+  - Because `/app/lib/python3.*/site-packages/fpgen/data` is read-only inside the Flatpak sandbox, `run_OpenAmity.sh` exports `CAMOUFOX_FPGEN_DATA="$XDG_CACHE_HOME/camoufox/fpgen_data"` and `BrowserManager` (`ensure_writable_fpgen_data_dir()`) redirects both `camoufox.fpgen_model` and `fpgen`'s runtime loaders to that persistent writable cache directory on demand (with SHA-256 verification and zero Flatpak image bloat).
 
 ### 2.2 PySide6 & `io.qt.PySide.BaseApp` Cleanup (`compile/com.openamity.OpenAmity.json`)
 - **Location**: `compile/com.openamity.OpenAmity.json` (`post-install`)

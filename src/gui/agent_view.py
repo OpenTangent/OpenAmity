@@ -256,7 +256,7 @@ class AgentView(QWidget):
         from gui.main_window import PromptTextEdit
         self.text_input = PromptTextEdit()
         self.text_input.returnPressed.connect(self.send_text_prompt)
-        self.text_input.textChanged.connect(self.orchestrator.user_interacted)
+        self.text_input.textChanged.connect(self._on_draft_text_changed)
         self.footer_layout.addWidget(self.text_input, 1)
 
         self.btn_send = QPushButton("⌯⌲")
@@ -543,6 +543,11 @@ class AgentView(QWidget):
             self.btn_mute.setToolTip("Mute Agent")
             self.btn_mute.setStyleSheet(
                 "QPushButton { background-color: #333; color: #FFF; border: 1px solid #555; border-radius: 5px; font-size: 16px; font-family: 'Ubuntu', 'DejaVu Sans', 'Noto Sans Symbols', 'Noto Sans Symbols2', 'FreeSans', sans-serif; padding-top: 5px; } QPushButton:hover { background-color: #444; }")
+
+    def _on_draft_text_changed(self):
+        if hasattr(self.orchestrator, "notify_draft_activity"):
+            has_text = bool(self.text_input.toPlainText().strip())
+            self.orchestrator.notify_draft_activity(has_text)
 
     def send_text_prompt(self):
         if self.orchestrator.is_paused:

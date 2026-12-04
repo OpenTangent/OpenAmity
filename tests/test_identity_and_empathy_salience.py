@@ -484,7 +484,7 @@ def test_trajectory_task_length_guard_and_legacy_clamp(isolated_env, tmp_path):
 
     traj_tool = TrajectoryTool(agent_id=agent_id)
     add_asp = traj_tool.execute(
-        "manage_aspirations",
+        "manage_goals",
         {
             "tier": "short_term",
             "action": "add",
@@ -493,7 +493,7 @@ def test_trajectory_task_length_guard_and_legacy_clamp(isolated_env, tmp_path):
             "sphere_level": 2,
         },
     )
-    assert "Aspiration added" in add_asp
+    assert "Goal added" in add_asp
     asp_id = traj_tool._load_data()["aspirations"]["short_term"][0]["id"]
 
     # Oversized task description rejected without writing
@@ -501,7 +501,7 @@ def test_trajectory_task_length_guard_and_legacy_clamp(isolated_env, tmp_path):
         "manage_tasks",
         {
             "action": "add",
-            "aspiration_id": asp_id,
+            "goal_id": asp_id,
             "description": "x" * 400,
         },
     )
@@ -513,7 +513,7 @@ def test_trajectory_task_length_guard_and_legacy_clamp(isolated_env, tmp_path):
         "manage_tasks",
         {
             "action": "add",
-            "aspiration_id": asp_id,
+            "goal_id": asp_id,
             "description": "Verify backup integrity checksums.",
             "why": "Ensure Andrew's mind snapshot restores cleanly.",
             "artifact_path": "~/Documents/Amity/checksum_audit.md",

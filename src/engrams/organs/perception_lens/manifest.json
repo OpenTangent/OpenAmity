@@ -1,0 +1,28 @@
+{
+  "manifest_version": 1,
+  "engram_id": "perception_lens",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Perception Lens",
+  "description": "Zero-baseline-token Unified Turn Mind-Trace organ populating the in-memory PerceptionTraceBuffer with substrate, modality fidelity, priming near-misses, prospective attractors, truncations, and channel health",
+  "required_capabilities": [
+    "memory_read"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:PerceptionLens"
+    ]
+  }
+}

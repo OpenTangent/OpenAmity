@@ -211,12 +211,54 @@ def test_r3_migrate_v2_fail_closed_and_dry_run(temp_memory_env):
     """
     R3 Regression:
     - Pre-migration snapshot failure aborts without mutating schema_version or tables.
-    - dry_run=True on empty graph must not write schema_version=2.
+    - dry_run=True on empty legacy v1 graph must not write schema_version=2.
+    - Calling migrate_v2() on a fresh Schema v3 graph must not downgrade schema_version.
     """
     palace_path = os.path.join(temp_memory_env, "agents", "r3-agent", "mempalace")
+    os.makedirs(palace_path, exist_ok=True)
+    db_path = os.path.join(palace_path, "morpho_graph.db")
+
+    # Seed a legacy v1 (unversioned) SQLite graph before initializing MorphologicalMemoryLayer
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE morpho_nodes (
+            drawer_id TEXT PRIMARY KEY,
+            wing TEXT NOT NULL DEFAULT 'default',
+            room TEXT NOT NULL DEFAULT 'general',
+            baseline_potential REAL DEFAULT 0.0,
+            created_at TEXT NOT NULL,
+            last_activated TEXT NOT NULL
+        );
+        CREATE TABLE morpho_edges (
+            source_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0,
+            created_at TEXT NOT NULL,
+            last_reinforced TEXT NOT NULL,
+            PRIMARY KEY (source_id, target_id)
+        );
+        CREATE TABLE morpho_setpoints (
+            goal_key TEXT PRIMARY KEY,
+            text_hash TEXT,
+            target_drawers_json TEXT NOT NULL,
+            explicit_drawers_json TEXT DEFAULT '[]',
+            corpus_revision INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'ok',
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE morpho_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
     layer = MorphologicalMemoryLayer(palace_path)
 
-    # 1. Dry run on empty graph
+    # 1. Dry run on empty legacy v1 graph
     dry_rep = layer.migrate_v2(dry_run=True)
     assert dry_rep.get("status") == "dry_run"
     with layer._get_conn() as c:
@@ -245,6 +287,14 @@ def test_r3_migrate_v2_fail_closed_and_dry_run(temp_memory_env):
         nodes = [r[0] for r in c.execute("SELECT drawer_id FROM morpho_nodes")]
         assert "drawer_x_chunk_000000" in nodes
         assert "drawer_x" not in nodes
+
+    # 3. Calling migrate_v2() on a fresh v3 graph must return already_migrated (3) and never downgrade
+    v3_palace = os.path.join(temp_memory_env, "agents", "r3-v3-agent", "mempalace")
+    v3_layer = MorphologicalMemoryLayer(v3_palace)
+    v3_rep = v3_layer.migrate_v2(dry_run=False)
+    assert v3_rep.get("status") == "already_migrated"
+    assert v3_rep.get("schema_version") == 3
+    assert v3_layer.get_schema_version() == 3
 
 
 def test_r5_identity_evolution_approval_rules(temp_memory_env, monkeypatch, tmp_path):

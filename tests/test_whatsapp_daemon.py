@@ -9,7 +9,7 @@ from unittest.mock import patch, MagicMock
 # Add src to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from core.whatsapp_daemon import WhatsAppDaemon
+from core.whatsapp_daemon import CHROME_EXPECTED_SHA256, WhatsAppDaemon
 
 pytestmark = [pytest.mark.integration]
 
@@ -113,6 +113,28 @@ def test_whatsapp_daemon_start_passes_port_env(temp_agent_environment):
         assert os.path.exists(daemon.port_file)
         with open(daemon.port_file, "r") as pf:
             assert pf.read().strip() == str(daemon.port)
+
+
+def test_whatsapp_daemon_copies_media_detect_module(temp_agent_environment):
+    daemon = WhatsAppDaemon(agent_id="agent-bridge-files")
+
+    with patch.object(daemon, "_find_chrome", return_value=True), \
+         patch.object(daemon, "_kill_orphaned_daemon"), \
+         patch("subprocess.Popen") as mock_popen, \
+         patch("threading.Thread"), \
+         patch("requests.get") as mock_get:
+        mock_process = MagicMock()
+        mock_process.pid = 23456
+        mock_process.stdout = MagicMock()
+        mock_process.stderr = MagicMock()
+        mock_popen.return_value = mock_process
+        mock_get.return_value.status_code = 200
+
+        daemon.start(force_update=False)
+
+        assert os.path.exists(os.path.join(daemon.bridge_dir, "server.js"))
+        assert os.path.exists(os.path.join(daemon.bridge_dir, "media_detect.js"))
+        assert os.path.exists(os.path.join(daemon.bridge_dir, "package.json"))
 
 
 def test_whatsapp_daemon_update_engine_asset(temp_agent_environment):
@@ -396,7 +418,7 @@ def test_whatsapp_daemon_concurrent_chrome_download_deduplication(temp_agent_env
         def update(self, data):
             pass
         def hexdigest(self):
-            return "167a098c4fdec156b58a9f678c90a84f9072d789f9c6e7b35496a6987b8b7ef8"
+            return CHROME_EXPECTED_SHA256
 
     results = []
     with patch("requests.get", side_effect=fake_get), \

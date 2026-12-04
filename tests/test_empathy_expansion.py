@@ -325,7 +325,7 @@ def test_trajectory_why_sphere_and_yolo_guard(isolated_env):
     """
     6. Verify:
        - Legacy trajectory.db without why/sphere_level columns migrates cleanly via ALTER TABLE.
-       - Trajectory_manage_aspirations persists why and sphere_level in both trajectory.json and trajectory.db.
+       - Trajectory_manage_goals persists why and sphere_level in both trajectory.json and trajectory.db.
        - Trajectory_get_bearings renders [S{sphere_level}], WHY / TO WHOM, and Coupled Anchor snippets.
        - Sphere 1 Horizon Guard advisory appears when fatigue >= 50% or low_token_mode is active.
     """
@@ -360,10 +360,10 @@ def test_trajectory_why_sphere_and_yolo_guard(isolated_env):
     assert "why" in cols
     assert "sphere_level" in cols
 
-    # Add a new aspiration with why and sphere_level via TrajectoryTool
+    # Add a new goal with why and sphere_level via TrajectoryTool
     traj_tool = TrajectoryTool(agent_id=agent_id)
     add_res = traj_tool.execute(
-        "manage_aspirations",
+        "manage_goals",
         {
             "tier": "medium_term",
             "action": "add",
@@ -373,7 +373,7 @@ def test_trajectory_why_sphere_and_yolo_guard(isolated_env):
             "sphere_level": 2,
         },
     )
-    assert "Aspiration added" in add_res
+    assert "Goal added" in add_res
 
     # Verify persistence in both trajectory.json and trajectory.db
     with open(os.path.join(agent_dir, "trajectory.json"), "r", encoding="utf-8") as f:
@@ -456,7 +456,7 @@ def test_oaa_snapshot_captures_empathy_structures(isolated_env, tmp_path):
     # 2. Populate Trajectory with why and sphere_level
     traj_tool = TrajectoryTool(agent_id=aid)
     traj_tool.execute(
-        "manage_aspirations",
+        "manage_goals",
         {
             "tier": "long_term",
             "action": "add",

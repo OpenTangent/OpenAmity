@@ -653,4 +653,30 @@ def test_terminal_read_file_max_line_length_in_low_token_mode(test_env):
     assert expected_prefix in res
 
 
+def test_terminal_kill_task_and_shutdown_emit_tool_finished(test_env):
+    from unittest.mock import MagicMock
+    os.makedirs(os.path.join(test_env["home"], "Documents"), exist_ok=True)
+    am = AgentManager()
+    aid = am.create_new_agent()
+    orch = MockOrchestrator(aid)
+    orch.on_tool_finished = MagicMock()
+    tool = TerminalSkill(orchestrator=orch)
+
+    # 1. Killing a task emits on_tool_finished immediately
+    res = tool.execute("run_async", command_str="sleep 30", _call_id="term-kill-1")
+    assert "Task started in background with ID: 1" in res
+
+    kill_res = tool.execute("kill_task", task_id=1)
+    assert "terminated" in kill_res
+    orch.on_tool_finished.emit.assert_any_call("term-kill-1")
+
+    # 2. Shutdown with an active task emits on_tool_finished
+    orch.on_tool_finished.reset_mock()
+    res2 = tool.execute("run_async", command_str="sleep 30", _call_id="term-shut-2")
+    assert "Task started in background with ID: 2" in res2
+    tool.shutdown()
+    orch.on_tool_finished.emit.assert_any_call("term-shut-2")
+
+
+
 

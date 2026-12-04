@@ -175,8 +175,10 @@ def test_settings_panel_values_goals_integration(qapp, temp_env):
     ]
     assert "<b>Core Values</b>" in panel.lbl_values_header.text()
     assert "(2)" in panel.lbl_values_header.text()
-    assert "<b>Overarching Goals</b>" in panel.lbl_goals_header.text()
+    assert "<b>Aspirations</b>" in panel.lbl_goals_header.text()
     assert "(1)" in panel.lbl_goals_header.text()
+    assert panel.ui_overarching_goals.btn_add.text() == "+ Add Aspiration"
+    assert "No aspirations defined yet." in panel.ui_overarching_goals.empty_label.text()
 
     # Add a new value inline
     panel.ui_core_values.btn_add.click()

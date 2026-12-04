@@ -12,6 +12,7 @@ from gui.agent_view import AgentView
 from gui.chatroom_view import ChatroomView
 from gui.chatroom_sidebar import ChatroomSidebar, SidebarAgentButton as AgentTabButton
 from gui.chatroom_editor_panel import ChatroomEditorPanel
+from gui.engram_manager_panel import EngramManagerPanel
 from core.chatroom_manager import ChatroomManager
 
 try:
@@ -71,7 +72,10 @@ class PromptTextEdit(QTextEdit):
 class MainWindow(QMainWindow):
     ui_shutdown_complete = Signal()
     ui_agent_busy_state_changed = Signal(str, bool, bool)
+    ui_agent_async_tool_started = Signal(str, str)
+    ui_agent_async_tool_finished = Signal(str, str)
     ui_agent_paused_state_changed = Signal(str, bool)
+    ui_agent_somatic_state_changed = Signal(str, bool, str)
 
     def __init__(self, agent_manager):
         super().__init__()
@@ -80,6 +84,8 @@ class MainWindow(QMainWindow):
         self.agent_manager = agent_manager
         self.chatroom_manager = ChatroomManager()
         self.agent_views = {}  # dict of agent_id -> AgentView
+        self._agent_busy_states = {}  # dict[str, tuple[bool, bool]] -> (busy, speaking)
+        self._agent_async_tasks = {}  # dict[str, set[str]] -> active async call_ids
         self.current_agent_id = None
         self.current_chatroom_id = None
         self.last_dm_agent_id = None
@@ -89,8 +95,14 @@ class MainWindow(QMainWindow):
 
         self.ui_agent_busy_state_changed.connect(
             self._on_agent_busy_state_changed)
+        self.ui_agent_async_tool_started.connect(
+            self._on_agent_async_tool_started)
+        self.ui_agent_async_tool_finished.connect(
+            self._on_agent_async_tool_finished)
         self.ui_agent_paused_state_changed.connect(
             self._on_agent_paused_state_changed)
+        self.ui_agent_somatic_state_changed.connect(
+            self._on_agent_somatic_state_changed)
 
         # Setup sys.stdout and sys.stderr redirection
         self.stdout_logger = StreamLogger(sys.stdout)
@@ -146,7 +158,7 @@ class MainWindow(QMainWindow):
         agent_sections = [
             "Cognitive Provider",
             "Basic Agent Settings",
-            "Agent Values and Goals",
+            "Agent Values and Aspirations",
             "Agent Voice",
             "Media Provider",
             "Social Accounts",
@@ -159,6 +171,16 @@ class MainWindow(QMainWindow):
                 lambda checked=False, idx=(i + 1): self.show_settings_section(idx))
             self.hamburger_menu.addAction(action)
             self.agent_menu_actions.append(action)
+
+        self.action_engram_manager = QAction("Engram Manager", self)
+        self.action_engram_manager.triggered.connect(self.show_engram_manager)
+        self.hamburger_menu.addAction(self.action_engram_manager)
+        self.agent_menu_actions.append(self.action_engram_manager)
+
+        self.action_consolidate_sleep = QAction("Consolidate & Sleep", self)
+        self.action_consolidate_sleep.triggered.connect(self.consolidate_sleep_current_agent)
+        self.hamburger_menu.addAction(self.action_consolidate_sleep)
+        self.agent_menu_actions.append(self.action_consolidate_sleep)
 
         self.action_delete_agent = QAction("Delete Agent", self)
         self.action_delete_agent.triggered.connect(self.delete_current_agent)
@@ -224,6 +246,11 @@ class MainWindow(QMainWindow):
         self.chatroom_editor_panel.new_agent_requested.connect(self._on_editor_new_agent_requested)
         self.stacked_layout.addWidget(self.chatroom_editor_panel)
 
+        self.engram_manager_panel = EngramManagerPanel(self.agent_manager, parent=self)
+        self.engram_manager_panel.close_requested.connect(self.hide_engram_manager)
+        self.engram_manager_panel.engrams_changed.connect(self._on_engrams_changed)
+        self.stacked_layout.addWidget(self.engram_manager_panel)
+
         self.ui_shutdown_complete.connect(self.close)
 
         self.setStyleSheet("""
@@ -276,6 +303,7 @@ class MainWindow(QMainWindow):
         self.switch_to_all_agents(target_agent_id=agent_id)
 
     def switch_to_all_agents(self, target_agent_id: str = None):
+        was_showing_engram_manager = (self.stacked_layout.currentIndex() == 3)
         if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
             self.settings_panel.save_settings()
         elif self.stacked_layout.currentIndex() == 2:
@@ -315,18 +343,24 @@ class MainWindow(QMainWindow):
             if hasattr(v, 'set_active_tab'):
                 v.set_active_tab(aid == target_agent_id)
 
-        # Point settings panel to this agent's settings
+        # Point settings panel and local Engram manager to this agent
         orchestrator = self.agent_views[target_agent_id].orchestrator
         self.settings_panel.load_settings(orchestrator.settings_manager)
+        self.engram_manager_panel.set_agent_id(target_agent_id)
 
         if not getattr(self.settings_panel, 'wizard_mode', False):
-            self.hide_settings()
+            if was_showing_engram_manager:
+                self.stacked_layout.setCurrentIndex(3)
+            else:
+                self.hide_settings()
 
     def switch_to_chatroom(self, chatroom_id: int = None):
         if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
             self.settings_panel.save_settings()
         elif self.stacked_layout.currentIndex() == 2:
             self.hide_chatroom_editor()
+        elif self.stacked_layout.currentIndex() == 3:
+            self.hide_engram_manager()
 
         if chatroom_id is None:
             active_rooms = self.chatroom_manager.list_chatrooms(include_deleted=False)
@@ -382,6 +416,39 @@ class MainWindow(QMainWindow):
         self.stacked_layout.setCurrentIndex(0)
         self.chatroom_sidebar.refresh_selected_room_members()
 
+    def show_engram_manager(self):
+        if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
+            self.settings_panel.save_settings()
+        elif self.stacked_layout.currentIndex() == 2:
+            self.hide_chatroom_editor()
+
+        target_aid = (
+            self.current_agent_id
+            if self.current_agent_id in self.agent_views
+            else (
+                self.last_dm_agent_id
+                if self.last_dm_agent_id in self.agent_views
+                else (list(self.agent_views.keys())[0] if self.agent_views else None)
+            )
+        )
+        if not target_aid:
+            return
+        self.engram_manager_panel.set_agent_id(target_aid)
+        self.stacked_layout.setCurrentIndex(3)
+
+    def hide_engram_manager(self):
+        self.stacked_layout.setCurrentIndex(0)
+
+    def _on_engrams_changed(self, agent_id: str):
+        if agent_id in self.agent_views:
+            orch = self.agent_views[agent_id].orchestrator
+            organ_host = getattr(orch, "organ_host", None)
+            if organ_host is not None and hasattr(organ_host, "reload"):
+                try:
+                    organ_host.reload()
+                except Exception as exc:
+                    logging.debug(f"MainWindow: Non-fatal organ_host reload warning for '{agent_id}': {exc}")
+
     def on_chatroom_saved(self, chatroom_id: int):
         self.chatroom_sidebar.refresh_rooms()
         self.switch_to_chatroom(chatroom_id)
@@ -408,16 +475,149 @@ class MainWindow(QMainWindow):
             self.switch_to_all_agents()
             self.chatroom_sidebar.refresh_rooms()
 
-    def _on_agent_busy_state_changed(self, agent_id: str, busy: bool, speaking: bool):
-        state = "speaking" if speaking else ("thinking" if busy else "idle")
+    def _update_agent_activity_state(self, agent_id: str):
+        busy, speaking = self._agent_busy_states.get(agent_id, (False, False))
+        has_async = bool(self._agent_async_tasks.get(agent_id))
+        if speaking:
+            state = "speaking"
+        elif busy:
+            state = "thinking"
+        elif has_async:
+            state = "async"
+        else:
+            state = "idle"
         self.chatroom_sidebar.set_agent_activity_state(agent_id, state)
+
+    def _on_agent_busy_state_changed(self, agent_id: str, busy: bool, speaking: bool):
+        self._agent_busy_states[agent_id] = (bool(busy), bool(speaking))
+        self._update_agent_activity_state(agent_id)
+
+    def _on_agent_async_tool_started(self, agent_id: str, call_id: str):
+        if not call_id:
+            return
+        self._agent_async_tasks.setdefault(agent_id, set()).add(call_id)
+        self._update_agent_activity_state(agent_id)
+
+    def _on_agent_async_tool_finished(self, agent_id: str, call_id: str):
+        if not call_id:
+            return
+        tasks = self._agent_async_tasks.get(agent_id)
+        if tasks is not None:
+            tasks.discard(call_id)
+        self._update_agent_activity_state(agent_id)
 
     def _on_agent_paused_state_changed(self, agent_id: str, paused: bool):
         self.chatroom_sidebar.set_agent_paused(agent_id, paused)
         if not paused:
+            self._update_agent_activity_state(agent_id)
             orch = self.agent_manager.get_orchestrator(agent_id)
             if orch and hasattr(orch, 'pulse_engine') and hasattr(orch.pulse_engine, 'notify_unpaused'):
                 orch.pulse_engine.notify_unpaused()
+
+    def _on_agent_somatic_state_changed(self, agent_id: str, drowsy: bool, tooltip: str):
+        self.chatroom_sidebar.set_agent_somatic_status(agent_id, drowsy, tooltip)
+
+    @staticmethod
+    def _format_agent_somatic_tooltip(info: dict) -> str:
+        if not isinstance(info, dict):
+            return ""
+        fatigue_pct = float(info.get("fatigue_pct", float(info.get("fatigue", 0.0)) * 100.0) or 0.0)
+        wake_hours = float(info.get("wake_hours", 0.0) or 0.0)
+        episodes = int(info.get("episodes", 0) or 0)
+        if wake_hours >= 1.0:
+            hrs = int(wake_hours)
+            mins = int(round((wake_hours - hrs) * 60))
+            wake_str = f"{hrs}h {mins:02d}m" if mins else f"{hrs}h"
+        else:
+            wake_str = f"{max(0, int(round(wake_hours * 60)))}m"
+        parts = [f"Fatigue: {fatigue_pct:.0f}%", f"Awake: {wake_str}", f"{episodes} episodes"]
+        line1 = " · ".join(parts)
+        extras = []
+        latch = info.get("sleep_latch")
+        if isinstance(latch, dict) and latch.get("after_idle_minutes"):
+            extras.append(f"Sleep latch armed ({float(latch['after_idle_minutes']):g}m idle)")
+        if info.get("sleeping"):
+            extras.append("Consolidating memories (Sleep Cycle)...")
+        elif info.get("drowsy"):
+            extras.append("Drowsy — ready to consolidate")
+        if extras:
+            return line1 + "\n" + " | ".join(extras)
+        return line1
+
+    def _emit_agent_somatic_state(self, agent_id: str, info: dict):
+        drowsy = False if (isinstance(info, dict) and info.get("sleeping")) else (
+            bool(info.get("drowsy", False)) if isinstance(info, dict) else False
+        )
+        tooltip = self._format_agent_somatic_tooltip(info)
+        self.ui_agent_somatic_state_changed.emit(agent_id, drowsy, tooltip)
+
+    def _connect_orchestrator_signals(self, agent_id: str, orchestrator):
+        self._agent_busy_states[agent_id] = (False, False)
+        self._agent_async_tasks[agent_id] = set()
+        self._update_agent_activity_state(agent_id)
+
+        def _is_current_orch(aid=agent_id, orch=orchestrator):
+            return self.agent_manager.get_orchestrator(aid) is orch
+
+        orchestrator.on_shutdown_complete.connect(self.check_all_shutdown)
+        orchestrator.on_busy_state_changed.connect(
+            lambda busy, speaking, aid=agent_id, check=_is_current_orch: (
+                self.ui_agent_busy_state_changed.emit(aid, busy, speaking) if check() else None
+            )
+        )
+        if hasattr(orchestrator, "on_tool_started"):
+            orchestrator.on_tool_started.connect(
+                lambda call_id, _tool_name, _icon, _color, _call_text, is_async, aid=agent_id, check=_is_current_orch: (
+                    self.ui_agent_async_tool_started.emit(aid, str(call_id))
+                    if is_async and call_id and check()
+                    else None
+                )
+            )
+        if hasattr(orchestrator, "on_tool_finished"):
+            orchestrator.on_tool_finished.connect(
+                lambda call_id, aid=agent_id, check=_is_current_orch: (
+                    self.ui_agent_async_tool_finished.emit(aid, str(call_id))
+                    if call_id and check()
+                    else None
+                )
+            )
+        orchestrator.on_paused_state_changed.connect(
+            lambda paused, aid=agent_id, check=_is_current_orch: (
+                self.ui_agent_paused_state_changed.emit(aid, paused) if check() else None
+            )
+        )
+        if hasattr(orchestrator, "on_somatic_state_changed"):
+            orchestrator.on_somatic_state_changed.connect(
+                lambda info, aid=agent_id: self._emit_agent_somatic_state(aid, info)
+            )
+        if hasattr(orchestrator, "compute_sleep_pressure"):
+            try:
+                p_info = orchestrator.compute_sleep_pressure()
+                p_info["fatigue_pct"] = p_info.get("fatigue", 0.0) * 100.0
+                p_info["sleep_latch"] = getattr(orchestrator, "_sleep_latch", None)
+                self._on_agent_somatic_state_changed(
+                    agent_id,
+                    bool(p_info.get("drowsy", False)),
+                    self._format_agent_somatic_tooltip(p_info),
+                )
+            except Exception:
+                pass
+
+    def consolidate_sleep_current_agent(self):
+        if not self.current_agent_id or self.current_agent_id not in self.agent_views:
+            return
+        orch = self.agent_views[self.current_agent_id].orchestrator
+        if getattr(orch, "is_paused", False):
+            QMessageBox.information(self, "Agent Paused", "Unpause the agent before running a sleep cycle.")
+            return
+        if getattr(orch, "_is_sleep_cycle", False):
+            QMessageBox.information(self, "Sleep In Progress", "A memory consolidation sleep cycle is already running.")
+            return
+        if hasattr(orch, "trigger_sleep_cycle"):
+            orch.trigger_sleep_cycle(
+                reason="Manual consolidation initiated by user",
+                trigger_source="manual_gui",
+            )
 
     def navigate_to_agent_by_uid_or_id(self, target: str):
         if not target:
@@ -443,13 +643,7 @@ class MainWindow(QMainWindow):
         self.agents_stack.addWidget(view)
         self.consoles_stack.addWidget(view.console_log)
 
-        orchestrator.on_shutdown_complete.connect(self.check_all_shutdown)
-        orchestrator.on_busy_state_changed.connect(
-            lambda busy, speaking, aid=agent_id: self.ui_agent_busy_state_changed.emit(aid, busy, speaking)
-        )
-        orchestrator.on_paused_state_changed.connect(
-            lambda paused, aid=agent_id: self.ui_agent_paused_state_changed.emit(aid, paused)
-        )
+        self._connect_orchestrator_signals(agent_id, orchestrator)
         self.chatroom_sidebar.refresh_agents()
         self.chatroom_sidebar.set_agent_paused(agent_id, orchestrator.is_paused)
 
@@ -489,6 +683,8 @@ class MainWindow(QMainWindow):
                     pass
 
             # Remove UI elements
+            self._agent_busy_states.pop(aid, None)
+            self._agent_async_tasks.pop(aid, None)
             view = self.agent_views.pop(aid)
             self.agents_stack.removeWidget(view)
             self.consoles_stack.removeWidget(view.console_log)
@@ -566,13 +762,7 @@ class MainWindow(QMainWindow):
             self.agent_views[agent_id] = view
             self.agents_stack.addWidget(view)
             self.consoles_stack.addWidget(view.console_log)
-            new_orch.on_shutdown_complete.connect(self.check_all_shutdown)
-            new_orch.on_busy_state_changed.connect(
-                lambda busy, speaking, aid=agent_id: self.ui_agent_busy_state_changed.emit(aid, busy, speaking)
-            )
-            new_orch.on_paused_state_changed.connect(
-                lambda paused, aid=agent_id: self.ui_agent_paused_state_changed.emit(aid, paused)
-            )
+            self._connect_orchestrator_signals(agent_id, new_orch)
             if not getattr(new_orch, 'is_paused', False):
                 if hasattr(new_orch, 'pulse_engine') and hasattr(new_orch.pulse_engine, 'notify_unpaused'):
                     new_orch.pulse_engine.notify_unpaused()
@@ -623,9 +813,6 @@ class MainWindow(QMainWindow):
             self.ui_shutdown_complete.emit()
 
     def keyPressEvent(self, event: QKeyEvent):
-        if self.current_agent_id and self.current_agent_id in self.agent_views:
-            self.agent_views[self.current_agent_id].orchestrator.user_interacted()
-
         if event.key() == Qt.Key_QuoteLeft or event.key() == Qt.Key_AsciiTilde:
             if self.current_agent_id and self.current_agent_id in self.agent_views:
                 view = self.agent_views[self.current_agent_id]

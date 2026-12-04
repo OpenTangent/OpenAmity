@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "web_search",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "WebSearchSkill",
+  "description": "Web search, page extraction, and image download",
+  "required_capabilities": [
+    "network",
+    "filesystem_agent"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:WebSearchSkill"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

@@ -235,25 +235,19 @@ def extract_tool_results_from_user_text(text: str) -> Tuple[List[str], str]:
     return results, remaining
 
 
-def normalize_session_messages(
+def normalize_session_messages_with_stats(
     messages: List[Dict[str, Any]],
     in_flight_prompt: Optional[str] = None,
     close_trailing_user: bool = False
-) -> List[Dict[str, str]]:
+) -> Tuple[List[Dict[str, str]], Dict[str, int]]:
     """
     Normalizes a list of message turns across provider formats into standard
-    'user' and 'assistant' text turns with strict role alternation.
-    
-    - Converts all provider-specific role variants to 'user' or 'assistant'.
-    - Replaces inline base64 media blocks with concise text placeholders.
-    - Appends any in-flight prompt if not already present.
-    - Merges consecutive messages with the same role to respect alternation.
-    - Strips unpaired/failed plain-text tool imitations from assistant turns.
-    - If close_trailing_user=True and the final turn is 'user', appends an assistant closure
-      so models with strict alternating role constraints do not reject the history.
+    'user' and 'assistant' text turns with strict role alternation, and returns
+    `(merged_turns, stats)` recording inline media replacement and clamping counts.
     """
+    stats = {"media_replaced_count": 0, "clamped_turns": 0}
     if not messages and not in_flight_prompt:
-        return []
+        return [], stats
 
     raw_turns: List[Dict[str, str]] = []
 
@@ -286,6 +280,7 @@ def normalize_session_messages(
                             text_parts.append(t)
                     elif b_type in ("image", "image_url", "file", "document", "input_audio"):
                         text_parts.append("[Media attachment from earlier in session]")
+                        stats["media_replaced_count"] += 1
                     elif b_type == "tool_use":
                         name = block.get("name", "")
                         args = block.get("input", {})
@@ -314,6 +309,7 @@ def normalize_session_messages(
                         text_parts.append(f"[Tool invocation: {name}({json.dumps(args, default=str)})]")
                     elif b_type in ("image", "document"):
                         text_parts.append("[Media attachment from earlier in session]")
+                        stats["media_replaced_count"] += 1
 
         # Tool calls on assistant message (OpenAI / DeepSeek / OpenRouter style)
         if msg.get("tool_calls"):
@@ -340,7 +336,7 @@ def normalize_session_messages(
             raw_turns.append({"role": "user", "content": prompt_str})
 
     if not raw_turns:
-        return []
+        return [], stats
 
     # Merge consecutive turns with the same role to enforce alternation
     merged_turns: List[Dict[str, str]] = []
@@ -376,7 +372,24 @@ def normalize_session_messages(
             "content": "[Turn interrupted by application shutdown or restart]"
         })
 
-    return merged_turns
+    return merged_turns, stats
+
+
+def normalize_session_messages(
+    messages: List[Dict[str, Any]],
+    in_flight_prompt: Optional[str] = None,
+    close_trailing_user: bool = False
+) -> List[Dict[str, str]]:
+    """
+    Normalizes a list of message turns across provider formats into standard
+    'user' and 'assistant' text turns with strict role alternation.
+    """
+    merged, _ = normalize_session_messages_with_stats(
+        messages,
+        in_flight_prompt=in_flight_prompt,
+        close_trailing_user=close_trailing_user,
+    )
+    return merged
 
 
 def reconstruct_structured_session_turns(
@@ -499,6 +512,73 @@ def restore_openai_session_history(
                 history.append({"role": role, "content": content})
 
     return history, consumed_ids
+
+
+def normalize_sleep_latch(raw: Any) -> Optional[Dict[str, Any]]:
+    """Validate and normalize a persisted deferred sleep latch payload."""
+    if not isinstance(raw, dict):
+        return None
+    armed_at = raw.get("armed_at")
+    delay = raw.get("after_idle_minutes")
+    if (
+        not isinstance(armed_at, (int, float))
+        or isinstance(armed_at, bool)
+        or armed_at <= 0
+    ):
+        return None
+    if (
+        not isinstance(delay, (int, float))
+        or isinstance(delay, bool)
+        or delay <= 0
+    ):
+        return None
+    clamped_delay = max(1.0, min(240.0, float(delay)))
+    reason = str(raw.get("reason") or "").strip()
+    return {
+        "armed_at": float(armed_at),
+        "after_idle_minutes": clamped_delay,
+        "reason": reason,
+    }
+
+
+def normalize_substrate_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
+    """Validate and normalize a persisted `last_substrate_snapshot` dict from session_cache.json."""
+    if not isinstance(raw, dict):
+        return None
+    provider_id = str(raw.get("provider_id") or "").strip().lower()
+    model_id = str(raw.get("model_id") or "").strip()
+    if not provider_id and not model_id:
+        return None
+    mods = raw.get("supported_modalities")
+    if mods is None:
+        mods = raw.get("modalities_supported") or ["text"]
+    if isinstance(mods, str):
+        mod_list = [mods.strip().lower()] if mods.strip() else ["text"]
+    elif isinstance(mods, (list, tuple, set, frozenset)):
+        mod_list = sorted({str(m).strip().lower() for m in mods if str(m).strip()}) or ["text"]
+    else:
+        mod_list = ["text"]
+    fb = bool(
+        raw.get("is_light_fallback")
+        if "is_light_fallback" in raw
+        else raw.get("light_fallback_active", False)
+    )
+    try:
+        ctx_limit = int(raw.get("context_limit_tokens", 131072) or 131072)
+    except (TypeError, ValueError):
+        ctx_limit = 131072
+    return {
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "light_model_id": str(raw.get("light_model_id") or "").strip(),
+        "thinking_level": str(raw.get("thinking_level") or "low").strip().lower(),
+        "low_token_mode": bool(raw.get("low_token_mode", False)),
+        "light_fallback_active": fb,
+        "is_light_fallback": fb,
+        "fallback_reason": str(raw.get("fallback_reason") or "").strip(),
+        "supported_modalities": mod_list,
+        "context_limit_tokens": max(1024, ctx_limit),
+    }
 
 
 def save_session_cache(agent_id: str, data: Dict[str, Any]) -> bool:

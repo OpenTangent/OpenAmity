@@ -112,3 +112,104 @@ def test_trajectory_get_bearings_includes_datetime(temp_environment):
     now = datetime.now()
     assert str(now.year) in output
 
+
+def test_trajectory_goals_relabelling_and_legacy_aliases(temp_environment):
+    """Verify primary Goal API/labels and backward-compatible legacy aliases."""
+    from config import paths
+    from core.trajectory_manager import TrajectoryManager
+
+    agent_id = "test-agent-goals-relabel"
+    tool = TrajectoryTool(agent_id=agent_id)
+
+    # 1. Tool declarations advertise Trajectory_manage_goals & goal_id (not manage_aspirations)
+    decls = {d["name"]: d for d in tool.get_tool_declarations()}
+    assert "Trajectory_manage_goals" in decls
+    assert "Trajectory_manage_aspirations" not in decls
+    assert "goal_id" in decls["Trajectory_manage_goals"]["parameters"]["properties"]
+    assert "aspiration_id" not in decls["Trajectory_manage_goals"]["parameters"]["properties"]
+    assert "goal_id" in decls["Trajectory_manage_tasks"]["parameters"]["properties"]
+    assert "aspiration_id" not in decls["Trajectory_manage_tasks"]["parameters"]["properties"]
+
+    # 2. Primary API: manage_goals generates goal_ IDs and get_bearings renders Goals labels
+    add_res = tool.execute(
+        "manage_goals",
+        tier="short_term",
+        action="add",
+        description="Build reliable offline sync",
+        why="Preserve user autonomy",
+        sphere_level=2,
+    )
+    assert add_res.startswith("Success: Goal added with ID goal_")
+    goal_id = add_res.split("ID ")[1].rstrip(".")
+
+    bearings_orphan = tool.execute("get_bearings")
+    assert "-- Goals & Tasks (Ordered by Priority) --" in bearings_orphan
+    assert "Orphaned Goal. No active tasks exist to advance this." in bearings_orphan
+    assert "(No tasks plotted for this goal)" in bearings_orphan
+    assert "Record completed goals in MemPalace" in bearings_orphan
+    assert "Aspirations & Tasks" not in bearings_orphan
+
+    # Add task via primary goal_id
+    tsk_res = tool.execute(
+        "manage_tasks",
+        action="add",
+        goal_id=goal_id,
+        description="Write offline queue tests",
+    )
+    assert tsk_res.startswith("Success: Task added with ID tsk_")
+
+    # Update & complete via primary goal_id
+    upd_res = tool.execute("manage_goals", tier="short_term", action="update", goal_id=goal_id, description="Build fast offline sync")
+    assert upd_res == f"Success: Goal {goal_id} updated."
+    comp_res = tool.execute("manage_goals", tier="short_term", action="complete", goal_id=goal_id)
+    assert comp_res == f"Success: Goal {goal_id} marked as completed and archived."
+
+    # 3. Backward-compatibility: legacy manage_aspirations + aspiration_id + pre-existing asp_* IDs
+    agent_dir = paths.get_base_dir_for(agent_id)
+    tm = TrajectoryManager(agent_id=agent_id)
+    existing = tm.load_data()
+    existing["aspirations"]["medium_term"].append({
+        "id": "asp_legacy99",
+        "description": "Legacy goal entry",
+        "status": "active",
+        "priority": 1,
+        "why": "Continuity",
+        "sphere_level": 1,
+    })
+    existing["tasks"].append({
+        "id": "tsk_orphan_legacy",
+        "aspiration_id": "asp_missing_parent",
+        "description": "Orphaned task check",
+        "status": "pending",
+    })
+    tm.save_data(existing)
+
+    bearings_with_orphan_task = tool.execute("get_bearings")
+    assert "(for unknown Goal: asp_missing_parent)" in bearings_with_orphan_task
+
+    legacy_upd = tool.execute(
+        "manage_aspirations",
+        tier="medium_term",
+        action="update",
+        aspiration_id="asp_legacy99",
+        description="Updated legacy goal entry",
+    )
+    assert legacy_upd == "Success: Goal asp_legacy99 updated."
+
+    legacy_task = tool.execute(
+        "manage_tasks",
+        action="add",
+        aspiration_id="asp_legacy99",
+        description="Task added via legacy aspiration_id",
+    )
+    assert legacy_task.startswith("Success: Task added with ID tsk_")
+
+    legacy_del = tool.execute(
+        "manage_aspirations",
+        tier="medium_term",
+        action="delete",
+        aspiration_id="asp_legacy99",
+    )
+    assert legacy_del == "Success: Goal asp_legacy99 deleted."
+
+

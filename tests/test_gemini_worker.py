@@ -424,6 +424,293 @@ def test_gemini_worker_get_and_set_session_history(monkeypatch, tmp_path):
             assert mock_client.chats.create.called
 
 
+def test_gemini_worker_uploads_m4a_misnamed_mp4_with_audio_mime_and_polls_until_active(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    m4a_file = tmp_path / "podcast.mp4"
+    m4a_file.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isommp42" + b"\x00" * 32)
+
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            processing_file = MagicMock()
+            processing_file.name = "files/abc123"
+            processing_file.state = MagicMock()
+            processing_file.state.name = "PROCESSING"
+
+            active_file = MagicMock()
+            active_file.name = "files/abc123"
+            active_file.uri = "https://generativelanguage.googleapis.com/v1/files/abc123"
+            active_file.state = MagicMock()
+            active_file.state.name = "ACTIVE"
+
+            mock_client.files.upload.return_value = processing_file
+            mock_client.files.get.side_effect = [processing_file, active_file]
+
+            worker = GeminiWorker(agent_id="test_gemini_poll")
+            worker.start_session("Test instructions", tools=[])
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            chunk = MagicMock()
+            chunk.parts = [MagicMock(text="Audio processed cleanly.")]
+            chunk.function_calls = []
+            chunk.usage_metadata = None
+            mock_chat.send_message_stream.return_value = [chunk]
+            worker.thinker_chat = mock_chat
+
+            def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+                m = MagicMock()
+                m.start = lambda: target(*args, **(kwargs or {}))
+                return m
+
+            with patch("engrams.workers.gemini_worker.engram.worker.time.sleep") as mock_sleep, \
+                 patch("threading.Thread", side_effect=synchronous_thread):
+                worker.send_function_responses([
+                    ("WhatsApp_unread", {"result": "Unread message", "media": [str(m4a_file)]})
+                ])
+
+            mock_client.files.upload.assert_called_once_with(
+                file=str(m4a_file), config={"mime_type": "audio/mp4"}
+            )
+            assert mock_client.files.get.call_count == 2
+            assert mock_sleep.call_count == 2
+            sent_parts = mock_chat.send_message_stream.call_args.kwargs["message"]
+            assert active_file in sent_parts
+
+
+def test_gemini_worker_failed_file_processing_falls_back_to_stt(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    m4a_file = tmp_path / "voice.mp4"
+    m4a_file.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isommp42" + b"\x00" * 32)
+
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            processing_file = MagicMock()
+            processing_file.name = "files/badfile"
+            processing_file.state = MagicMock()
+            processing_file.state.name = "PROCESSING"
+
+            failed_file = MagicMock()
+            failed_file.name = "files/badfile"
+            failed_file.state = MagicMock()
+            failed_file.state.name = "FAILED"
+            failed_file.error = "Unsupported codec"
+
+            mock_client.files.upload.return_value = processing_file
+            mock_client.files.get.return_value = failed_file
+
+            worker = GeminiWorker(agent_id="test_gemini_failed_file")
+            worker.start_session("Test instructions", tools=[])
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            chunk = MagicMock()
+            chunk.parts = [MagicMock(text="Used STT fallback.")]
+            chunk.function_calls = []
+            chunk.usage_metadata = None
+            mock_chat.send_message_stream.return_value = [chunk]
+            worker.thinker_chat = mock_chat
+
+            mock_stt = MagicMock()
+            mock_stt.transcribe.return_value = "Hello from STT fallback"
+
+            def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+                m = MagicMock()
+                m.start = lambda: target(*args, **(kwargs or {}))
+                return m
+
+            with patch("engrams.workers.gemini_worker.engram.worker.time.sleep"), \
+                 patch("core.local_stt.LocalSTT", return_value=mock_stt), \
+                 patch("threading.Thread", side_effect=synchronous_thread):
+                worker.send_function_responses([
+                    ("WhatsApp_unread", {"result": "Unread message", "media": [str(m4a_file)]})
+                ])
+
+            mock_client.files.delete.assert_called_once_with(name="files/badfile")
+            sent_parts = mock_chat.send_message_stream.call_args.kwargs["message"]
+            assert len(sent_parts) == 1
+            fn_resp = sent_parts[0].function_response.response["result"]
+            assert "[Voice Message Transcription: Hello from STT fallback]" in fn_resp
+
+            # Also verify _process_thought(audio_path=...) fallback when upload/processing fails
+            mock_client.files.delete.reset_mock()
+            mock_stt.transcribe.reset_mock()
+            with patch("engrams.workers.gemini_worker.engram.worker.time.sleep"), \
+                 patch("core.local_stt.LocalSTT", return_value=mock_stt):
+                worker._process_thought(prompt="Listen to this", image_path=None, yolo=False, audio_path=str(m4a_file))
+
+            mock_client.files.delete.assert_called_once_with(name="files/badfile")
+            sent_prompt_parts = mock_chat.send_message_stream.call_args.kwargs["message"]
+            assert any("Hello from STT fallback" in str(p) for p in sent_prompt_parts)
+
+
+def test_gemini_worker_polling_timeout_cleans_up_and_falls_back(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    m4a_file = tmp_path / "slow.mp4"
+    m4a_file.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isommp42" + b"\x00" * 32)
+
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            processing_file = MagicMock()
+            processing_file.name = "files/slowfile"
+            processing_file.state = MagicMock()
+            processing_file.state.name = "PROCESSING"
+            mock_client.files.upload.return_value = processing_file
+            mock_client.files.get.return_value = processing_file
+
+            worker = GeminiWorker(agent_id="test_gemini_timeout")
+            worker.start_session("Test instructions", tools=[])
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            chunk = MagicMock()
+            chunk.parts = [MagicMock(text="Recovered.")]
+            chunk.function_calls = []
+            chunk.usage_metadata = None
+            mock_chat.send_message_stream.return_value = [chunk]
+            worker.thinker_chat = mock_chat
+
+            mock_stt = MagicMock()
+            mock_stt.transcribe.return_value = "Timeout STT text"
+
+            def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+                m = MagicMock()
+                m.start = lambda: target(*args, **(kwargs or {}))
+                return m
+
+            monotonic_vals = iter([0.0, 0.5, 65.0])
+            with patch("engrams.workers.gemini_worker.engram.worker.time.monotonic", side_effect=lambda: next(monotonic_vals, 65.0)), \
+                 patch("engrams.workers.gemini_worker.engram.worker.time.sleep"), \
+                 patch("core.local_stt.LocalSTT", return_value=mock_stt), \
+                 patch("threading.Thread", side_effect=synchronous_thread):
+                worker.send_function_responses([
+                    ("WhatsApp_unread", {"result": "Unread", "media": [str(m4a_file)]})
+                ])
+
+            mock_client.files.delete.assert_called_once_with(name="files/slowfile")
+            sent_parts = mock_chat.send_message_stream.call_args.kwargs["message"]
+            assert "[Voice Message Transcription: Timeout STT text]" in sent_parts[0].function_response.response["result"]
+
+
+def test_gemini_worker_400_inactive_file_purges_history_and_retries_same_model(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            from google.genai import types
+
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            worker = GeminiWorker(agent_id="test_gemini_inactive_retry")
+            worker.start_session("Test instructions", tools=[])
+            primary_model = worker.primary_model
+
+            stale_part = types.Part.from_uri(
+                file_uri="https://generativelanguage.googleapis.com/v1/files/3098od3osg3o",
+                mime_type="video/mp4",
+            )
+            history_turn = types.Content(role="user", parts=[types.Part.from_text(text="hi"), stale_part])
+
+            chat = MagicMock()
+            chat._curated_history = [history_turn]
+            chat._comprehensive_history = [history_turn]
+
+            calls = {"count": 0}
+            def fake_send_stream(message):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise Exception(
+                        "400 FAILED_PRECONDITION. {'error': {'code': 400, 'message': 'The File 3098od3osg3o is not in an ACTIVE state and usage is not allowed.', 'status': 'FAILED_PRECONDITION'}}"
+                    )
+                chunk = MagicMock()
+                chunk.parts = [MagicMock(text="Recovered on primary model.")]
+                chunk.function_calls = []
+                chunk.usage_metadata = None
+                return [chunk]
+
+            chat.send_message_stream.side_effect = fake_send_stream
+            mock_client.chats.create.return_value = chat
+            worker.thinker_chat = chat
+
+            emitted_thoughts = []
+            emitted_errors = []
+            worker.thought_received.connect(lambda txt, fcs: emitted_thoughts.append(txt))
+            worker.error_occurred.connect(lambda err: emitted_errors.append(err))
+
+            worker._process_thought(prompt="Next turn", image_path=None, yolo=False)
+
+            assert worker.current_model == primary_model
+            assert calls["count"] == 2
+            assert emitted_thoughts == ["Recovered on primary model."]
+            assert emitted_errors == []
+            assert all(getattr(p, "file_data", None) is None for p in history_turn.parts)
+
+
+def test_gemini_worker_separates_400_precondition_from_429_quota(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            # 1) Non-file 400 FAILED_PRECONDITION must NOT trigger light fallback or quota error
+            worker = GeminiWorker(agent_id="test_gemini_400_sep")
+            worker.start_session("Test instructions", tools=[])
+            primary_model = worker.primary_model
+
+            primary_chat = MagicMock()
+            primary_chat._curated_history = []
+            primary_chat.send_message_stream.side_effect = Exception(
+                "400 FAILED_PRECONDITION. {'error': {'code': 400, 'message': 'Billing precondition not met.', 'status': 'FAILED_PRECONDITION'}}"
+            )
+            worker.thinker_chat = primary_chat
+
+            errors_400 = []
+            worker.error_occurred.connect(lambda err: errors_400.append(err))
+            worker._process_thought(prompt="Hello", image_path=None, yolo=False)
+
+            assert worker.current_model == primary_model
+            assert len(errors_400) == 1
+            assert "400" in errors_400[0]
+            assert "Precondition" in errors_400[0]
+            assert "Quota" not in errors_400[0]
+
+            # 2) 429 on primary + 429 on light model DOES fall back and emits 429 message
+            worker2 = GeminiWorker(agent_id="test_gemini_429_sep")
+            worker2.start_session("Test instructions", tools=[])
+            chat_p = MagicMock()
+            chat_p._curated_history = []
+            chat_p.send_message_stream.side_effect = Exception("429 RESOURCE_EXHAUSTED: Quota exceeded.")
+            chat_l = MagicMock()
+            chat_l._curated_history = []
+            chat_l.send_message_stream.side_effect = Exception("429 RESOURCE_EXHAUSTED: Quota exceeded.")
+            mock_client.chats.create.side_effect = lambda model, config, history=None: chat_l if model == worker2.light_model else chat_p
+            worker2.thinker_chat = chat_p
+
+            errors_429 = []
+            worker2.error_occurred.connect(lambda err: errors_429.append(err))
+            worker2._process_thought(prompt="Hello", image_path=None, yolo=False)
+
+            assert worker2.current_model == worker2.light_model
+            assert len(errors_429) == 1
+            assert "429" in errors_429[0]
+            assert "Quota" in errors_429[0]
+            assert "Precondition" not in errors_429[0]
+
+            # 3) reformulate_query returns immediately on 400 FAILED_PRECONDITION without treating as 429
+            mock_client.models.generate_content.side_effect = Exception("400 FAILED_PRECONDITION: bad state")
+            out = worker.reformulate_query("it?", [("User", "Hi")])
+            assert out == "it?"
+            assert mock_client.models.generate_content.call_count == 1
+
+
 
 
 

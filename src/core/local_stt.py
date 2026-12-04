@@ -35,6 +35,8 @@ logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 class LocalSTT:
     _instance = None
     _lock = threading.Lock()
+    engine_id = "faster-whisper/tiny.en"
+    model_name = "tiny.en"
 
     def __new__(cls):
         if cls._instance is None:
@@ -44,6 +46,26 @@ class LocalSTT:
                     cls._instance.model = None
                     cls._instance.initial_prompt = "This recording explores the local colour and how we organise our town centres. It involves travelling and analysing behaviour."
         return cls._instance
+
+    @classmethod
+    def build_fidelity_record(
+        cls,
+        audio_path: str = "",
+        *,
+        channel: str = "LOCAL_GUI",
+        reason: str = "local_stt_fallback",
+    ):
+        """Returns a canonical Step 6 `ModalityFidelityRecord` for LocalSTT transcription."""
+        from core.perception import ModalityFidelityRecord
+        return ModalityFidelityRecord(
+            input_type="audio",
+            channel=str(channel or "LOCAL_GUI"),
+            ingestion_mode="local_stt_fallback",
+            engine=cls.engine_id,
+            prosody_preserved=False,
+            filename=os.path.basename(audio_path) if audio_path else "",
+            reason=str(reason or ""),
+        )
 
     def _get_model(self, status_callback=None):
         if self.model is not None:
@@ -160,4 +182,20 @@ class LocalSTT:
         except Exception as e:
             logging.error(f"Local Transcription failed: {e}", exc_info=True)
             return f"[Transcription Failed: {e}]"
+
+    def is_available(self, settings=None) -> bool:
+        """Returns True when faster-whisper is importable in this runtime."""
+        _ensure_faster_whisper_av_stub()
+        return WhisperModel is not None
+
+
+def get_active_stt_worker(agent_id=None, settings=None, engram_manager=None):
+    """Resolves the active Pillar 3 STT worker (`core.stt.provider`, default `faster_whisper_stt`)."""
+    from core.base_voice_worker import VoiceWorkerRegistry
+    registry = VoiceWorkerRegistry(engram_manager=engram_manager)
+    return registry.create_stt_worker(
+        provider_id=None,
+        agent_id=agent_id,
+        settings_manager=settings,
+    )
 

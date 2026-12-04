@@ -1,0 +1,30 @@
+{
+  "manifest_version": 1,
+  "engram_id": "terminal",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": true,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "TerminalSkill",
+  "description": "Shell execution, async tasks, backup flagging, and windowed file reader",
+  "required_capabilities": [
+    "subprocess",
+    "filesystem_docs",
+    "filesystem_agent"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:TerminalSkill"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

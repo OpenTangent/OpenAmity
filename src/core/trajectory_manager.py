@@ -1,8 +1,14 @@
 """
 core/trajectory_manager.py — Trajectory & Teleological Horizon Manager
-Manages agent aspirations (with teleological 'why' and concentric 'sphere_level')
+Manages agent Trajectory goals (with teleological 'why' and concentric 'sphere_level')
 and tasks across both trajectory.json and trajectory.db with idempotent SQLite
 schema migration and state_barrier participation.
+
+NOTE ON TERMINOLOGY MISMATCH:
+Trajectory items are presented to users and agents as "Goals" (distinct from Layer 0
+"Aspirations"). To avoid breaking live agent data and .oaa snapshots, on-disk
+trajectory.json ("aspirations", "aspiration_id") and trajectory.db (the `aspirations`
+table) intentionally retain their legacy schema names.
 """
 
 import os
@@ -36,8 +42,9 @@ def _clamp_sphere_level(val: Any, default: int = 1) -> int:
 
 class TrajectoryManager:
     """
-    Manages the agent's Trajectory (aspirations and tasks) with synchronized
-    persistence in both trajectory.json and trajectory.db.
+    Manages the agent's Trajectory (presented to users/agents as goals and tasks) with
+    synchronized persistence in both trajectory.json and trajectory.db (stored under the
+    legacy 'aspirations' key/table on disk for backward compatibility).
     """
 
     VALID_TIERS = ("short_term", "medium_term", "long_term")
@@ -69,9 +76,12 @@ class TrajectoryManager:
         """
         Initializes trajectory.db and runs idempotent ALTER TABLE migrations
         for legacy aspirations tables missing 'why' or 'sphere_level'.
+        Note: The 'aspirations' SQLite table intentionally retains its legacy name on disk
+        even though Trajectory items are presented to users and agents as 'Goals'.
         """
         try:
             with self._get_conn() as conn:
+                # Legacy table name 'aspirations' stores Trajectory goals on disk.
                 conn.execute("""
                 CREATE TABLE IF NOT EXISTS aspirations (
                     id TEXT PRIMARY KEY,
@@ -126,6 +136,7 @@ class TrajectoryManager:
 
     @staticmethod
     def _default_data() -> Dict[str, Any]:
+        # 'aspirations' is the legacy on-disk JSON key backing user/agent-facing Trajectory 'Goals'.
         return {
             "aspirations": {
                 "short_term": [],

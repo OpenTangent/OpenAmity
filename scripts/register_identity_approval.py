@@ -21,7 +21,9 @@ def main():
     parser.add_argument("--import-file", type=Path)
     parser.add_argument("--private-key", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--section", choices=["core_values", "overarching_goals", "anti_patterns"])
+    # 'aspirations' is the primary label (stored on disk under legacy 'core.agent.overarching-goals');
+    # 'overarching_goals' is kept for backward compatibility with older approval workflows.
+    parser.add_argument("--section", choices=["core_values", "aspirations", "overarching_goals", "anti_patterns"])
     parser.add_argument("--type", choices=["add", "modify", "retire"])
     parser.add_argument("--content")
     parser.add_argument("--user", default="Andrew")

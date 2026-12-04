@@ -442,3 +442,44 @@ def test_orchestrator_spawn_and_execution_time_sandbox(isolated_env):
         orch.cerebrum.execute_tool_call.assert_called_once_with(
             "WebSearch_search", {"query": "open amity"}
         )
+
+
+def test_subagent_message_async_call_id_lifecycle(isolated_env):
+    """Verify Subagent_message forwards _call_id and drains call_ids on completion/error/dispose."""
+    orch = _build_minimal_orchestrator(isolated_env["tmp"])
+    skill = SubagentSkill(orchestrator=orch)
+    assert "spawn" in SubagentSkill.async_commands
+    assert "message" in SubagentSkill.async_commands
+
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"), \
+         patch("google.genai.Client"), \
+         patch.object(SubagentWorker, "send_prompt"):
+        # 1. Spawn registers call_id 'spawn-1'
+        orch.spawn_subagent("Initial task", call_id="spawn-1")
+        sid = next(iter(orch.active_subagents.keys()))
+
+        # 2. Subagent finishes initial turn even with empty text -> emits on_tool_finished('spawn-1')
+        orch.handle_subagent_thought(sid, "", [])
+        orch.on_tool_finished.emit.assert_called_once_with("spawn-1")
+        orch.on_tool_finished.reset_mock()
+
+        # 3. Subagent_message forwards _call_id through Skill -> Orchestrator
+        res = skill.execute("message", subagent_id=sid, message="Follow-up A", _call_id="msg-1")
+        assert f"Message sent to Subagent {sid}" in res
+
+        # Enqueue a second message while first is tracked -> FIFO order
+        skill.execute("message", subagent_id=sid, message="Follow-up B", _call_id="msg-2")
+
+        orch.handle_subagent_thought(sid, "Done A", [])
+        orch.on_tool_finished.emit.assert_called_once_with("msg-1")
+        orch.on_tool_finished.reset_mock()
+
+        orch.handle_subagent_error(sid, "Simulated error")
+        orch.on_tool_finished.emit.assert_called_once_with("msg-2")
+        orch.on_tool_finished.reset_mock()
+
+        # 4. Disposing with pending call_ids emits remaining finishes
+        skill.execute("message", subagent_id=sid, message="Follow-up C", _call_id="msg-3")
+        orch.dispose_subagent(sid)
+        orch.on_tool_finished.emit.assert_called_once_with("msg-3")
+

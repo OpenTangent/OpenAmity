@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "beat_2_empathy_cone",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Sleep Beat 2: Concentric Empathy Cone Synthesis",
+  "description": "Tier 0 Pillar 7 ConsolidationBeat synthesizing S1..S10 Sanctuary Mirrors (subjective_view, perspective_cone, prediction_error_note, ripple_notes) and setpoint linking.",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:EmpathyConeConsolidationBeat"
+    ]
+  }
+}

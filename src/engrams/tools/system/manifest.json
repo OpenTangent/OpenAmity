@@ -1,0 +1,32 @@
+{
+  "manifest_version": 1,
+  "engram_id": "system",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": true,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "SystemTool",
+  "description": "System diagnostics, backups, voice, API keys, manual, contemplation, and sleep",
+  "required_capabilities": [
+    "interoception",
+    "deliberation",
+    "filesystem_agent",
+    "webhooks",
+    "credentials"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:SystemTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

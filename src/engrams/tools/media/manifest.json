@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "engram_id": "media",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "MediaSkill",
+  "description": "Multimodal reading, image generation, and LocalSTT transcription",
+  "required_capabilities": [
+    "filesystem_agent",
+    "credentials"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:MediaSkill"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  }
+}

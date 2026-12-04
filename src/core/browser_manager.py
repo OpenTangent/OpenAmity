@@ -1,10 +1,15 @@
 import asyncio
+import importlib
+import importlib.util
 import os
 import random
 import logging
+import sys
+import tempfile
 import threading
 import datetime
-from typing import Optional, Dict, Any, List, Tuple
+from pathlib import Path
+from typing import Optional, Dict, Any, List, Tuple, Union
 from PIL import Image
 
 from config import paths
@@ -234,6 +239,260 @@ COOKIE_DISMISS_SCRIPT = r"""() => {
 }"""
 
 
+def _is_running_in_flatpak() -> bool:
+    """Returns True when running inside a Flatpak sandbox."""
+    return bool(os.environ.get("FLATPAK_ID")) or os.path.exists("/.flatpak-info")
+
+
+def _get_default_fpgen_data_dir() -> Optional[Path]:
+    """Resolves fpgen's package-local data directory without importing fpgen."""
+    spec = importlib.util.find_spec("fpgen")
+    if spec is None or spec.origin is None:
+        return None
+    return Path(spec.origin).parent / "data"
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Checks whether `path` (or its nearest existing ancestor) is genuinely writable.
+
+    Uses both `os.statvfs` (`ST_RDONLY`) and a real temporary file creation probe
+    because Flatpak read-only bind mounts can fool `os.access(..., os.W_OK)` and
+    still fail with `EROFS` on write.
+    """
+    probe_dir = path
+    while not probe_dir.exists():
+        parent = probe_dir.parent
+        if parent == probe_dir:
+            return False
+        probe_dir = parent
+
+    if not probe_dir.is_dir():
+        return False
+
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+        try:
+            if os.statvfs(probe_dir).f_flag & os.ST_RDONLY:
+                return False
+        except OSError:
+            return False
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(probe_dir),
+            prefix=".oa_fpgen_rw_probe_",
+            delete=True,
+        ):
+            return True
+    except OSError:
+        return False
+
+
+def _should_redirect_fpgen_data_dir() -> bool:
+    """Returns True when fpgen model storage must be redirected to a writable cache dir."""
+    if os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip():
+        return True
+    if _is_running_in_flatpak():
+        return True
+    default_dir = _get_default_fpgen_data_dir()
+    if default_dir is not None and not _is_dir_writable(default_dir):
+        return True
+    return False
+
+
+def _is_fpgen_redirected_and_ready(fpgen_model: Any, target_path: Path) -> bool:
+    """Returns True when camoufox.fpgen_model and fpgen.* are already bound to target_path."""
+    if not getattr(fpgen_model, "_ready", False):
+        return False
+    try:
+        if fpgen_model.fpgen_data_dir() != target_path:
+            return False
+    except Exception:
+        return False
+
+    required_modules = (
+        "fpgen",
+        "fpgen.pkgman",
+        "fpgen.unpacker",
+        "fpgen.utils",
+        "fpgen.trace",
+        "fpgen.generator",
+    )
+    if not all(name in sys.modules for name in required_modules):
+        return False
+
+    fpgen_mod = sys.modules["fpgen"]
+    fpgen_pkgman = sys.modules["fpgen.pkgman"]
+    fpgen_unpacker = sys.modules["fpgen.unpacker"]
+    fpgen_utils = sys.modules["fpgen.utils"]
+    fpgen_trace = sys.modules["fpgen.trace"]
+    fpgen_generator = sys.modules["fpgen.generator"]
+
+    network = getattr(fpgen_utils, "NETWORK", None)
+    if network is None:
+        return False
+    if getattr(fpgen_pkgman, "DATA_DIR", None) != target_path:
+        return False
+    if getattr(fpgen_unpacker, "VALUES_DATA", None) != target_path / "values.dat":
+        return False
+    if getattr(fpgen_unpacker, "VALUE_PAIRS", None) is None:
+        return False
+    if getattr(fpgen_trace, "NETWORK", None) is not network:
+        return False
+    if getattr(fpgen_generator, "NETWORK", None) is not network:
+        return False
+    if getattr(fpgen_mod, "__network__", None) is not network:
+        return False
+
+    stamp_file = target_path / fpgen_model.STAMP
+    if not stamp_file.is_file():
+        return False
+    return all((target_path / name).is_file() for name in fpgen_model.PIN.get("file_sha256", ()))
+
+
+def ensure_writable_fpgen_data_dir(
+    target_dir: Optional[Union[os.PathLike, str]] = None,
+    *,
+    force: bool = False,
+) -> Optional[Path]:
+    """Redirects Camoufox's pinned fpgen model and fpgen runtime loaders to a writable directory.
+
+    Inside Flatpak (or any read-only site-packages installation), ``fpgen/data`` is
+    read-only, causing ``camoufox.fpgen_model.ensure_fpgen_model()`` and
+    ``fpgen.pkgman.assert_downloaded()`` to fail with ``EROFS`` / ``PermissionError``.
+
+    Thread-safe, cross-process-safe (``fcntl.flock`` when available), and idempotent.
+    Returns the resolved writable ``Path`` when redirected, or ``None`` if no
+    redirection was needed.
+    """
+    if target_dir is None and not force and not _should_redirect_fpgen_data_dir():
+        return None
+
+    resolved_target = target_dir if target_dir is not None else paths.get_fpgen_data_dir()
+    target_path = Path(resolved_target).expanduser()
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    cache_dir = paths.get_app_cache_dir()
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        lock_path = os.path.join(cache_dir, ".camoufox_fpgen.lock")
+    except OSError:
+        target_path.mkdir(parents=True, exist_ok=True)
+        lock_path = str(target_path / ".camoufox_fpgen.lock")
+
+    with BrowserManager._camoufox_download_lock:
+        lock_fd = None
+        try:
+            if fcntl is not None:
+                try:
+                    lock_fd = open(lock_path, "w")
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+                except OSError as lock_err:
+                    logger.debug(
+                        f"BrowserManager: Could not acquire fpgen file lock at {lock_path}: {lock_err}"
+                    )
+                    if lock_fd is not None:
+                        try:
+                            lock_fd.close()
+                        except Exception:
+                            pass
+                        lock_fd = None
+
+            import camoufox.fpgen_model as fpgen_model
+
+            if not force and _is_fpgen_redirected_and_ready(fpgen_model, target_path):
+                return target_path
+
+            target_path.mkdir(parents=True, exist_ok=True)
+
+            def _redirected_fpgen_data_dir() -> Path:
+                return target_path
+
+            fpgen_model.fpgen_data_dir = _redirected_fpgen_data_dir
+            fpgen_model._ready = False
+
+            logger.info(
+                f"BrowserManager: Ensuring pinned fpgen model in writable directory: {target_path}"
+            )
+            fpgen_model.ensure_fpgen_model(data_dir=target_path, force=force)
+
+            # Import fpgen and submodules with FPGEN_NO_INIT=1 so fpgen.pkgman's
+            # import-time assert_downloaded() never attempts to write to site-packages.
+            # Use importlib.import_module so module references are never shadowed by
+            # exported callables on `fpgen` (notably `fpgen.trace` shadows the module).
+            prev_no_init = os.environ.get("FPGEN_NO_INIT")
+            try:
+                os.environ["FPGEN_NO_INIT"] = "1"
+                fpgen = importlib.import_module("fpgen")
+                fpgen_pkgman = importlib.import_module("fpgen.pkgman")
+                fpgen_unpacker = importlib.import_module("fpgen.unpacker")
+                fpgen_utils = importlib.import_module("fpgen.utils")
+                fpgen_trace = importlib.import_module("fpgen.trace")
+                fpgen_generator = importlib.import_module("fpgen.generator")
+            finally:
+                if prev_no_init is None:
+                    os.environ.pop("FPGEN_NO_INIT", None)
+                else:
+                    os.environ["FPGEN_NO_INIT"] = prev_no_init
+
+            # Rebind all path globals and derived structures to target_path.
+            network_file = target_path / "fingerprint-network.json"
+            values_json = target_path / "values.json"
+            values_data = target_path / "values.dat"
+            file_pairs = {
+                network_file: network_file.with_suffix(".json.zst"),
+                values_json: values_json.with_suffix(".json.zst"),
+                values_data: values_data.with_suffix(".dat.zst"),
+            }
+
+            fpgen_pkgman.DATA_DIR = target_path
+            fpgen_pkgman.NETWORK_FILE = network_file
+            fpgen_pkgman.VALUES_JSON = values_json
+            fpgen_pkgman.VALUES_DATA = values_data
+            fpgen_pkgman.FILE_PAIRS = file_pairs
+
+            fpgen_unpacker.VALUES_JSON = values_json
+            fpgen_unpacker.VALUES_DATA = values_data
+
+            fpgen_utils.NETWORK_FILE = network_file
+
+            if "fpgen.__main__" in sys.modules:
+                sys.modules["fpgen.__main__"].FILE_PAIRS = file_pairs
+
+            if os.getenv(getattr(fpgen_model, "CUSTOM_MODEL_ENV", "FPGEN_MODEL_URL")):
+                fpgen_pkgman.assert_downloaded()
+
+            # Load model tables and Bayesian network from target_path and rebind everywhere.
+            fpgen_unpacker.VALUE_PAIRS = fpgen_unpacker.load_values_json()
+            network = fpgen_utils.BayesianNetwork(fpgen_pkgman.NETWORK_FILE)
+
+            fpgen_utils.NETWORK = network
+            fpgen_trace.NETWORK = network
+            fpgen_generator.NETWORK = network
+            fpgen.__network__ = network
+
+            # Reset cached generator singletons so future calls bind to the redirected network.
+            fpgen_generator.GLOBAL_GENERATOR = None
+            camoufox_fp = sys.modules.get("camoufox.fingerprints")
+            if camoufox_fp is not None:
+                camoufox_fp._FP_GENERATOR = None
+
+            # Mark ready only once both installation and fpgen rebinding succeeded.
+            fpgen_model._ready = True
+            return target_path
+        finally:
+            if lock_fd is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                    lock_fd.close()
+                except Exception:
+                    pass
+
+
 class BrowserManager:
     """
     Central thread-safe manager controlling Camoufox stealth browser instances
@@ -348,10 +607,36 @@ class BrowserManager:
             pass
         return False
 
+    def _is_fpgen_model_available(self) -> bool:
+        """Fast check for whether Camoufox's pinned fpgen model is already present locally."""
+        try:
+            import camoufox.fpgen_model as fpgen_model
+
+            if getattr(fpgen_model, "_ready", False):
+                return True
+            if _should_redirect_fpgen_data_dir():
+                data_dir = Path(paths.get_fpgen_data_dir()).expanduser()
+            else:
+                data_dir = _get_default_fpgen_data_dir() or fpgen_model.fpgen_data_dir()
+
+            stamp = data_dir / fpgen_model.STAMP
+            if not stamp.is_file():
+                return False
+            if stamp.read_text(encoding="utf-8").strip() != fpgen_model.PIN.get("sha256"):
+                return False
+            return all((data_dir / name).is_file() for name in fpgen_model.PIN.get("file_sha256", ()))
+        except Exception:
+            return False
+
     def _run_async(self, coro, timeout: Optional[float] = None) -> Any:
         """Executes a coroutine on the dedicated background event loop and blocks for result."""
         self._ensure_event_loop()
-        default_timeout = (self.page_timeout_seconds + 300) if not self._is_camoufox_available() else (self.page_timeout_seconds + 10)
+        if not self._is_camoufox_available():
+            default_timeout = self.page_timeout_seconds + 300
+        elif not self._is_fpgen_model_available():
+            default_timeout = self.page_timeout_seconds + 120
+        else:
+            default_timeout = self.page_timeout_seconds + 10
         effective_timeout = timeout if timeout is not None else default_timeout
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
@@ -552,6 +837,9 @@ class BrowserManager:
                             lock_fd.close()
                         except Exception:
                             pass
+
+        # Ensure Camoufox's pinned fpgen model uses a writable directory (e.g. inside Flatpak)
+        ensure_writable_fpgen_data_dir()
 
         viewport_w = int(self._get_setting("default-viewport-width", 1280))
         viewport_h = int(self._get_setting("default-viewport-height", 800))

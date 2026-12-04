@@ -41,7 +41,7 @@ def test_snapshot_is_coherent_under_memory_writer(state):
     canary=dest/"canary";res=verify_snapshot_restore(backup,str(canary))
     assert res["valid"],res
     manifest=json.loads((canary/"_snapshot_manifest.json").read_text())
-    assert manifest["manifest_version"]==3
+    assert manifest["manifest_version"]==4
     assert "mempalace/short_term_mem.json" in manifest["required_inventory"]
     assert json.loads((canary/"_state_capture.json").read_text())["barrier"]=="cooperative-state-v1"
     if (canary/"logical_state.json").exists():

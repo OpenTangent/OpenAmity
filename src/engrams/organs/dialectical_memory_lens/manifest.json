@@ -1,0 +1,28 @@
+{
+  "manifest_version": 1,
+  "engram_id": "dialectical_memory_lens",
+  "version": "0.4.0",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Dialectical Memory Lens",
+  "description": "Tension-aware Pillar 7 MemoryLens surfacing high-weight S1/S2 dialectical counter-memories at wake, fuller open tensions during contemplation/sleep/bearings, and reporting superseded-damped and contradicts-surfaced entries into PerceptionTraceBuffer",
+  "required_capabilities": [
+    "memory_read"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {},
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:DialecticalMemoryLens"
+    ]
+  }
+}

@@ -203,6 +203,59 @@ class SettingsManager:
                     f"Error saving settings.json: {e}", exc_info=True)
                 raise RuntimeError(f"Error saving settings.json: {e}") from e
 
+    def get_perception_settings(self):
+        """Returns validated `core.perception.*` transparency settings (honoring `low-token-mode`)."""
+        is_low_token = bool(self.get("core.low-token-mode", False))
+        substrate_notices = bool(self.get("core.perception.substrate_notices_enabled", True))
+        fidelity_notices = bool(self.get("core.perception.modality_fidelity_notices", True))
+        raw_buf = self.get("core.perception.trace_buffer_size", 5)
+        try:
+            buf_size = max(1, min(20, int(raw_buf)))
+        except (TypeError, ValueError):
+            buf_size = 5
+        if is_low_token:
+            buf_size = min(buf_size, 2)
+        raw_nm = self.get("core.perception.near_miss_limit", 3)
+        try:
+            nm_limit = max(0, min(10, int(raw_nm)))
+        except (TypeError, ValueError):
+            nm_limit = 3
+        return {
+            "substrate_notices_enabled": substrate_notices,
+            "modality_fidelity_notices": fidelity_notices,
+            "trace_buffer_size": buf_size,
+            "near_miss_limit": nm_limit,
+            "preview_max_chars": 60 if is_low_token else 100,
+            "low_token_mode": is_low_token,
+        }
+
+    def get_sleep_settings(self):
+        """Returns validated `core.sleep.*` Three-Beat Sleep settings."""
+        beat3_enabled = bool(self.get("core.sleep.beat3_enabled", True))
+        beat3_on_emergency = bool(self.get("core.sleep.beat3_on_emergency", False))
+        raw_gap = self.get("core.sleep.beat3_min_age_gap_days", 3)
+        try:
+            min_age_gap_days = max(0, min(365, int(raw_gap)))
+        except (TypeError, ValueError):
+            min_age_gap_days = 3
+        raw_nov = self.get("core.sleep.beat3_min_novelty_score", 0.75)
+        try:
+            min_novelty_score = max(0.0, min(1.0, float(raw_nov)))
+        except (TypeError, ValueError):
+            min_novelty_score = 0.75
+        raw_max = self.get("core.sleep.beat3_max_bridges", 3)
+        try:
+            max_bridges = max(1, min(10, int(raw_max)))
+        except (TypeError, ValueError):
+            max_bridges = 3
+        return {
+            "beat3_enabled": beat3_enabled,
+            "beat3_on_emergency": beat3_on_emergency,
+            "beat3_min_age_gap_days": min_age_gap_days,
+            "beat3_min_novelty_score": min_novelty_score,
+            "beat3_max_bridges": max_bridges,
+        }
+
     def get_env(self, key, default=""):
         if get_key is None:
             return default

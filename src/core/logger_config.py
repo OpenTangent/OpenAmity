@@ -75,8 +75,18 @@ class BaseFormatter(logging.Formatter):
         pascal_name = "".join(word.capitalize()
                               for word in module_name.split("_"))
 
-        if "/src/core/gemini_worker.py" in path:
+        if "/src/core/gemini_worker.py" in path or "/src/engrams/workers/gemini_worker/" in path:
             return "geminiworker.Main"
+        elif "/src/engrams/workers/" in path:
+            parts = path.split("/src/engrams/workers/", 1)[1].split("/")
+            worker_slug = parts[0] if parts else module_name
+            worker_pascal = "".join(word.capitalize() for word in worker_slug.split("_"))
+            return f"core.{worker_pascal}"
+        elif "/src/engrams/tools/" in path:
+            parts = path.split("/src/engrams/tools/", 1)[1].split("/")
+            tool_slug = parts[0] if parts else module_name
+            tool_pascal = "".join(word.capitalize() for word in tool_slug.split("_"))
+            return f"tool.{tool_pascal}"
         elif "/src/core/" in path:
             if filename == "__init__.py":
                 return "core.Init"
@@ -196,7 +206,7 @@ class ColorFormatter(BaseFormatter):
             tool_name = source[5:]
             try:
                 from core.cerebrum import Tool
-                tool_color = Tool.get_tool_color(tool_name)
+                tool_color = Tool.get_tool_color(tool_name, agent_id=agent_id_var.get())
                 if tool_color and tool_color != "#888888":
                     return hex_to_ansi(tool_color)
             except Exception:

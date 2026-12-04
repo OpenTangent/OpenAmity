@@ -4,6 +4,7 @@ const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const { detectMediaFromBuffer } = require('./media_detect');
 
 const app = express();
 const port = parseInt(process.env.WHATSAPP_PORT || process.env.PORT, 10) || 3000;
@@ -471,6 +472,26 @@ async function jidMatchesMeInBrowser(rawJid, myInfo) {
     return false;
 }
 
+function extractMessageTextFieldInBrowser(msg, field) {
+    if (!msg || typeof msg !== 'object') return '';
+    const candidates = [
+        msg[field],
+        msg._data && msg._data[field],
+        msg.attributes && msg.attributes[field]
+    ];
+    try {
+        if (typeof msg.get === 'function') {
+            candidates.push(msg.get(field));
+        }
+    } catch (e) {}
+    for (const c of candidates) {
+        if (typeof c === 'string' && c.trim().length > 0) {
+            return c;
+        }
+    }
+    return '';
+}
+
 async function detectMessageMentionInBrowser(msg, agentName) {
     if (!msg) return { mentioned: false, reason: '' };
     const myInfo = await collectMyIdentifiersInBrowser(agentName);
@@ -603,16 +624,18 @@ async function detectMessageMentionInBrowser(msg, agentName) {
 
     // 5. Fallback text/caption scan for @<myPhone>, @<myLid>, or @<pushname/username/agentName>
     const rawType = typeof msg.type === 'string' ? msg.type.trim().toLowerCase() : '';
-    const isMediaMsg = Boolean(msg.isMedia || msg.hasMedia) || ['image', 'video', 'document', 'sticker', 'ptt', 'audio'].includes(rawType);
+    const isMediaMsg = Boolean(msg.isMedia || msg.hasMedia) || ['image', 'video', 'document', 'sticker', 'ptt', 'audio', 'ptv'].includes(rawType);
     const textParts = [];
     if (!isMediaMsg && typeof msg.body === 'string' && msg.body.trim()) {
         textParts.push(msg.body);
     }
-    if (typeof msg.caption === 'string' && msg.caption.trim()) {
-        textParts.push(msg.caption);
+    const extractedCaption = extractMessageTextFieldInBrowser(msg, 'caption');
+    if (extractedCaption) {
+        textParts.push(extractedCaption);
     }
-    if (typeof msg.comment === 'string' && msg.comment.trim()) {
-        textParts.push(msg.comment);
+    const extractedComment = extractMessageTextFieldInBrowser(msg, 'comment');
+    if (extractedComment) {
+        textParts.push(extractedComment);
     }
     const combinedText = textParts.join('\\n');
 
@@ -746,7 +769,22 @@ function isVisibleUserMessageInBrowser(msg, options) {
     }
 
     if (rawType === 'chat') {
-        const hasText = [msg.body, msg.caption, msg.matchedText, msg.title].some(
+        let getterCaption = '';
+        try {
+            if (typeof msg.get === 'function') {
+                const gc = msg.get('caption');
+                if (typeof gc === 'string') getterCaption = gc;
+            }
+        } catch (e) {}
+        const hasText = [
+            msg.body,
+            msg.caption,
+            msg._data && msg._data.caption,
+            msg.attributes && msg.attributes.caption,
+            getterCaption,
+            msg.matchedText,
+            msg.title
+        ].some(
             v => typeof v === 'string' && v.trim().length > 0
         );
         const hasPayload = Boolean(
@@ -1696,9 +1734,35 @@ async function serializeMsgInBrowser(msg, chat) {
 
     const msgIdStr = (msg.id && (msg.id._serialized || msg.id)) || '';
     let msgType = msg.type || 'chat';
-    const isLocation = msgType === 'location' || msgType === 'live_location' || (typeof msg.lat === 'number' && typeof msg.lng === 'number');
-    const isContact = msgType === 'vcard' || msgType === 'multi_vcard' || msgType === 'contact';
-    const isPoll = msgType === 'poll_creation' || Boolean(msg.pollName && Array.isArray(msg.pollOptions) && msg.pollOptions.length > 0);
+    const normalizedType = typeof msgType === 'string' ? msgType.trim().toLowerCase() : '';
+    const isLocation = normalizedType === 'location' || normalizedType === 'live_location' || (typeof msg.lat === 'number' && typeof msg.lng === 'number');
+    const isContact = normalizedType === 'vcard' || normalizedType === 'multi_vcard' || normalizedType === 'contact';
+    const isPoll = normalizedType === 'poll_creation' || Boolean(msg.pollName && Array.isArray(msg.pollOptions) && msg.pollOptions.length > 0);
+    const MEDIA_TYPES = ['image', 'video', 'document', 'sticker', 'ptt', 'audio', 'ptv'];
+    const isMediaMsg = !isLocation && !isContact && !isPoll && (
+        Boolean(msg.hasMedia || msg.isMedia) || MEDIA_TYPES.includes(normalizedType)
+    );
+
+    const extractMsgTextField = (field) => {
+        const candidates = [
+            msg[field],
+            msg._data && msg._data[field],
+            msg.attributes && msg.attributes[field]
+        ];
+        try {
+            if (typeof msg.get === 'function') {
+                candidates.push(msg.get(field));
+            }
+        } catch (e) {}
+        for (const c of candidates) {
+            if (typeof c === 'string' && c.trim().length > 0) {
+                return c;
+            }
+        }
+        return '';
+    };
+    const extractedCaption = extractMsgTextField('caption');
+    const extractedComment = extractMsgTextField('comment');
 
     let locationData = null;
     let contactData = null;
@@ -1712,7 +1776,7 @@ async function serializeMsgInBrowser(msg, chat) {
             lng: typeof msg.lng === 'number' ? msg.lng : (msg.lng ? parseFloat(msg.lng) : null),
             name: msg.loc || '',
             address: msg.address || '',
-            comment: msg.comment || msg.caption || '',
+            comment: extractedComment || extractedCaption || '',
             url: msg.clientUrl || msg.url || '',
             isLive: Boolean(msg.isLive),
             accuracy: msg.accuracy,
@@ -1849,7 +1913,7 @@ async function serializeMsgInBrowser(msg, chat) {
             if (c.email) details.push('Email: ' + c.email);
             if (c.url) details.push('URL: ' + c.url);
             const cardHeader = details.length > 0 ? '[Contact Card: ' + details.join(' | ') + ']' : '[Contact Card]';
-            const userText = msg.comment || msg.caption || '';
+            const userText = extractedComment || extractedCaption || '';
             content = userText ? (cardHeader + ' ' + userText) : cardHeader;
         } else if (contactData.length > 1) {
             const summaries = contactData.map((c, i) => {
@@ -1861,14 +1925,14 @@ async function serializeMsgInBrowser(msg, chat) {
                 return (i + 1) + '. ' + parts.join(' | ');
             });
             const cardHeader = '[Contact Cards (' + contactData.length + '): ' + summaries.join(' ; ') + ']';
-            const userText = msg.comment || msg.caption || '';
+            const userText = extractedComment || extractedCaption || '';
             content = userText ? (cardHeader + ' ' + userText) : cardHeader;
         } else {
             content = '[Contact Card]';
         }
     } else if (isPoll) {
         msgType = 'poll_creation';
-        const pollName = msg.pollName || msg.body || msg.caption || 'Untitled Poll';
+        const pollName = msg.pollName || msg.body || extractedCaption || 'Untitled Poll';
         const rawOptions = Array.isArray(msg.pollOptions)
             ? msg.pollOptions
             : (msg.pollOptions && typeof msg.pollOptions.toArray === 'function' ? msg.pollOptions.toArray() : []);
@@ -2019,14 +2083,18 @@ async function serializeMsgInBrowser(msg, chat) {
         };
 
         content = '[Poll: "' + pollName + '" | Type: ' + typeLabel + ' | Options: ' + optionSummaries.join(' ; ') + ' | Your Vote: ' + myVoteSummary + ']';
-    } else {
-        if (msg.isMedia) {
-            if (!msgType || msgType === 'chat') msgType = 'document';
+    } else if (isMediaMsg) {
+        if (!normalizedType || normalizedType === 'chat') {
+            msgType = 'document';
+        } else {
+            msgType = normalizedType;
         }
-        content = msg.body || msg.caption || '';
+        content = extractedCaption || extractedComment || '';
+    } else {
+        content = (typeof msg.body === 'string' ? msg.body : '') || extractedCaption || '';
     }
 
-    const hasMedia = !isLocation && !isContact && !isPoll && Boolean(msg.hasMedia || msg.isMedia || msgType === 'ptt' || msgType === 'audio' || msgType === 'image' || msgType === 'video' || msgType === 'document');
+    const hasMedia = isMediaMsg;
 
     return {
         id: msgIdStr,
@@ -2038,6 +2106,7 @@ async function serializeMsgInBrowser(msg, chat) {
         senderName: senderName,
         senderNumber: senderNumber,
         content: content,
+        caption: extractedCaption,
         fromMe: Boolean(msg.fromMe || msg.id && msg.id.fromMe),
         isGroup: isGroup,
         hasMedia: hasMedia,
@@ -2076,22 +2145,14 @@ async function downloadAndSaveMedia(msgId, msgType) {
             }
         }
 
-        let extension = 'bin';
-        if (mimeType.includes('/')) {
-            extension = mimeType.split('/')[1].split(';')[0].trim();
-        }
-        if (msgType === 'ptt' || msgType === 'audio' || mimeType.startsWith('audio/')) {
-            if (extension === 'bin' || extension === 'octet-stream') {
-                extension = 'ogg';
-            }
-        }
-        if (msgType === 'ptt') extension = 'ogg';
+        const buffer = Buffer.from(rawBase64, 'base64');
+        const detected = detectMediaFromBuffer(buffer, mimeType, msgType);
 
         const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const filename = `${safeId}.${extension}`;
+        const filename = `${safeId}.${detected.extension}`;
         const filePath = path.join(uploadDir, filename);
 
-        fs.writeFileSync(filePath, rawBase64, 'base64');
+        fs.writeFileSync(filePath, buffer);
         return filePath;
     } catch (e) {
         console.error(`Failed to download media for message ${msgId}:`, e.message);
@@ -2839,8 +2900,9 @@ app.get('/media/:msgId', async (req, res) => {
             }
         }
         const buffer = Buffer.from(rawBase64, 'base64');
+        const detected = detectMediaFromBuffer(buffer, mimeType, '');
 
-        res.set('Content-Type', mimeType);
+        res.set('Content-Type', detected.mimeType);
         res.send(buffer);
     } catch (e) {
         res.status(500).json({ error: e.message });
