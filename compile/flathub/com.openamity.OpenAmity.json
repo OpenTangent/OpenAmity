@@ -76,8 +76,8 @@
                 {
                     "type": "git",
                     "url": "https://github.com/OpenTangent/OpenAmity.git",
-                    "tag": "v0.4.0",
-                    "commit": "3a2a4a08c76d2b5a3f2b677bf9a3d142abb1aedc"
+                    "tag": "v0.4.1",
+                    "commit": "3f4257e5680095f7393643c8bc4a97344099da42"
                 },
                 "node-sources.json"
             ]
