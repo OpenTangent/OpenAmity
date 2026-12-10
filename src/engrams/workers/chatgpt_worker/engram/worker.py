@@ -1,4 +1,10 @@
-from core.base_cognitive_worker import BaseCognitiveWorker, SubstrateSnapshot
+from core.base_cognitive_worker import (
+    BaseCognitiveWorker,
+    SubstrateSnapshot,
+    TurnUsage,
+    compute_effective_billed_tokens,
+    safe_nonneg_int,
+)
 from core.media_type import audio_format_for_mime, detect_mime_type
 from core.prompt_context import (
     fit_system_prompt,
@@ -51,6 +57,56 @@ def _convert_to_openai_tool(genai_tool):
             "parameters": _convert_schema_types(genai_tool.get("parameters", {"type": "object", "properties": {}}))
         }
     }
+
+
+def _is_quota_error(err: Exception) -> bool:
+    """Returns True strictly for HTTP 429/402 quota or rate-limit errors."""
+    if err is None:
+        return False
+    status_code = getattr(err, "status_code", None)
+    if status_code is None and hasattr(err, "response") and err.response is not None:
+        status_code = getattr(err.response, "status_code", None)
+    if status_code in (429, 402):
+        return True
+    err_str = str(err).lower()
+    indicators = (
+        "429",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "resource_exhausted",
+        "insufficient_quota",
+        "credits",
+        "payment required",
+        "balance is too low",
+        "credit balance",
+        "insufficient balance",
+    )
+    return any(ind in err_str for ind in indicators)
+
+
+def _measure_message_content_chars(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(len(str(p)) for p in content)
+    return len(str(content)) if content else 0
+
+
+def _measure_trailing_tool_input_chars(history: list) -> int:
+    """Measures appended tool-result (and trailing tool-media) chars since the last assistant turn."""
+    total = 0
+    for msg in reversed(history or ()):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            break
+        if role in ("tool", "user"):
+            total += _measure_message_content_chars(msg.get("content"))
+    return total
 
 
 class FunctionCallObject:
@@ -110,6 +166,8 @@ class ChatGptWorker(BaseCognitiveWorker):
         self.history = []
         self.consumed_tool_call_ids = set()
         self.current_model = "gpt-5.6-terra"
+        self._pending_tool_input_chars = 0
+        self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Audio STT setup
         from core.local_stt import LocalSTT
@@ -140,6 +198,10 @@ class ChatGptWorker(BaseCognitiveWorker):
         if clear_history:
             self.history = []
             self.consumed_tool_call_ids = set()
+            self._pending_tool_input_chars = 0
+            self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
+        elif not getattr(self, "_openai_cache_key", None):
+            self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Determine model
         is_low_token = self.settings.get("core.low-token-mode", False)
@@ -211,6 +273,8 @@ class ChatGptWorker(BaseCognitiveWorker):
         self.running = False
         self.history = []
         self.consumed_tool_call_ids = set()
+        self._pending_tool_input_chars = 0
+        self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
         self._clear_turn_effort_override()
         logging.info("ChatGPT SDK session stopped.")
 
@@ -395,6 +459,7 @@ class ChatGptWorker(BaseCognitiveWorker):
         # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
         culled_count = 0
         culled_types = []
+        culled_bytes = 0
         if len(self.history) > 4:
             for i in range(len(self.history) - 4):
                 msg = self.history[i]
@@ -405,6 +470,7 @@ class ChatGptWorker(BaseCognitiveWorker):
                         if isinstance(part, dict) and part.get("type") in ("image_url", "file", "input_audio"):
                             ptype = part.get("type")
                             culled_types.append("image" if ptype == "image_url" else ("audio" if ptype == "input_audio" else "file"))
+                            culled_bytes += self._estimate_media_part_bytes(part)
                             culled_count += 1
                             new_content.append({
                                 "type": "text",
@@ -416,7 +482,7 @@ class ChatGptWorker(BaseCognitiveWorker):
                     if modified:
                         msg["content"] = new_content
         if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types)
+            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
         return culled_count
 
     def _cull_media_from_history(self):
@@ -434,6 +500,7 @@ class ChatGptWorker(BaseCognitiveWorker):
         self.is_processing = True
 
         attached_media = []
+        appended_tool_chars = 0
         for name, response in responses:
             clean_resp = dict(response) if isinstance(response, dict) else {"result": str(response)}
             if 'media' in clean_resp:
@@ -461,18 +528,22 @@ class ChatGptWorker(BaseCognitiveWorker):
 
             self.consumed_tool_call_ids.add(tool_call_id)
 
+            serialized_resp = json.dumps(clean_resp)
+            appended_tool_chars += len(serialized_resp)
             self.history.append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": json.dumps(clean_resp)
+                "content": serialized_resp
             })
 
         if attached_media:
             is_low_token = self.settings.get("core.low-token-mode", False)
             if is_low_token:
+                skip_msg = "[Tool media attachments skipped: Low Token Mode is active]"
+                appended_tool_chars += len(skip_msg)
                 self.history.append({
                     "role": "user",
-                    "content": "[Tool media attachments skipped: Low Token Mode is active]"
+                    "content": skip_msg
                 })
             else:
                 user_content_blocks = [
@@ -489,10 +560,13 @@ class ChatGptWorker(BaseCognitiveWorker):
                             "type": "text",
                             "text": f"[Error attaching media {m_path}: {e}]"
                         })
+                appended_tool_chars += _measure_message_content_chars(user_content_blocks)
                 self.history.append({
                     "role": "user",
                     "content": user_content_blocks
                 })
+
+        self._pending_tool_input_chars = appended_tool_chars
 
         threading.Thread(target=self._process_thought, args=(
             None, None, False, None), daemon=True).start()
@@ -674,6 +748,15 @@ class ChatGptWorker(BaseCognitiveWorker):
 
         self._reconcile_tool_calls()
         self._cull_media_from_history()
+
+        if prompt is not None and 'content_blocks' in locals() and content_blocks:
+            est_input_chars = sum(len(str(p)) for p in content_blocks)
+            self._pending_tool_input_chars = 0
+        else:
+            pending_chars = safe_nonneg_int(getattr(self, "_pending_tool_input_chars", 0))
+            self._pending_tool_input_chars = 0
+            est_input_chars = pending_chars if pending_chars > 0 else _measure_trailing_tool_input_chars(self.history)
+
         models_to_attempt = [self.current_model]
         if self.current_model != self.light_model:
             models_to_attempt.append(self.light_model)
@@ -683,14 +766,19 @@ class ChatGptWorker(BaseCognitiveWorker):
                 logging.debug(
                     f"Calling ChatGPT with message length {len(self.history)} using model {model_name}...")
 
+                if not getattr(self, "_openai_cache_key", None):
+                    self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
+
                 messages = [{"role": "system", "content": self.sys_instruct or ""}] + self.history
 
                 kwargs = {
                     "model": model_name,
                     "messages": messages,
                     "stream": True,
-                    "stream_options": {"include_usage": True}
+                    "stream_options": {"include_usage": True},
+                    "prompt_cache_key": self._openai_cache_key,
                 }
+                effort_override_active = self.get_turn_effort_override() is not None
                 configured_level = str(self.settings.get("core.chatgpt.thinking-level", "low")).lower()
                 thinking_level = self._get_effective_thinking_level(configured_level)
                 openai_effort = "high" if thinking_level == "max" else thinking_level
@@ -710,9 +798,22 @@ class ChatGptWorker(BaseCognitiveWorker):
 
                 full_text = ""
                 tool_calls_data = {}
-                total_tokens = 0
+                prompt_tokens = 0
+                cached_read_tokens = 0
+                cache_write_tokens = 0
+                output_tokens = 0
+                reasoning_tokens = 0
+                total_usage_tokens = 0
 
-                stream = self.client.chat.completions.create(**kwargs)
+                try:
+                    stream = self.client.chat.completions.create(**kwargs)
+                except TypeError as type_err:
+                    if "prompt_cache_key" in str(type_err) and "prompt_cache_key" in kwargs:
+                        kwargs.pop("prompt_cache_key", None)
+                        stream = self.client.chat.completions.create(**kwargs)
+                    else:
+                        raise
+
                 for chunk in stream:
                     if getattr(self, '_abort_flag', False):
                         self.is_processing = False
@@ -720,12 +821,34 @@ class ChatGptWorker(BaseCognitiveWorker):
 
                     if getattr(chunk, 'usage', None):
                         u = chunk.usage
-                        ct = getattr(u, 'completion_tokens', None)
-                        tt = getattr(u, 'total_tokens', None)
-                        if isinstance(ct, (int, float)) and ct > 0:
+                        pt = safe_nonneg_int(u.get('prompt_tokens') if isinstance(u, dict) else getattr(u, 'prompt_tokens', 0))
+                        ct = safe_nonneg_int(u.get('completion_tokens') if isinstance(u, dict) else getattr(u, 'completion_tokens', 0))
+                        tt = safe_nonneg_int(u.get('total_tokens') if isinstance(u, dict) else getattr(u, 'total_tokens', 0))
+                        if pt > 0:
+                            prompt_tokens = pt
+                        if ct > 0:
                             output_tokens = ct
-                        if isinstance(tt, (int, float)) and tt > 0:
+                        if tt > 0:
                             total_usage_tokens = tt
+
+                        ptd = u.get('prompt_tokens_details') if isinstance(u, dict) else getattr(u, 'prompt_tokens_details', None)
+                        if ptd is not None:
+                            cr = safe_nonneg_int(ptd.get('cached_tokens') if isinstance(ptd, dict) else getattr(ptd, 'cached_tokens', 0))
+                            cw = safe_nonneg_int(ptd.get('cache_write_tokens') if isinstance(ptd, dict) else getattr(ptd, 'cache_write_tokens', 0))
+                            if cr > 0:
+                                cached_read_tokens = cr
+                            if cw > 0:
+                                cache_write_tokens = cw
+
+                        direct_r = safe_nonneg_int(u.get('reasoning_tokens') if isinstance(u, dict) else getattr(u, 'reasoning_tokens', 0))
+                        ctd = u.get('completion_tokens_details') if isinstance(u, dict) else getattr(u, 'completion_tokens_details', None)
+                        nested_r = (
+                            safe_nonneg_int(ctd.get('reasoning_tokens') if isinstance(ctd, dict) else getattr(ctd, 'reasoning_tokens', 0))
+                            if ctd is not None else 0
+                        )
+                        rt = direct_r if direct_r > 0 else nested_r
+                        if rt > 0:
+                            reasoning_tokens = rt
 
                     if not chunk.choices:
                         continue
@@ -751,6 +874,11 @@ class ChatGptWorker(BaseCognitiveWorker):
                                         tool_calls_data[idx]["name"] += tc.function.name
                                     if tc.function.arguments:
                                         tool_calls_data[idx]["arguments"] += tc.function.arguments
+
+                if cached_read_tokens > 0:
+                    logging.debug(
+                        f"ChatGPT prompt cache [{model_name}]: read={cached_read_tokens}/{prompt_tokens} tokens"
+                    )
 
                 final_tool_calls = []
                 function_calls = []
@@ -786,20 +914,68 @@ class ChatGptWorker(BaseCognitiveWorker):
                 self.history.append(assistant_msg)
                 self.current_model = model_name
 
-                # Token tracking (excluding static system instruction and tool declarations)
-                tokens = 0
-                if 'output_tokens' in locals() and isinstance(output_tokens, (int, float)) and output_tokens > 0:
-                    est_input_chars = sum(len(str(p)) for p in content_blocks) if ('content_blocks' in locals() and content_blocks) else 0
-                    input_tokens = int(est_input_chars / 4)
-                    tokens = int(output_tokens) + input_tokens
-                elif 'total_usage_tokens' in locals() and isinstance(total_usage_tokens, (int, float)) and total_usage_tokens > 0:
-                    tokens = int(total_usage_tokens)
+                # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
+                turn_input_est = int(est_input_chars / 4)
+                has_real_usage = (
+                    prompt_tokens > 0
+                    or output_tokens > 0
+                    or reasoning_tokens > 0
+                    or total_usage_tokens > 0
+                    or cached_read_tokens > 0
+                )
+                if has_real_usage:
+                    if prompt_tokens > 0 and cached_read_tokens > prompt_tokens:
+                        cached_read_tokens = prompt_tokens
+                    uncached_in = max(0, prompt_tokens - cached_read_tokens - cache_write_tokens) if prompt_tokens > 0 else 0
+                    out_for_total = output_tokens if output_tokens > 0 else reasoning_tokens
+                    total_api = total_usage_tokens or (prompt_tokens + out_for_total)
+                    if prompt_tokens > 0 or output_tokens > 0 or reasoning_tokens > 0 or cached_read_tokens > 0:
+                        effective_billed = compute_effective_billed_tokens(
+                            uncached_input_tokens=uncached_in,
+                            cached_read_tokens=cached_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            output_tokens=output_tokens,
+                            additive_thoughts_tokens=(0 if output_tokens > 0 else reasoning_tokens),
+                        )
+                    else:
+                        effective_billed = total_usage_tokens
+                    if output_tokens > 0:
+                        fatigue_delta = output_tokens + turn_input_est
+                    elif reasoning_tokens > 0:
+                        fatigue_delta = reasoning_tokens + turn_input_est
+                    elif total_usage_tokens > 0:
+                        fatigue_delta = total_usage_tokens
+                    else:
+                        fatigue_delta = turn_input_est + int(len(full_text) / 4)
+                    estimated = False
                 else:
-                    est_content_chars = sum(len(str(p)) for p in content_blocks) if ('content_blocks' in locals() and content_blocks) else 0
-                    tokens = int((est_content_chars + len(full_text)) / 4)
+                    est_out = int(len(full_text) / 4)
+                    fatigue_delta = int((est_input_chars + len(full_text)) / 4)
+                    prompt_tokens = turn_input_est
+                    uncached_in = turn_input_est
+                    cached_read_tokens = 0
+                    cache_write_tokens = 0
+                    output_tokens = est_out
+                    reasoning_tokens = 0
+                    total_api = fatigue_delta
+                    effective_billed = fatigue_delta
+                    estimated = True
 
-                if tokens > 0 and hasattr(self, 'tokens_consumed'):
-                    self.tokens_consumed.emit(tokens)
+                turn_usage = TurnUsage(
+                    provider_id=self.provider_id,
+                    model_id=str(model_name or ""),
+                    prompt_tokens=prompt_tokens,
+                    uncached_input_tokens=uncached_in,
+                    cached_read_tokens=cached_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    output_tokens=output_tokens,
+                    thoughts_tokens=reasoning_tokens,
+                    total_api_tokens=total_api,
+                    effective_billed_tokens=effective_billed,
+                    fatigue_delta_tokens=fatigue_delta,
+                    estimated=estimated,
+                )
+                self._emit_turn_usage(turn_usage, effort_override_active=effort_override_active)
 
                 logging.debug(
                     f"About to emit thought_received. Text length: {len(full_text)}, Tools: {len(function_calls)}")
@@ -810,15 +986,115 @@ class ChatGptWorker(BaseCognitiveWorker):
             except Exception as e:
                 is_last_attempt = (attempt_idx == len(models_to_attempt) - 1)
                 err_str = str(e)
-                if not is_last_attempt:
+                if not is_last_attempt and _is_quota_error(e):
+                    self._fallback_reason = "http_429_quota"
                     logging.warning(
-                        f"ChatGPT model {model_name} failed: {err_str}. Falling back to light model {self.light_model}...")
+                        f"ChatGPT model {model_name} reached quota/rate limit: {err_str}. Falling back to light model {self.light_model}...")
                     continue
                 logging.error(f"ChatGPT API Error: {err_str}", exc_info=True)
                 self.history = self.history[:history_snapshot_len]
                 self.error_occurred.emit(f"ChatGPT API Error: {err_str}")
                 self.is_processing = False
                 return
+
+    def run_ephemeral_deliberation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model_override: str = None,
+        max_tokens: int = 1200,
+        timeout_s: float = 30.0,
+        cancel_event: threading.Event = None,
+    ) -> dict:
+        """Pure-text single-shot deliberation (`tools=[]`) with zero state/history mutation."""
+        t0 = time.monotonic()
+        eff_model = str(
+            model_override
+            or getattr(self, "current_model", None)
+            or (self.settings.get("core.chatgpt.model", "gpt-6-astra") if self.settings else "gpt-6-astra")
+        ).strip()
+        is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
+        snap_dict = SubstrateSnapshot(
+            provider_id=self.provider_id,
+            model_id=eff_model,
+            light_model_id=str(getattr(self, "light_model", "") or ""),
+            thinking_level="low",
+            low_token_mode=is_low_token,
+            light_fallback_active=False,
+            fallback_reason="",
+            modalities_supported=frozenset({"text"}),
+            context_limit_tokens=self._resolve_context_limit_tokens(),
+        ).to_dict()
+
+        def _make_res(text="", pt=0, ct=0, rt=0, tot=0, error=""):
+            return {
+                "text": text,
+                "tokens": int(tot),
+                "prompt_tokens": int(pt),
+                "completion_tokens": int(ct),
+                "reasoning_tokens": int(rt),
+                "provider": self.provider_id,
+                "model": eff_model,
+                "substrate_snapshot": snap_dict,
+                "elapsed_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                "error": error,
+            }
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _make_res(error="aborted")
+        if not getattr(self, "available", False) or self.client is None:
+            return _make_res(error=str(getattr(self, "last_error", "") or "ChatGptWorker is not available."))
+
+        def _safe_int(v):
+            return max(0, int(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+        try:
+            response = self.client.chat.completions.create(
+                model=eff_model,
+                messages=[
+                    {"role": "system", "content": str(system_prompt or "")},
+                    {"role": "user", "content": str(user_prompt or "")},
+                ],
+                max_tokens=max(64, int(max_tokens or 1200)),
+                timeout=max(0.1, float(timeout_s or 30.0)),
+            )
+            text = ""
+            if getattr(response, "choices", None) and getattr(response.choices[0], "message", None):
+                c = getattr(response.choices[0].message, "content", None)
+                if isinstance(c, str):
+                    text = c.strip()
+            pt = ct = rt = tot = 0
+            u = getattr(response, "usage", None)
+            if u is not None:
+                if isinstance(u, dict):
+                    pt = _safe_int(u.get("prompt_tokens", 0))
+                    ct = _safe_int(u.get("completion_tokens", 0))
+                    reported_total = _safe_int(u.get("total_tokens", 0))
+                    direct_r = _safe_int(u.get("reasoning_tokens", 0))
+                    ctd = u.get("completion_tokens_details")
+                    nested_r = _safe_int(ctd.get("reasoning_tokens", 0)) if isinstance(ctd, dict) else 0
+                else:
+                    pt = _safe_int(getattr(u, "prompt_tokens", 0))
+                    ct = _safe_int(getattr(u, "completion_tokens", 0))
+                    reported_total = _safe_int(getattr(u, "total_tokens", 0))
+                    direct_r = _safe_int(getattr(u, "reasoning_tokens", 0))
+                    ctd = getattr(u, "completion_tokens_details", None)
+                    if isinstance(ctd, dict):
+                        nested_r = _safe_int(ctd.get("reasoning_tokens", 0))
+                    elif ctd is not None:
+                        nested_r = _safe_int(getattr(ctd, "reasoning_tokens", 0))
+                    else:
+                        nested_r = 0
+                rt = direct_r if direct_r > 0 else nested_r
+                # OpenAI completion_tokens already includes reasoning_tokens; only add rt if ct == 0
+                tot = (pt + (ct if ct > 0 else rt)) or reported_total
+            if tot <= 0:
+                tot = max(1, (len(str(system_prompt or "")) + len(str(user_prompt or "")) + len(text)) // 4)
+            err = "aborted" if (cancel_event is not None and cancel_event.is_set()) else ""
+            return _make_res(text=text, pt=pt, ct=ct, rt=rt, tot=tot, error=err)
+        except Exception as exc:
+            return _make_res(error=f"{type(exc).__name__}: {exc}")
 
     def reformulate_query(self, user_prompt: str, history: list) -> str:
         if not self.api_key or not history or not self.client:

@@ -99,6 +99,14 @@ def selected_provider(settings):
     return "chatgpt" if provider == "openai" else provider
 
 
+# Conservative UTF-8 bytes-per-token conversion for serialized JSON tool schemas.
+# Real JSON tool declarations average ~3.5-4.0 B/tok; 2 B/tok preserves the
+# module's conservative budget contract against dense punctuation or multi-byte
+# descriptions without subtracting raw bytes 1:1 from context_tokens (which
+# previously crashed 64K-context models with ~65KB tool schemas).
+TOOL_SCHEMA_BYTES_PER_TOKEN = 2
+
+
 def prompt_byte_limit(settings, tool_declarations=None):
     provider = selected_provider(settings)
     low = settings.get("core.low-token-mode", False)
@@ -116,8 +124,13 @@ def prompt_byte_limit(settings, tool_declarations=None):
     output = positive("output_reserve_tokens", 4096, True)
     history = positive("history_reserve_tokens", 8192, True)
     framing = positive("framing_reserve_tokens", 1024, True)
-    tools = len(json.dumps(tool_declarations or [], ensure_ascii=False).encode("utf-8"))
-    remaining = context - output - history - framing - tools
+    tools_bytes = (
+        len(json.dumps(tool_declarations, ensure_ascii=False).encode("utf-8"))
+        if tool_declarations
+        else 0
+    )
+    tools_tokens = (tools_bytes + TOOL_SCHEMA_BYTES_PER_TOKEN - 1) // TOOL_SCHEMA_BYTES_PER_TOKEN
+    remaining = context - output - history - framing - tools_tokens
     if remaining < 1:
         raise ValueError(f"No system prompt budget remains for {provider}/{model}")
     return remaining

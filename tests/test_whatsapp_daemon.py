@@ -1,4 +1,3 @@
-import sys
 import os
 import shutil
 import tempfile
@@ -6,12 +5,9 @@ import socket
 import pytest
 from unittest.mock import patch, MagicMock
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
-
 from core.whatsapp_daemon import CHROME_EXPECTED_SHA256, WhatsAppDaemon
 
-pytestmark = [pytest.mark.integration]
+pytestmark = [pytest.mark.tools, pytest.mark.allow_whatsapp_daemon]
 
 
 @pytest.fixture
@@ -194,51 +190,119 @@ def test_whatsapp_daemon_ensure_chrome_executable_permissions(temp_agent_environ
 
 
 def test_whatsapp_daemon_msg_received_parsing(temp_agent_environment):
+    """Exercises the real `WhatsAppDaemon._read_output()` stdout reader end-to-end."""
     daemon = WhatsAppDaemon(agent_id="agent-msg-test")
     received = []
-    daemon.message_callback = lambda sid, name: received.append((sid, name))
+    revoked = []
+    daemon.message_callback = lambda sid, name, **kw: received.append((sid, name, kw))
+    daemon.message_revoked_callback = lambda **kw: revoked.append(kw)
 
     class MockPipe:
         def __init__(self, lines):
             self.lines = iter(lines)
+            self.closed = False
         def readline(self):
-            return next(self.lines, '')
+            return next(self.lines, "")
         def close(self):
-            pass
+            self.closed = True
 
-    # Test 3-part MSG_RECEIVED with full name
-    lines1 = ["[MSG_RECEIVED] 27836527975@c.us Kerry Parker\n"]
-    daemon.node_process = MagicMock()
-    daemon.node_process.stdout = MockPipe(lines1)
+    pipe = MockPipe(
+        [
+            "WhatsApp WA-JS Bridge running on port 3000\n",
+            "[MSG_RECEIVED] 27836527975@c.us Kerry Parker\n",
+            "[MSG_RECEIVED] 27836527975@c.us\n",
+            '[MSG_RECEIVED_JSON] {"chatId": "12345@g.us", "senderName": "Alice", "isGroup": true, "groupName": "Lab", "mentioned": true}\n',
+            '[MSG_REVOKED_JSON] {"msgId": "false_27836527975@c.us_ABC123", "chatId": "27836527975@c.us", "revokeType": "sender_revoke"}\n',
+        ]
+    )
 
-    # Invoke read_output logic directly
-    for line in iter(daemon.node_process.stdout.readline, ''):
-        line_str = line.strip()
-        if line_str.startswith("[MSG_RECEIVED]"):
-            parts = line_str.split(" ", 2)
-            if len(parts) >= 2:
-                sender_id = parts[1]
-                sender_name = parts[2] if len(parts) >= 3 else ""
-                if daemon.message_callback:
-                    daemon.message_callback(sender_id, sender_name)
+    daemon._read_output(pipe, "WhatsApp-JS")
 
-    assert len(received) == 1
-    assert received[0] == ("27836527975@c.us", "Kerry Parker")
+    assert pipe.closed is True
+    assert len(received) == 3
+    assert received[0][0] == "27836527975@c.us"
+    assert received[0][1] == "Kerry Parker"
+    assert received[0][2]["is_group"] is False
+    assert received[1][0] == "27836527975@c.us"
+    assert received[1][1] == ""
+    assert received[2][0] == "12345@g.us"
+    assert received[2][1] == "Alice"
+    assert received[2][2]["is_group"] is True
+    assert received[2][2]["mentioned"] is True
+    assert len(revoked) == 1
+    assert revoked[0]["msg_stanza_id"] == "ABC123"
 
-    # Test 2-part MSG_RECEIVED (no sender name)
-    lines2 = ["[MSG_RECEIVED] 27836527975@c.us\n"]
-    for line in lines2:
-        line_str = line.strip()
-        if line_str.startswith("[MSG_RECEIVED]"):
-            parts = line_str.split(" ", 2)
-            if len(parts) >= 2:
-                sender_id = parts[1]
-                sender_name = parts[2] if len(parts) >= 3 else ""
-                if daemon.message_callback:
-                    daemon.message_callback(sender_id, sender_name)
 
-    assert len(received) == 2
-    assert received[1] == ("27836527975@c.us", "")
+def test_whatsapp_daemon_get_instance_restart_and_crash_backoff(temp_agent_environment):
+    # 1. get_instance returns None before init, then returns per-agent live instance
+    assert WhatsAppDaemon.get_instance("agent-singleton-1") is None
+    with patch.object(WhatsAppDaemon, "_is_port_in_use", return_value=False):
+        d1 = WhatsAppDaemon(agent_id="agent-singleton-1")
+        d2 = WhatsAppDaemon(agent_id="agent-singleton-2")
+    assert WhatsAppDaemon.get_instance("agent-singleton-1") is d1
+    assert WhatsAppDaemon.get_instance("agent-singleton-2") is d2
+    assert d1 is not d2
+
+    # 2. restart() stops active process, cleans .wwebjs_cache, and invokes start(force_update=True)
+    cache_dir = os.path.join(d1.data_dir, ".wwebjs_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(os.path.join(cache_dir, "stale.txt"), "w") as f:
+        f.write("old")
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 999999
+    mock_proc.poll.return_value = None
+    d1.node_process = mock_proc
+
+    with (
+        patch("core.whatsapp_daemon.requests.post", side_effect=OSError("already dead")),
+        patch.object(d1, "start") as m_start,
+    ):
+        d1.restart()
+
+    assert not os.path.exists(cache_dir)
+    mock_proc.terminate.assert_called_once()
+    m_start.assert_called_once_with(force_update=True)
+
+    # 3. _monitor_process triggers 5s backoff + restart() on unexpected crash
+    crashed_proc = MagicMock()
+    crashed_proc.returncode = 1
+    d1.node_process = crashed_proc
+    d1._stopping = False
+    with (
+        patch("core.whatsapp_daemon.time.sleep") as m_sleep,
+        patch.object(d1, "restart") as m_restart,
+    ):
+        d1._monitor_process(crashed_proc)
+    m_sleep.assert_called_once_with(5)
+    m_restart.assert_called_once()
+
+    # 4. _monitor_process does NOT restart when _stopping is True
+    d1._stopping = True
+    with (
+        patch("core.whatsapp_daemon.time.sleep") as m_sleep2,
+        patch.object(d1, "restart") as m_restart2,
+    ):
+        d1._monitor_process(crashed_proc)
+    assert m_sleep2.call_count == 0
+    assert m_restart2.call_count == 0
+
+
+def test_whatsapp_node_js_helpers_via_node_test():
+    """Executes the Node.js built-in `node --test` unit suite for whatsapp_node helpers (< 0.5s)."""
+    import subprocess
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    js_test = os.path.join(repo_root, "tests", "whatsapp_node_helpers.test.js")
+    assert os.path.isfile(js_test), f"Missing JS test file: {js_test}"
+
+    res = subprocess.run(
+        ["node", "--test", js_test],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"node --test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
 
 def test_pulse_engine_whatsapp_whitelist_matching(temp_agent_environment):
@@ -264,8 +328,16 @@ def test_pulse_engine_whatsapp_whitelist_matching(temp_agent_environment):
     ab.add_contact("+27836527975", "Kerry Parker", relationship="Friend")
     engine.address_book_manager = ab
 
+    import threading
+
     pulse_fired = []
-    engine.trigger_pulse.connect(lambda p: pulse_fired.append(p))
+    fired_event = threading.Event()
+
+    def _on_pulse(p):
+        pulse_fired.append(p)
+        fired_event.set()
+
+    engine.trigger_pulse.connect(_on_pulse)
 
     # 1. Group message should be ignored
     engine.handle_whatsapp_message("12345-67890@g.us", "Group Chat")
@@ -283,9 +355,8 @@ def test_pulse_engine_whatsapp_whitelist_matching(temp_agent_environment):
     engine.handle_whatsapp_message("27836527975@c.us", "")
     assert engine.whatsapp_timer is not None
 
-    # Wait for buffer execution
-    import time
-    time.sleep(0.1)
+    # Wait deterministically for buffer timer execution (resilient under parallel CPU load)
+    assert fired_event.wait(timeout=2.0) is True
     assert len(pulse_fired) == 1
     assert "Check your unread messages" in pulse_fired[0]
     # Verify no sender name or number leaked into prompt

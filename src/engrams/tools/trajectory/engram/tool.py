@@ -671,6 +671,45 @@ class TrajectoryTool(Tool):
         except Exception:
             dialectical_tensions_text = ""
 
+        # Step 09: Concise read-only Living Inquiries summary ONLY when active inquiries exist (0 noise when empty)
+        inquiries_text = ""
+        try:
+            inq_enabled_b = True
+            try:
+                from core.settings_manager import SettingsManager
+                sm_b = getattr(self.orchestrator, "settings_manager", None) if self.orchestrator is not None else None
+                if not isinstance(sm_b, SettingsManager):
+                    sm_b = SettingsManager(agent_id=self._get_agent_id())
+                inq_enabled_b = bool(sm_b.get("core.inquiry.enabled", True))
+            except Exception:
+                inq_enabled_b = True
+            if inq_enabled_b:
+                traj_file_inq, _ = self._get_trajectory_paths()
+                agent_dir_inq = os.path.dirname(traj_file_inq)
+                if (
+                    os.path.exists(os.path.join(agent_dir_inq, "inquiries.json"))
+                    or os.path.exists(os.path.join(agent_dir_inq, "inquiries.db"))
+                ):
+                    from core.inquiry_ledger import InquiryLedgerManager
+                    from engrams.organs.aporetic_inquiry.engram.organ import (
+                        format_bearings_inquiries_block,
+                    )
+                    ledger_b = (
+                        self.orchestrator.get_inquiry_ledger()
+                        if (self.orchestrator is not None and hasattr(self.orchestrator, "get_inquiry_ledger"))
+                        else InquiryLedgerManager(agent_id=self._get_agent_id(), data_dir=agent_dir_inq)
+                    )
+                    active_inqs_b = ledger_b.get_active_anchors(limit=6)
+                    if active_inqs_b:
+                        tel_b = ledger_b.get_telemetry_summary()
+                        inquiries_text = format_bearings_inquiries_block(
+                            active_inqs_b,
+                            ethics_open_count=int(tel_b.get("ethics_open_count", 0) or 0),
+                            limit=3,
+                        ).strip()
+        except Exception:
+            inquiries_text = ""
+
         now = datetime.now().astimezone()
         tz_str = f" ({now.tzname()})" if now.tzname() else ""
         datetime_str = f"{now.strftime('%A, %Y-%m-%d %H:%M:%S')}{tz_str}"
@@ -688,6 +727,9 @@ class TrajectoryTool(Tool):
             lines.append("")
         if dialectical_tensions_text:
             lines.append(dialectical_tensions_text)
+            lines.append("")
+        if inquiries_text:
+            lines.append(inquiries_text)
             lines.append("")
         if self_perception:
             lines.append(self_perception.strip())

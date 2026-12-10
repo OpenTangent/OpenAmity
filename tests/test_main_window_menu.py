@@ -5,21 +5,112 @@ import shutil
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtCore import Signal as QtSignal
 from core.agent_manager import AgentManager
+from core.chat_history_manager import ChatHistoryManager
+from core.events import Signal as CoreSignal
+from core.settings_manager import SettingsManager
 from gui.main_window import MainWindow
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
+class _LightweightOrchestrator:
+    """Fast orchestrator stub with real SettingsManager, ChatHistoryManager, and Signals."""
+
+    def __init__(self, agent_id: str):
+        self.agent_id = agent_id
+        self.settings_manager = SettingsManager(agent_id=agent_id)
+        self.chat_history_manager = ChatHistoryManager(agent_id=agent_id)
+        self.is_paused = bool(self.settings_manager.get("core.paused", False))
+        self.is_busy = False
+        self.is_thinking = False
+        self.pulse_engine = None
+        self.on_message_appended = CoreSignal()
+        self.on_message_record_appended = CoreSignal()
+        self.on_thought_card_updated = CoreSignal()
+        self.on_busy_state_changed = CoreSignal()
+        self.on_amplitude_emitted = CoreSignal()
+        self.on_waveform_emitted = CoreSignal()
+        self.on_paused_state_changed = CoreSignal()
+        self.on_pause_pending = CoreSignal()
+        self.on_tool_started = CoreSignal()
+        self.on_tool_finished = CoreSignal()
+        self.on_listening_state_changed = CoreSignal()
+        self.on_somatic_state_changed = CoreSignal()
+        self.on_shutdown_complete = CoreSignal()
+
+    def get_somatic_ui_summary(self):
+        return {"is_drowsy": False, "tooltip": "Fatigue: 0%", "sleep_pressure": 0.0}
+
+    def compute_sleep_pressure(self):
+        return {"is_drowsy": False, "tooltip": "Fatigue: 0%", "sleep_pressure": 0.0}
+
+    def reload_settings(self, *args, **kwargs):
+        pass
+
+    def shutdown(self, force_sleep=False):
+        self.on_shutdown_complete.emit()
+
+
+class _LightweightSettingsPanel(QWidget):
+    """Fast SettingsPanelWidget stand-in for MainWindow layout/menu/sidebar tests."""
+
+    close_requested = QtSignal()
+    wizard_finished = QtSignal()
+    settings_saved = QtSignal(object)
+    agent_restored = QtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.agent_manager = None
+        self.wizard_mode = False
+        self.settings = None
+        self.current_section_index = 0
+
+    def set_wizard_mode(self, enabled: bool):
+        self.wizard_mode = bool(enabled)
+
+    def load_settings(self, settings_manager):
+        self.settings = settings_manager
+
+    def set_agent_settings(self, settings_manager):
+        self.settings = settings_manager
+
+    def load_agent_settings(self, settings_manager):
+        self.settings = settings_manager
+
+    def load_system_config(self):
+        pass
+
+    def set_section(self, idx: int):
+        self.current_section_index = idx
+
+    def show_section(self, idx: int):
+        self.current_section_index = idx
+
+    def save_settings(self):
+        self.settings_saved.emit(self.settings)
+
+
+class _LightweightEngramPanel(QWidget):
+    """Fast EngramManagerPanel stand-in for MainWindow layout/menu/sidebar tests."""
+
+    close_requested = QtSignal()
+    engrams_changed = QtSignal(str)
+
+    def __init__(self, agent_manager, parent=None):
+        super().__init__(parent)
+        self.agent_manager = agent_manager
+
+    def set_agent(self, agent_id: str):
+        pass
+
+    def set_agent_id(self, agent_id: str):
+        pass
+
+    def refresh(self):
+        pass
 
 
 @pytest.fixture
@@ -35,6 +126,19 @@ def temp_environment(monkeypatch):
                         lambda aid: os.path.join(temp_dir, "agents", aid, "mempalace") if aid else os.path.join(temp_dir, "agents", "default", "mempalace"))
     monkeypatch.setattr("config.paths.get_chatroom_dir", lambda: os.path.join(temp_dir, "chatroom"))
 
+    # Avoid booting heavy backend services (ChromaDB/ONNX/Cerebrum/PulseEngine/HookServer)
+    # when exercising MainWindow menu, sidebar, and tab-switching behavior.
+    monkeypatch.setattr(AgentManager, "start_hook_server", lambda self: None)
+    monkeypatch.setattr("gui.main_window.EngramManagerPanel", _LightweightEngramPanel)
+
+    def _fast_get_orchestrator(self, agent_id):
+        if agent_id not in self.orchestrators:
+            self.orchestrators[agent_id] = _LightweightOrchestrator(agent_id)
+        return self.orchestrators[agent_id]
+
+    monkeypatch.setattr(AgentManager, "get_orchestrator", _fast_get_orchestrator)
+    monkeypatch.setattr(AgentManager, "start_agent", _fast_get_orchestrator)
+
     yield temp_dir
 
     ChatroomManager._instance = None
@@ -46,7 +150,7 @@ def test_hamburger_menu_partitioning_and_chatroom_visibility(qapp, temp_environm
     aid1 = agent_manager.create_new_agent()
     aid2 = agent_manager.create_new_agent()
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     actions = window.hamburger_menu.actions()
@@ -159,7 +263,7 @@ def test_dynamic_agent_tabs_and_context_switching(qapp, temp_environment):
     # Create room with only aid1 access
     room_id = cm.create_chatroom("Alpha Room", members=[{"agent_uid": uid1, "watch": False}])
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     # Top agent tab bar has been removed
@@ -207,7 +311,7 @@ def test_tab_change_hides_settings_panel_except_wizard(qapp, temp_environment):
     aid1 = agent_manager.create_new_agent()
     aid2 = agent_manager.create_new_agent()
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     # 1. Open normal settings panel (section 0)
@@ -249,7 +353,7 @@ def test_tab_widths_remain_constant_on_selection(qapp, temp_environment):
     cm = ChatroomManager()
     rid = cm.create_chatroom("Width Room", members=[{"agent_uid": uid1, "watch": False}])
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     # 1. Check Chatroom SidebarTabButton sizeHint when unselected vs selected
@@ -286,34 +390,39 @@ def test_tab_widths_remain_constant_on_selection(qapp, temp_environment):
     window.close()
 
 
-def test_switching_away_from_open_settings_commits_settings(qapp, temp_environment):
+def test_switching_away_from_open_settings_commits_settings(qapp, settings_panel, temp_environment):
     agent_manager = AgentManager()
     aid1 = agent_manager.create_new_agent()
     aid2 = agent_manager.create_new_agent()
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch(
+        "gui.settings_panel.SettingsPanelWidget", return_value=settings_panel
+    ):
         window = MainWindow(agent_manager)
 
-    window.switch_to_agent(aid1)
-    # Open settings section 1 (Values and Aspirations)
-    window.show_settings_section(1)
-    assert window.stacked_layout.currentIndex() == 1
+    try:
+        window.switch_to_agent(aid1)
+        # Open settings section 1 (Values and Aspirations)
+        window.show_settings_section(1)
+        assert window.stacked_layout.currentIndex() == 1
 
-    # Modify values in the panel
-    window.settings_panel.ui_core_values.add_item("Courage")
+        # Modify values in the panel
+        window.settings_panel.ui_core_values.add_item("Courage")
 
-    # Settings should not be committed yet
-    sm1 = window.agent_views[aid1].settings_manager
-    assert "Courage" not in sm1.get("core.agent.core-values", [])
+        # Settings should not be committed yet
+        sm1 = window.agent_views[aid1].settings_manager
+        assert "Courage" not in sm1.get("core.agent.core-values", [])
 
-    # Switch to aid2
-    window.switch_to_agent(aid2)
+        # Switch to aid2
+        window.switch_to_agent(aid2)
 
-    # Panel should be closed and aid1's settings committed
-    assert window.stacked_layout.currentIndex() == 0
-    assert "Courage" in sm1.get("core.agent.core-values", [])
-
-    window.close()
+        # Panel should be closed and aid1's settings committed
+        assert window.stacked_layout.currentIndex() == 0
+        assert "Courage" in sm1.get("core.agent.core-values", [])
+    finally:
+        window.stacked_layout.removeWidget(settings_panel)
+        settings_panel.setParent(None)
+        window.close()
 
 
 def test_delete_current_chatroom(qapp, temp_environment):
@@ -325,7 +434,7 @@ def test_delete_current_chatroom(qapp, temp_environment):
     cm = ChatroomManager()
     rid = cm.create_chatroom("Project Delta", members=[{"agent_uid": uid1, "watch": False}])
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     # Switch to the created room
@@ -356,7 +465,7 @@ def test_background_speaking_agent_and_shortcut_collapse_and_menu_popup(qapp, te
     aid1 = agent_manager.create_new_agent()
     aid2 = agent_manager.create_new_agent()
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     window.switch_to_agent(aid1)
@@ -394,7 +503,7 @@ def test_mainwindow_async_task_glow_priority_and_lifecycle(qapp, temp_environmen
     aid1 = agent_manager.create_new_agent()
     aid2 = agent_manager.create_new_agent()
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightweightSettingsPanel):
         window = MainWindow(agent_manager)
 
     try:
@@ -470,6 +579,5 @@ def test_mainwindow_async_task_glow_priority_and_lifecycle(qapp, temp_environmen
     finally:
         window.close()
         qapp.processEvents()
-
 
 

@@ -3,23 +3,15 @@ import sys
 import pytest
 from PySide6.QtWidgets import QApplication
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.config_manager import ConfigManager
 from core.settings_manager import SettingsManager
 from gui.settings_panel import SettingsPanelWidget, AccordionCard, SocialAccordionCard
+from conftest import reset_settings_panel
 
 
-@pytest.fixture
-def qapp():
-    app = QApplication.instance()
-    if not app:
-        app = QApplication([])
-    return app
-
-
-def test_social_accordion_initial_state(qapp):
-    panel = SettingsPanelWidget()
+def test_social_accordion_initial_state(settings_panel):
+    panel = settings_panel
     assert hasattr(panel, "social_cards")
     expected_tools = ["email", "whatsapp", "moltbook", "mastodon"]
     for tool_id in expected_tools:
@@ -41,11 +33,9 @@ def test_social_accordion_initial_state(qapp):
     assert panel.ui_use_moltbook.isChecked() is False
     assert panel.ui_use_mastodon.isChecked() is False
 
-    panel.deleteLater()
 
-
-def test_social_accordion_click_to_activate_and_deactivate(qapp):
-    panel = SettingsPanelWidget()
+def test_social_accordion_click_to_activate_and_deactivate(settings_panel):
+    panel = settings_panel
     card_email = panel.social_cards["email"]
 
     # Click collapsed card to activate
@@ -69,11 +59,9 @@ def test_social_accordion_click_to_activate_and_deactivate(qapp):
     assert card_email.checkbox.isChecked() is False
     assert panel.ui_use_email.isChecked() is False
 
-    panel.deleteLater()
 
-
-def test_social_accordion_multi_card_simultaneous_expansion(qapp):
-    panel = SettingsPanelWidget()
+def test_social_accordion_multi_card_simultaneous_expansion(settings_panel):
+    panel = settings_panel
     card_email = panel.social_cards["email"]
     card_wa = panel.social_cards["whatsapp"]
     card_mb = panel.social_cards["moltbook"]
@@ -107,11 +95,9 @@ def test_social_accordion_multi_card_simultaneous_expansion(qapp):
     assert card_wa.is_expanded is True
     assert card_mb.is_expanded is True
 
-    panel.deleteLater()
 
-
-def test_social_accordion_checkbox_toggled_synchronization(qapp):
-    panel = SettingsPanelWidget()
+def test_social_accordion_checkbox_toggled_synchronization(settings_panel):
+    panel = settings_panel
     card_mastodon = panel.social_cards["mastodon"]
 
     # Programmatic setChecked(True)
@@ -126,10 +112,8 @@ def test_social_accordion_checkbox_toggled_synchronization(qapp):
     assert card_mastodon.header_widget.badge.isHidden()
     assert card_mastodon.body_widget.isHidden()
 
-    panel.deleteLater()
 
-
-def test_social_accordion_load_and_save_settings(qapp, tmp_path, monkeypatch):
+def test_social_accordion_load_and_save_settings(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_social_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     config_file = str(tmp_path / "config.json")
@@ -143,7 +127,7 @@ def test_social_accordion_load_and_save_settings(qapp, tmp_path, monkeypatch):
     sm.set("core.tools.mastodon", False)
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -167,11 +151,9 @@ def test_social_accordion_load_and_save_settings(qapp, tmp_path, monkeypatch):
     assert sm.get("core.tools.moltbook") is False
     assert sm.get("core.tools.mastodon") is True
 
-    panel.deleteLater()
 
-
-def test_whatsapp_advanced_settings_accordion_toggle(qapp):
-    panel = SettingsPanelWidget()
+def test_whatsapp_advanced_settings_accordion_toggle(settings_panel):
+    panel = settings_panel
     wa_card = panel.social_cards["whatsapp"]
 
     assert hasattr(panel, "ui_whatsapp_adv_toggle_btn")
@@ -235,10 +217,8 @@ def test_whatsapp_advanced_settings_accordion_toggle(qapp):
     assert panel.ui_whatsapp_adv_container.isHidden()
     assert panel.ui_whatsapp_adv_toggle_btn.text() == "▶ Advanced Whatsapp Settings"
 
-    panel.deleteLater()
 
-
-def test_whatsapp_settings_load_and_save_in_social_accounts(qapp, tmp_path, monkeypatch):
+def test_whatsapp_settings_load_and_save_in_social_accounts(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_wa_settings_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     config_file = str(tmp_path / "config.json")
@@ -255,7 +235,7 @@ def test_whatsapp_settings_load_and_save_in_social_accounts(qapp, tmp_path, monk
     sm.set("core.auto-pulse.buffer-seconds", 45)
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -290,11 +270,9 @@ def test_whatsapp_settings_load_and_save_in_social_accounts(qapp, tmp_path, monk
     assert sm.get("core.auto-pulse.pulse-all-groups") is False
     assert sm.get("core.auto-pulse.pulse-on-mentions") is False
 
-    panel.deleteLater()
 
-
-def test_other_agent_settings_panel_without_whatsapp(qapp):
-    panel = SettingsPanelWidget()
+def test_other_agent_settings_panel_without_whatsapp(settings_panel):
+    panel = settings_panel
     # Panel 7 is "Other Agent Settings"
     other_panel = panel.stack.widget(7)
     assert other_panel is not None
@@ -309,11 +287,9 @@ def test_other_agent_settings_panel_without_whatsapp(qapp):
     assert panel.ui_whatsapp_whitelist.parent() != other_panel
     assert panel.ui_whatsapp_adv_container.parent() != other_panel
 
-    panel.deleteLater()
 
-
-def test_email_advanced_settings_accordion_toggle(qapp):
-    panel = SettingsPanelWidget()
+def test_email_advanced_settings_accordion_toggle(settings_panel):
+    panel = settings_panel
     email_card = panel.social_cards["email"]
 
     assert hasattr(panel, "ui_email_pulse_adv_toggle_btn")
@@ -369,10 +345,8 @@ def test_email_advanced_settings_accordion_toggle(qapp):
     assert panel.ui_email_adv_container.isHidden()
     assert "Advanced Server Settings" in panel.ui_email_adv_toggle_btn.text()
 
-    panel.deleteLater()
 
-
-def test_email_pulse_settings_load_and_save_in_social_accounts(qapp, tmp_path, monkeypatch):
+def test_email_pulse_settings_load_and_save_in_social_accounts(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_email_pulse_settings_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     config_file = str(tmp_path / "config.json")
@@ -387,7 +361,7 @@ def test_email_pulse_settings_load_and_save_in_social_accounts(qapp, tmp_path, m
     sm.set("core.auto-pulse.email.buffer-seconds", 45)
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -417,14 +391,11 @@ def test_email_pulse_settings_load_and_save_in_social_accounts(qapp, tmp_path, m
         "boss@partner.org",
     ]
 
-    # Reload into a fresh panel and confirm whitelist container starts hidden when pulse-all is True
-    panel2 = SettingsPanelWidget()
-    panel2.config = cm
-    panel2.load_settings(settings_manager=sm)
-    assert panel2.ui_email_pulse_all.isChecked() is True
-    assert panel2.ui_email_whitelist_container.isHidden() is True
-
-    panel.deleteLater()
-    panel2.deleteLater()
+    # Reload into a freshly-reset panel and confirm whitelist container starts hidden when pulse-all is True
+    reset_settings_panel(panel)
+    panel.config = cm
+    panel.load_settings(settings_manager=sm)
+    assert panel.ui_email_pulse_all.isChecked() is True
+    assert panel.ui_email_whitelist_container.isHidden() is True
 
 

@@ -5,24 +5,13 @@ import tempfile
 import pytest
 from unittest.mock import MagicMock
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt, QEvent
 from PySide6.QtGui import QKeyEvent
 from gui.editable_list_widget import EditableItemListWidget, EditableItemRow, ItemTextEdit
 from gui.settings_panel import SettingsPanelWidget
 from core.settings_manager import SettingsManager
 from core.config_manager import ConfigManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 @pytest.fixture
@@ -140,7 +129,7 @@ def test_editable_list_widget_return_key_behavior(qapp):
     assert widget.rows[1].get_text() == ""
 
 
-def test_settings_panel_values_goals_integration(qapp, temp_env):
+def test_settings_panel_values_goals_integration(settings_panel, temp_env):
     # Pre-write custom settings to disk
     initial_settings = {
         "core": {
@@ -162,7 +151,7 @@ def test_settings_panel_values_goals_integration(qapp, temp_env):
     sm = SettingsManager(agent_id="test_agent")
     sm.settings_file = temp_env["settings_file"]
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(sm)
 
     # Check that UI loaded the items
@@ -203,7 +192,7 @@ def test_settings_panel_values_goals_integration(qapp, temp_env):
     assert not panel.ui_overarching_goals.empty_label.isHidden()
 
 
-def test_typing_in_values_goals_does_not_save_until_close(qapp, temp_env):
+def test_typing_in_values_goals_does_not_save_until_close(settings_panel, temp_env):
     initial_settings = {
         "core": {
             "agent": {
@@ -219,7 +208,7 @@ def test_typing_in_values_goals_does_not_save_until_close(qapp, temp_env):
     sm = SettingsManager(agent_id="test_agent")
     sm.settings_file = temp_env["settings_file"]
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(sm)
 
     # Track settings_saved emissions
@@ -262,7 +251,7 @@ def test_typing_in_values_goals_does_not_save_until_close(qapp, temp_env):
     assert "Advance Research" in sm.get("core.agent.overarching-goals")
 
 
-def test_on_save_clicked_commits_and_closes(qapp, temp_env):
+def test_on_save_clicked_commits_and_closes(settings_panel, temp_env):
     initial_settings = {
         "core": {
             "agent": {
@@ -278,7 +267,7 @@ def test_on_save_clicked_commits_and_closes(qapp, temp_env):
     sm = SettingsManager(agent_id="test_agent")
     sm.settings_file = temp_env["settings_file"]
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(sm)
 
     settings_saved_count = 0

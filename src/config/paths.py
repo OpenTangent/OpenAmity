@@ -221,6 +221,26 @@ def get_telemetry_db_path(agent_id: str) -> str:
     return os.path.join(get_base_dir_for(agent_id), "telemetry.db")
 
 
+def get_inquiries_json_path(agent_id: str) -> str:
+    """Returns the persistent path to the agent's Aporetic Inquiry Ledger JSON file."""
+    return os.path.join(get_base_dir_for(agent_id), "inquiries.json")
+
+
+def get_inquiries_db_path(agent_id: str) -> str:
+    """Returns the persistent path to the agent's Aporetic Inquiry Ledger SQLite database."""
+    return os.path.join(get_base_dir_for(agent_id), "inquiries.db")
+
+
+def get_playbook_path(agent_id: str) -> str:
+    """Returns the persistent path to the agent's Layer 0.5 Cognitive Playbook JSON file."""
+    return os.path.join(get_base_dir_for(agent_id), "playbook.json")
+
+
+def get_self_experiment_state_path(agent_id: str) -> str:
+    """Returns the persistent path to the agent's Loop 2 Self-Experiment state JSON file."""
+    return os.path.join(get_base_dir_for(agent_id), "self_experiment_state.json")
+
+
 def get_session_cache_file(agent_id: str) -> str:
     """Returns the path to the active session cache JSON file for a specific agent"""
     return os.path.join(get_base_dir_for(agent_id), "session_cache.json")

@@ -22,7 +22,7 @@ def test_fresh_database_has_no_rooms_and_v2_schema(temp_db_dir):
     with mgr._get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA user_version;")
-        assert cursor.fetchone()[0] == 2
+        assert cursor.fetchone()[0] == 3
     ChatroomManager._instance = None
 
 

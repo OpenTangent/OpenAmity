@@ -4,8 +4,6 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.chatgpt_worker import (
     ChatGptWorker,
@@ -508,6 +506,166 @@ def test_chatgpt_worker_media_culling(monkeypatch, tmp_path):
         assert recent_blocks[1]["type"] == "file"
 
 
+def test_chatgpt_worker_non_quota_error_no_light_fallback(monkeypatch, tmp_path):
+    """HTTP 503/500 errors must NOT trigger light-model fallback on ChatGptWorker."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
 
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_no_fb")
+        worker.start_session(system_instruction="Test prompt")
+        primary = worker.primary_model
+
+        attempted = []
+
+        def fail_503(**kwargs):
+            attempted.append(kwargs.get("model"))
+            raise RuntimeError("503 Service Unavailable")
+
+        worker.client.chat.completions.create = fail_503
+        errors = []
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        worker._process_thought(prompt="Will fail transiently")
+
+        assert attempted == [primary]
+        assert worker.current_model == primary
+        assert len(errors) == 1
+        assert "503" in errors[0]
+
+
+def test_chatgpt_worker_tool_result_input_cache_telemetry_and_prompt_cache_key(monkeypatch, tmp_path):
+    """Verifies tool-result turns bill non-zero input tokens, full cache+reasoning usage
+    is emitted via TurnUsage, and sticky prompt_cache_key works safely (including TypeError fallback)."""
+    from types import SimpleNamespace
+    from core.base_cognitive_worker import TurnUsage
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_4c")
+        worker.start_session(system_instruction="Test system prompt", clear_history=True)
+        key1 = worker._openai_cache_key
+        assert isinstance(key1, str) and key1.startswith("openamity-")
+
+        # Seed prior assistant tool call
+        worker.history.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_read_1",
+                "type": "function",
+                "function": {"name": "Terminal_read_file", "arguments": "{}"}
+            }]
+        })
+
+        captured_kwargs = {}
+
+        def fake_create(**kwargs):
+            captured_kwargs.update(kwargs)
+            c1 = MagicMock()
+            c1.choices = [MagicMock()]
+            c1.choices[0].delta = MagicMock(content="Processed file output.", tool_calls=None)
+            c1.usage = None
+            c2 = MagicMock()
+            c2.choices = []
+            c2.usage = SimpleNamespace(
+                prompt_tokens=16000,
+                completion_tokens=120,
+                total_tokens=16120,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=12000),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=40),
+            )
+            return [c1, c2]
+
+        worker.client.chat.completions.create = fake_create
+
+        usages = []
+        fatigues = []
+        worker.usage_reported.connect(lambda u: usages.append(u))
+        worker.tokens_consumed.connect(lambda t: fatigues.append(t))
+
+        def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+            m = MagicMock()
+            m.start = lambda: target(*args, **(kwargs or {}))
+            return m
+
+        with patch("threading.Thread", side_effect=synchronous_thread):
+            worker.send_function_responses([("Terminal_read_file", {"result": "A" * 4096})])
+
+        assert captured_kwargs.get("prompt_cache_key") == key1
+        assert len(usages) == 1
+        u = usages[0]
+        assert isinstance(u, TurnUsage)
+        assert u.provider_id == "chatgpt"
+        assert u.prompt_tokens == 16000
+        assert u.cached_read_tokens == 12000
+        assert u.uncached_input_tokens == 4000
+        assert u.output_tokens == 120
+        assert u.thoughts_tokens == 40
+        assert u.total_api_tokens == 16120
+        # OpenAI completion_tokens already includes reasoning_tokens: 4000 + round(0.10*12000) + 120 = 5320
+        assert u.effective_billed_tokens == 5320
+        # 4KB tool output -> >= 1024 input tokens + 120 output tokens -> >= 1144 (NOT 120!)
+        assert u.fatigue_delta_tokens >= 1140
+        assert fatigues == [u.fatigue_delta_tokens]
+
+        # Non-clearing reload preserves sticky cache key; clear_history regenerates it
+        worker.start_session(system_instruction="Test system prompt", clear_history=False)
+        assert worker._openai_cache_key == key1
+        worker.start_session(system_instruction="Test system prompt", clear_history=True)
+        assert worker._openai_cache_key != key1
+
+        # Verify TypeError fallback if an older SDK rejects prompt_cache_key
+        strict_calls = []
+
+        def strict_create(model, messages, stream=False, stream_options=None, reasoning_effort=None, tools=None):
+            strict_calls.append(model)
+            return []
+
+        worker.client.chat.completions.create = strict_create
+        worker._process_thought(prompt="Check TypeError fallback")
+        assert len(strict_calls) == 1
+
+
+def test_chatgpt_run_ephemeral_deliberation_no_reasoning_double_count(monkeypatch, tmp_path):
+    """Verifies ChatGptWorker.run_ephemeral_deliberation() does not double-count reasoning_tokens."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_delib")
+        worker.start_session(system_instruction="Test")
+
+        # Case 1: completion_tokens already includes reasoning_tokens
+        resp1 = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Audit brief."))],
+            usage=SimpleNamespace(
+                prompt_tokens=150,
+                completion_tokens=90,
+                total_tokens=240,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=60),
+            ),
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=resp1)
+        res1 = worker.run_ephemeral_deliberation("sys", "user")
+        assert res1["tokens"] == 240  # NOT 300!
+        assert res1["prompt_tokens"] == 150
+        assert res1["completion_tokens"] == 90
+        assert res1["reasoning_tokens"] == 60
+
+        # Case 2: completion_tokens == 0, reasoning_tokens > 0 -> include reasoning_tokens
+        resp2 = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Reasoned brief."))],
+            usage=SimpleNamespace(
+                prompt_tokens=150,
+                completion_tokens=0,
+                total_tokens=0,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=60),
+            ),
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=resp2)
+        res2 = worker.run_ephemeral_deliberation("sys", "user")
+        assert res2["tokens"] == 210
 
 

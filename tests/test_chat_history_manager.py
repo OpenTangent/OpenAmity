@@ -5,8 +5,6 @@ import shutil
 import pytest
 from datetime import datetime, timezone, timedelta
 
-# Add src to sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.chat_history_manager import ChatHistoryManager
 

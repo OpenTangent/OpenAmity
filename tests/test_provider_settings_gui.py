@@ -1,26 +1,14 @@
-import os
-import sys
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
-
-from PySide6.QtWidgets import QApplication
+from core.config_manager import ConfigManager
+from core.settings_manager import SettingsManager
 from gui.settings_panel import (
     PROVIDER_MODELS,
     THINKING_LEVELS,
-    SettingsPanelWidget
+    ProviderAccordionCard,
+    SettingsPanelWidget,
 )
-from core.settings_manager import SettingsManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 def test_provider_models_structure():
@@ -44,14 +32,14 @@ def test_thinking_levels_structure():
     assert THINKING_LEVELS == ["low", "medium", "high", "max"]
 
 
-def test_provider_gui_controls_exist(qapp, monkeypatch, tmp_path):
+def test_provider_gui_controls_exist(settings_panel, monkeypatch, tmp_path):
     """Verify supported GUI providers have primary model, thinking level, and light model controls with tips."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
 
     sm = SettingsManager(agent_id="test_gui_agent")
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     expected_providers = ["gemini", "claude", "chatgpt", "deepseek", "openrouter"]
@@ -84,14 +72,14 @@ def test_provider_gui_controls_exist(qapp, monkeypatch, tmp_path):
         assert "automatic fallback" in light_tip.text()
 
 
-def test_custom_model_visibility_toggle(qapp, monkeypatch, tmp_path):
+def test_custom_model_visibility_toggle(settings_panel, monkeypatch, tmp_path):
     """Verify that selecting Custom... reveals the custom QLineEdit and selecting a preset hides it."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
 
     sm = SettingsManager(agent_id="test_gui_agent")
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     combo = widget.ui_gemini_model
@@ -112,7 +100,7 @@ def test_custom_model_visibility_toggle(qapp, monkeypatch, tmp_path):
     assert custom_edit.isHidden()
 
 
-def test_load_and_save_preset_settings(qapp, monkeypatch, tmp_path):
+def test_load_and_save_preset_settings(settings_panel, monkeypatch, tmp_path):
     """Verify loading and saving preset model selections and thinking levels."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +112,7 @@ def test_load_and_save_preset_settings(qapp, monkeypatch, tmp_path):
     sm.set("core.gemini.light-model", "gemini-2.5-flash")
     sm.save()
 
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     assert widget.ui_gemini_model.currentText() == "gemini-2.5-pro"
@@ -148,7 +136,7 @@ def test_load_and_save_preset_settings(qapp, monkeypatch, tmp_path):
     assert sm.get("core.gemini.light-models")[0] == "gemini-3.5-flash-lite"
 
 
-def test_load_and_save_custom_model_settings(qapp, monkeypatch, tmp_path):
+def test_load_and_save_custom_model_settings(settings_panel, monkeypatch, tmp_path):
     """Verify loading and saving custom model IDs not present in presets."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +148,7 @@ def test_load_and_save_custom_model_settings(qapp, monkeypatch, tmp_path):
     sm.set("core.claude.light-model", "claude-custom-mini-99")
     sm.save()
 
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     # Combo box should select "Custom..." and custom input should contain value and be visible
@@ -183,14 +171,14 @@ def test_load_and_save_custom_model_settings(qapp, monkeypatch, tmp_path):
     assert sm.get("core.claude.light-model") == "claude-custom-light-v2"
 
 
-def test_provider_refresh_buttons_styling_and_tooltips(qapp, monkeypatch, tmp_path):
+def test_provider_refresh_buttons_styling_and_tooltips(settings_panel, monkeypatch, tmp_path):
     """Verify refresh button sizing, iconBtn objectName, and standard Open Amity tooltip across all providers."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
 
     sm = SettingsManager(agent_id="test_gui_agent")
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     expected_providers = {
@@ -212,14 +200,14 @@ def test_provider_refresh_buttons_styling_and_tooltips(qapp, monkeypatch, tmp_pa
         assert display_name in tooltip
 
 
-def test_provider_fetch_missing_api_key(qapp, monkeypatch, tmp_path):
+def test_provider_fetch_missing_api_key(settings_panel, monkeypatch, tmp_path):
     """Verify that clicking refresh without an API key presents a helpful inline warning."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
 
     sm = SettingsManager(agent_id="test_gui_agent")
-    widget = SettingsPanelWidget()
+    widget = settings_panel
     widget.load_settings(settings_manager=sm)
 
     # For providers requiring keys, verify missing key message
@@ -235,7 +223,7 @@ def test_provider_fetch_missing_api_key(qapp, monkeypatch, tmp_path):
         assert btn.text() == "🔄"
 
 
-def test_provider_fetch_models_success_and_caching(qapp, monkeypatch, tmp_path):
+def test_provider_fetch_models_success_and_caching(settings_panel, monkeypatch, tmp_path):
     """Verify that successfully fetched models update the combobox, preserve selection, and save to cache."""
     agent_dir = tmp_path / "test_gui_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -243,28 +231,35 @@ def test_provider_fetch_models_success_and_caching(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr("config.paths.get_app_data_dir", lambda: str(tmp_path))
 
     sm = SettingsManager(agent_id="test_gui_agent")
-    widget = SettingsPanelWidget()
-    widget.load_settings(settings_manager=sm)
+    widget = settings_panel
+    orig_items = [widget.ui_gemini_model.itemText(i) for i in range(widget.ui_gemini_model.count())]
+    try:
+        widget.load_settings(settings_manager=sm)
 
-    # Simulate fetched models signal
-    new_models = ["gemini-4.0-ultra", "gemini-4.0-flash"]
-    widget._on_provider_models_fetched("gemini", new_models, None)
+        # Simulate fetched models signal
+        new_models = ["gemini-4.0-ultra", "gemini-4.0-flash"]
+        widget._on_provider_models_fetched("gemini", new_models, None)
 
-    combo = widget.ui_gemini_model
-    items = [combo.itemText(i) for i in range(combo.count())]
-    assert "gemini-4.0-ultra" in items
-    assert "gemini-4.0-flash" in items
-    assert items[-1] == "Custom..."
-    assert "✓ Fetched 2 models." in widget.ui_gemini_fetch_status.text()
+        combo = widget.ui_gemini_model
+        items = [combo.itemText(i) for i in range(combo.count())]
+        assert "gemini-4.0-ultra" in items
+        assert "gemini-4.0-flash" in items
+        assert items[-1] == "Custom..."
+        assert "✓ Fetched 2 models." in widget.ui_gemini_fetch_status.text()
 
-    # Check cache file written to disk
-    import json
-    cache_file = tmp_path / "gemini_models.json"
-    assert cache_file.exists()
-    with open(cache_file, "r") as f:
-        cached = json.load(f)
-    assert "gemini-4.0-ultra" in cached
-    assert "gemini-4.0-flash" in cached
+        # Check cache file written to disk
+        import json
+        cache_file = tmp_path / "gemini_models.json"
+        assert cache_file.exists()
+        with open(cache_file, "r") as f:
+            cached = json.load(f)
+        assert "gemini-4.0-ultra" in cached
+        assert "gemini-4.0-flash" in cached
+    finally:
+        widget.ui_gemini_model.blockSignals(True)
+        widget.ui_gemini_model.clear()
+        widget.ui_gemini_model.addItems(orig_items)
+        widget.ui_gemini_model.blockSignals(False)
 
 
 def test_worker_fetch_available_models_methods():
@@ -323,3 +318,189 @@ def test_worker_fetch_available_models_methods():
 
         models = DeepSeekWorker.fetch_available_models("test-key")
         assert models == ["deepseek-chat", "deepseek-reasoner"]
+
+
+def test_provider_accordion_initial_state(settings_panel):
+    panel = settings_panel
+    assert hasattr(panel, "provider_cards")
+    expected_providers = ["gemini", "claude", "chatgpt", "deepseek", "openrouter"]
+    assert set(panel.provider_cards.keys()) == set(expected_providers)
+    assert len(panel.provider_button_group.buttons()) == 5
+    for pid in expected_providers:
+        assert pid in panel.provider_cards
+    # OpenRouter card must be first in the list on the Provider Setup panel
+    cards = panel.findChildren(ProviderAccordionCard)
+    assert len(cards) == 5
+    assert cards[0].provider_id == "openrouter"
+    assert [c.provider_id for c in cards] == ["openrouter", "gemini", "claude", "chatgpt", "deepseek"]
+
+    # Initial default is Gemini selected
+    assert panel.provider_cards["gemini"].is_expanded is True
+    assert not panel.provider_cards["gemini"].header_widget.badge.isHidden()
+    assert not panel.provider_cards["gemini"].body_widget.isHidden()
+    assert panel.ui_use_gemini_api.isChecked() is True
+
+    # Other cards must be collapsed down to a single line
+    for pid in ["claude", "chatgpt", "deepseek", "openrouter"]:
+        card = panel.provider_cards[pid]
+        assert card.is_expanded is False
+        assert card.header_widget.badge.isHidden()
+        assert card.body_widget.isHidden()
+
+
+def test_provider_accordion_click_to_select(settings_panel):
+    panel = settings_panel
+
+    # Click on Claude card
+    panel.provider_cards["claude"].clicked.emit()
+
+    # Claude must now be the ONLY uncollapsed card with checkmark badge visible
+    assert panel.provider_cards["claude"].is_expanded is True
+    assert not panel.provider_cards["claude"].header_widget.badge.isHidden()
+    assert not panel.provider_cards["claude"].body_widget.isHidden()
+    assert panel.ui_use_claude_api.isChecked() is True
+
+    # Gemini must have collapsed
+    assert panel.provider_cards["gemini"].is_expanded is False
+    assert panel.provider_cards["gemini"].header_widget.badge.isHidden()
+    assert panel.provider_cards["gemini"].body_widget.isHidden()
+    assert panel.ui_use_gemini_api.isChecked() is False
+
+    # Click on DeepSeek card
+    panel.provider_cards["deepseek"].clicked.emit()
+
+    assert panel.provider_cards["deepseek"].is_expanded is True
+    assert not panel.provider_cards["deepseek"].header_widget.badge.isHidden()
+    assert not panel.provider_cards["deepseek"].body_widget.isHidden()
+    assert panel.ui_use_deepseek_api.isChecked() is True
+
+    assert panel.provider_cards["claude"].is_expanded is False
+    assert panel.provider_cards["claude"].header_widget.badge.isHidden()
+    assert panel.provider_cards["claude"].body_widget.isHidden()
+
+    # Click on OpenRouter card
+    panel.provider_cards["openrouter"].clicked.emit()
+
+    assert panel.provider_cards["openrouter"].is_expanded is True
+    assert not panel.provider_cards["openrouter"].header_widget.badge.isHidden()
+    assert not panel.provider_cards["openrouter"].body_widget.isHidden()
+    assert panel.ui_use_openrouter_api.isChecked() is True
+
+    assert panel.provider_cards["deepseek"].is_expanded is False
+    assert panel.provider_cards["deepseek"].header_widget.badge.isHidden()
+    assert panel.provider_cards["deepseek"].body_widget.isHidden()
+
+
+def test_provider_accordion_load_settings_synchronization(settings_panel, tmp_path, monkeypatch):
+    agent_dir = tmp_path / "test_accordion_agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    config_file = str(tmp_path / "config.json")
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
+
+    cm = ConfigManager(config_file=config_file)
+    sm = SettingsManager(agent_id="test_accordion_agent")
+    sm.set("core.api-provider", "chatgpt")
+    sm.save()
+
+    panel = settings_panel
+    panel.config = cm
+    panel.load_settings(settings_manager=sm)
+
+    # ChatGPT must be expanded, all others collapsed
+    assert panel.provider_cards["chatgpt"].is_expanded is True
+    assert not panel.provider_cards["chatgpt"].header_widget.badge.isHidden()
+    assert panel.ui_use_chatgpt_api.isChecked() is True
+
+    for pid in ["gemini", "claude", "deepseek", "openrouter"]:
+        assert panel.provider_cards[pid].is_expanded is False
+        assert panel.provider_cards[pid].header_widget.badge.isHidden()
+
+    # Now load settings with OpenRouter selected
+    sm.set("core.api-provider", "openrouter")
+    sm.save()
+    panel.load_settings(settings_manager=sm)
+
+    assert panel.provider_cards["openrouter"].is_expanded is True
+    assert not panel.provider_cards["openrouter"].header_widget.badge.isHidden()
+    assert panel.ui_use_openrouter_api.isChecked() is True
+    for pid in ["gemini", "claude", "chatgpt", "deepseek"]:
+        assert panel.provider_cards[pid].is_expanded is False
+        assert panel.provider_cards[pid].header_widget.badge.isHidden()
+
+
+def test_provider_accordion_save_settings(settings_panel, tmp_path, monkeypatch):
+    agent_dir = tmp_path / "test_accordion_save_agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    config_file = str(tmp_path / "config.json")
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
+
+    cm = ConfigManager(config_file=config_file)
+    sm = SettingsManager(agent_id="test_accordion_save_agent")
+    sm.set("core.api-provider", "gemini")
+    sm.save()
+
+    panel = settings_panel
+    panel.config = cm
+    panel.load_settings(settings_manager=sm)
+
+    # Switch to Claude via accordion
+    panel.provider_cards["claude"].clicked.emit()
+    panel.ui_claude_api_key.setText("sk-ant-accordion-key")
+    panel.save_settings()
+
+    assert sm.get("core.api-provider") == "claude"
+    assert sm.get_env("CLAUDE_API_KEY") == "sk-ant-accordion-key"
+
+
+def test_claude_settings_panel_load_and_save(settings_panel, monkeypatch, tmp_path):
+    agent_dir = tmp_path / "agents" / "test_claude_gui_agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    config_file = str(tmp_path / "config.json")
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
+
+    cm = ConfigManager(config_file=config_file)
+    sm = SettingsManager(agent_id="test_claude_gui_agent")
+    sm.set("core.api-provider", "claude")
+    sm.save()
+    sm.set_env("CLAUDE_API_KEY", "sk-ant-ui-key")
+
+    panel = settings_panel
+    panel.config = cm
+    panel.load_settings(settings_manager=sm)
+
+    assert panel.ui_use_claude_api.isChecked()
+    assert panel.ui_claude_api_key.text() == "sk-ant-ui-key"
+
+    # User modifies key and re-saves
+    panel.ui_claude_api_key.setText("sk-ant-ui-key-updated")
+    panel.save_settings()
+
+    assert sm.get("core.api-provider") == "claude"
+    assert sm.get_env("CLAUDE_API_KEY") == "sk-ant-ui-key-updated"
+
+
+def test_deepseek_settings_panel_load_and_save(settings_panel, monkeypatch, tmp_path):
+    agent_dir = tmp_path / "agents" / "test_deepseek_gui_agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    config_file = str(tmp_path / "config.json")
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
+
+    cm = ConfigManager(config_file=config_file)
+    sm = SettingsManager(agent_id="test_deepseek_gui_agent")
+    sm.set("core.api-provider", "deepseek")
+    sm.save()
+    sm.set_env("DEEPSEEK_API_KEY", "sk-deepseek-ui-key")
+
+    panel = settings_panel
+    panel.config = cm
+    panel.load_settings(settings_manager=sm)
+
+    assert panel.ui_use_deepseek_api.isChecked()
+    assert panel.ui_deepseek_api_key.text() == "sk-deepseek-ui-key"
+
+    # User modifies key and re-saves
+    panel.ui_deepseek_api_key.setText("sk-deepseek-ui-key-updated")
+    panel.save_settings()
+
+    assert sm.get("core.api-provider") == "deepseek"
+    assert sm.get_env("DEEPSEEK_API_KEY") == "sk-deepseek-ui-key-updated"

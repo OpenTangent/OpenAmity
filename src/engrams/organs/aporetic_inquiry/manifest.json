@@ -1,0 +1,50 @@
+{
+  "manifest_version": 1,
+  "engram_id": "aporetic_inquiry",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Aporetic Inquiry & Ethical Casebook",
+  "description": "Unified Aporetic Inquiry Ledger and Ethical Casebook (Pillar 7 DeliberationProtocol + MemoryLens and Pillar 2 sleep-exempt Inquiry_manage tool)",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.inquiry.enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.inquiry.max_active": {
+      "type": "integer",
+      "default": 6
+    },
+    "core.inquiry.setpoint_weight_cap": {
+      "type": "number",
+      "default": 0.3
+    },
+    "core.inquiry.pulse_anchor_enabled": {
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:InquiryTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:InquiryOrgan"
+    ]
+  },
+  "loading": "eager"
+}

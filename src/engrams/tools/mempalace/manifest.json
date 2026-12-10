@@ -25,5 +25,19 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "search",
+    "recall",
+    "get_memory",
+    "add_memory",
+    "add_short_term",
+    "remove_short_term",
+    "update_mirror",
+    "link_dialectic",
+    "inspect_perception",
+    "graph_tensions"
+  ],
+  "directory_summary": "delete, status, graph/setpoints, archived STM, history, deltas"
 }

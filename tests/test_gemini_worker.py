@@ -3,7 +3,6 @@ import sys
 import pytest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.gemini_worker import GeminiWorker
 from core.settings_manager import SettingsManager
@@ -711,7 +710,135 @@ def test_gemini_worker_separates_400_precondition_from_429_quota(monkeypatch, tm
             assert mock_client.models.generate_content.call_count == 1
 
 
+def test_gemini_worker_usage_metadata_thoughts_cache_and_midstream_capture(monkeypatch, tmp_path):
+    """Regression test for Fix 4(c): Gemini captures last non-null usage_metadata,
+    bills thoughts_token_count in fatigue_delta, reports cached_content_token_count,
+    and wires record_cache_miss_tokens() on System_contemplate cache misses."""
+    from types import SimpleNamespace
+    from core.base_cognitive_worker import TurnUsage
 
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            worker = GeminiWorker(agent_id="test_gemini_usage_4c")
+            worker.start_session("Test instructions", tools=[])
 
+            prompt_text = "Explain morphological memory dynamics in detail."
+            est_in = int(len(prompt_text) / 4)
 
+            # Chunk 1 carries text + usage_metadata; trailing chunk has usage_metadata=None
+            chunk1 = MagicMock()
+            chunk1.parts = [MagicMock(text="Here is a detailed analysis.")]
+            chunk1.function_calls = []
+            chunk1.usage_metadata = SimpleNamespace(
+                prompt_token_count=22000,
+                cached_content_token_count=18000,
+                candidates_token_count=400,
+                thoughts_token_count=3000,
+                total_token_count=25400,
+            )
+            chunk2 = MagicMock()
+            chunk2.parts = []
+            chunk2.function_calls = []
+            chunk2.usage_metadata = None
 
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            mock_chat.send_message_stream.return_value = [chunk1, chunk2]
+            worker.thinker_chat = mock_chat
+
+            usages = []
+            fatigues = []
+            worker.usage_reported.connect(lambda u: usages.append(u))
+            worker.tokens_consumed.connect(lambda t: fatigues.append(t))
+
+            worker._process_thought(prompt=prompt_text, image_path=None, yolo=False)
+
+            assert len(usages) == 1
+            u = usages[0]
+            assert isinstance(u, TurnUsage)
+            assert u.provider_id == "gemini"
+            assert u.prompt_tokens == 22000
+            assert u.cached_read_tokens == 18000
+            assert u.uncached_input_tokens == 4000
+            assert u.output_tokens == 400
+            assert u.thoughts_tokens == 3000
+            assert u.total_api_tokens == 25400
+            # effective_billed = 4000 + round(0.10*18000) + 400 + 3000 = 9200
+            assert u.effective_billed_tokens == 9200
+            assert u.estimated is False
+            # fatigue_delta includes thoughts_token_count (400 + 3000 + est_in), excludes 22k prompt prefix
+            assert u.fatigue_delta_tokens == 3400 + est_in
+            assert fatigues == [3400 + est_in]
+            # No effort override -> no contemplate cache-miss tokens recorded
+            assert worker.consume_cache_miss_tokens() == 0
+
+            # Now test System_contemplate effort override with cached_read == 0 -> records cache miss
+            chunk_miss = MagicMock()
+            chunk_miss.parts = [MagicMock(text="Deep contemplation result.")]
+            chunk_miss.function_calls = []
+            chunk_miss.usage_metadata = SimpleNamespace(
+                prompt_token_count=22000,
+                cached_content_token_count=0,
+                candidates_token_count=500,
+                thoughts_token_count=4500,
+                total_token_count=27000,
+            )
+            mock_chat.send_message_stream.return_value = [chunk_miss]
+            worker.set_turn_effort_override("high")
+            worker._process_thought(prompt=prompt_text, image_path=None, yolo=False)
+
+            assert worker.get_turn_effort_override() is None
+            assert worker.consume_cache_miss_tokens() == 22000
+            assert worker.consume_cache_miss_tokens() == 0  # drained
+
+def test_gemini_get_session_history_coalesces_streamed_chunks_and_skips_thoughts(isolated_agent_env):
+    """Regression for v0.4.1 dogfooding Finding #10: google-genai SSE chunks must not inflate message counts."""
+    from types import SimpleNamespace
+    agent_id = isolated_agent_env["agent_id"]
+    sm = SettingsManager(agent_id=agent_id)
+    sm.set_env("GEMINI_API_KEY", "fake_key")
+    with patch("engrams.workers.gemini_worker.engram.worker.genai.Client") as mock_client_cls:
+        mock_client_cls.return_value = MagicMock()
+        worker = GeminiWorker(agent_id=agent_id)
+        if worker is not None:
+            worker.available = True
+            worker.thinker_chat = MagicMock()
+
+            thought_chunk = SimpleNamespace(role="model", parts=[SimpleNamespace(thought=True, text="internal reasoning")])
+            text_c1 = SimpleNamespace(role="model", parts=[SimpleNamespace(thought=False, text="Hello ")])
+            text_c2 = SimpleNamespace(role="model", parts=[SimpleNamespace(thought=False, text="world!")])
+            fc_chunk = SimpleNamespace(
+                role="model",
+                parts=[SimpleNamespace(thought=False, text=None, function_call=SimpleNamespace(name="Ping", args={"x": 1}))],
+            )
+            user_turn = SimpleNamespace(role="user", parts=[SimpleNamespace(thought=False, text="Hi")])
+            fr_turn = SimpleNamespace(
+                role="user",
+                parts=[SimpleNamespace(thought=False, text=None, function_call=None, function_response=SimpleNamespace(name="Ping", response={"ok": True}))],
+            )
+            final_c1 = SimpleNamespace(role="model", parts=[SimpleNamespace(thought=False, text="All ")])
+            final_c2 = SimpleNamespace(role="model", parts=[SimpleNamespace(thought=False, text="done.")])
+
+            # 8 raw SDK entries across 4 logical turns (user -> model -> user(fr) -> model)
+            worker.thinker_chat._curated_history = [
+                user_turn,
+                thought_chunk,
+                text_c1,
+                text_c2,
+                fc_chunk,
+                fr_turn,
+                thought_chunk,
+                final_c1,
+                final_c2,
+            ]
+
+            history = worker.get_session_history()
+            assert len(history) == 4
+            assert history[0] == {"role": "user", "content": "Hi"}
+            assert history[1]["role"] == "assistant"
+            assert history[1]["content"].startswith("Hello world!\n[Tool invocation: Ping(")
+            assert "internal reasoning" not in history[1]["content"]
+            assert history[2]["role"] == "user"
+            assert "[Tool Result: Ping ->" in history[2]["content"]
+            assert history[3] == {"role": "assistant", "content": "All done."}

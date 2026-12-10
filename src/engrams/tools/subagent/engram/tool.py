@@ -59,9 +59,7 @@ class SubagentSkill(Tool):
         return f"Unknown command: {command}"
 
     def get_tool_declarations(self) -> List[Dict[str, Any]]:
-        is_low_token = self.orchestrator.settings_manager.get(
-            "core.low-token-mode", False) if hasattr(self, 'orchestrator') and self.orchestrator else False
-        if is_low_token:
+        if self.is_low_token_mode():
             return []
 
         return [

@@ -1893,7 +1893,7 @@ class SettingsPanelWidget(QWidget):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.ui_tts_play_sample_btn.setText("⏹ Stop")
                 self._is_preview_playing = True
-                QTimer.singleShot(3000, self._reset_play_sample_btn)
+                QTimer.singleShot(3000, self, self._reset_play_sample_btn)
             except Exception:
                 self._reset_play_sample_btn()
 

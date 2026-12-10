@@ -26,8 +26,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "src")))
 
 from config import paths
 from core.backup_manager import (
@@ -393,12 +393,19 @@ def test_kv_cache_static_prefix_sha256_invariance(isolated_env):
     assert "[Interoception]" not in static_after_mount
     assert "[Playbook]" not in static_after_mount
 
-    # Live prospective memory refresh must ALSO keep static prefix byte-identical
+    # Live prospective memory refresh keeps system_prompt 100% immutable (zero mid-session cache bust)
+    prompt_before_refresh = orch.system_prompt
     orch.deliver_memory_refresh("--- Morphological Memory (Prospective Attractors) ---\n- [Drawer #d99] Updated")
-    static_after_refresh, dynamic_after_refresh = split_system_prompt_for_caching(orch.system_prompt)
+    assert orch.system_prompt == prompt_before_refresh
+    static_after_refresh, _ = split_system_prompt_for_caching(orch.system_prompt)
     assert _sha256(static_after_refresh) == baseline_sha
-    assert "[Interoception] dynamic_tick=2" in dynamic_after_refresh
-    assert "Drawer #d99" in dynamic_after_refresh
+    assert "Drawer #d99" in orch.consume_pending_prospective_refresh()
+
+    # Subsequent wake rebuild advances dynamic organ state while keeping static prefix byte-identical
+    orch.build_system_prompt()
+    static_after_rebuild, dynamic_after_rebuild = split_system_prompt_for_caching(orch.system_prompt)
+    assert _sha256(static_after_rebuild) == baseline_sha
+    assert "[Interoception] dynamic_tick=2" in dynamic_after_rebuild
 
 
 # ---------------------------------------------------------------------------

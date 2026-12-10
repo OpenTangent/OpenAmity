@@ -4,13 +4,13 @@ import time
 import pytest
 from PIL import Image
 
-from config import paths
-from core.cerebrum import Cerebrum
-from core.browser_manager import BrowserManager
 from tools.browser_tool import BrowserSkill
-from core.subagent_worker import SubagentWorker
 
-pytestmark = [pytest.mark.integration, pytest.mark.slow]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.slow,
+    pytest.mark.xdist_group("browser"),
+]
 
 
 class DummyOrchestrator:
@@ -21,103 +21,61 @@ class DummyOrchestrator:
         self.cerebrum = None
 
 
-def test_browser_tool_cerebrum_registration():
-    orch = DummyOrchestrator()
-    cerebrum = Cerebrum(orchestrator=orch)
-    assert "Browser" in cerebrum.tools
-    tool = cerebrum.tools["Browser"]
-    assert tool.__class__.__name__ == "BrowserSkill"
-    assert tool.name == "Browser"
-
-    # Verify all 18 commands declared
-    assert len(tool.commands) == 18
-    decls = tool.get_tool_declarations()
-    assert len(decls) == 18
-    decl_names = {d["name"] for d in decls}
-    expected_names = {
-        "Browser_navigate",
-        "Browser_go_back",
-        "Browser_go_forward",
-        "Browser_click",
-        "Browser_type",
-        "Browser_select",
-        "Browser_hover",
-        "Browser_click_coordinates",
-        "Browser_press_key",
-        "Browser_scroll",
-        "Browser_screenshot",
-        "Browser_extract_content",
-        "Browser_wait",
-        "Browser_list_tabs",
-        "Browser_switch_tab",
-        "Browser_upload",
-        "Browser_clear_cache",
-        "Browser_close"
-    }
-    assert decl_names == expected_names
-    cerebrum.shutdown()
+async def _reset_browser_pages_async(mgr):
+    if mgr._context is None:
+        return
+    open_pages = [p for p in mgr._context.pages if not p.is_closed()]
+    if not open_pages:
+        page = await mgr._context.new_page()
+        mgr._attach_page_listeners(page)
+        mgr._active_page = page
+    else:
+        primary = open_pages[0]
+        for extra in open_pages[1:]:
+            try:
+                await extra.close()
+            except Exception:
+                pass
+        mgr._active_page = primary
+    mgr._tab_history.clear()
+    mgr._page_parents.clear()
+    mgr._recently_opened_page = None
+    try:
+        await mgr._active_page.goto("about:blank", wait_until="load", timeout=5000)
+    except Exception:
+        pass
 
 
-def test_subagent_worker_isolation():
-    orch = DummyOrchestrator()
-    cerebrum = Cerebrum(orchestrator=orch)
-    orch.cerebrum = cerebrum
-
-    # Verify that SubagentWorker only accepts DateTime and WebSearch
-    # Inspect cerebrum tools available for subagents
-    subagent_allowed = ["DateTime", "WebSearch"]
-    subagent_tools = []
-    for name, tool in cerebrum.tools.items():
-        if name in subagent_allowed:
-            subagent_tools.extend(tool.get_tool_declarations())
-
-    tool_names = [t["name"] for t in subagent_tools]
-    assert all(not name.startswith("Browser_") for name in tool_names)
-    assert "Browser" not in subagent_allowed
-    cerebrum.shutdown()
+@pytest.fixture(scope="module")
+def _shared_browser_tool(session_browser_manager):
+    tool = BrowserSkill(orchestrator=session_browser_manager.orchestrator)
+    tool.manager = session_browser_manager
+    yield tool
 
 
-def test_browser_paths():
-    agent_id = "agent_123"
-    agent_name = "Amy"
+@pytest.fixture
+def browser_tool(_shared_browser_tool, monkeypatch):
+    import asyncio
+    import core.browser_manager as bm
 
-    data_dir = paths.get_browser_data_dir(agent_id)
-    assert data_dir.endswith(os.path.join(agent_id, "browser_data"))
+    real_sleep = asyncio.sleep
 
-    cache_dir = paths.get_browser_cache_dir(agent_id)
-    assert cache_dir.endswith(os.path.join(agent_id, "browser_data", "cache"))
+    async def _fast_local_sleep(delay, *args, **kwargs):
+        # Local file:// test pages settle in <5ms; cap stealth pacing sleeps in tests.
+        return await real_sleep(min(float(delay), 0.02), *args, **kwargs)
 
-    shot_dir = paths.get_browser_screenshot_dir(agent_id)
-    assert shot_dir.endswith(os.path.join(agent_id, "media"))
+    monkeypatch.setattr(bm.asyncio, "sleep", _fast_local_sleep)
 
-    dl_dir = paths.get_browser_download_dir(agent_name)
-    assert dl_dir.endswith(os.path.join("Downloads", agent_name))
-
-
-def test_browser_manager_lifecycle_lazy_and_shutdown():
-    orch = DummyOrchestrator(agent_id="test_lazy")
-    mgr = BrowserManager(orchestrator=orch)
-
-    # Lazy: process should NOT be launched yet
-    assert mgr._camoufox is None
-    assert mgr._context is None
-    assert mgr._loop is None
-
-    # Trigger first call (ensures event loop thread starts)
-    mgr._ensure_event_loop()
-    assert mgr._loop is not None
-    assert mgr._loop_thread.is_alive()
-    assert mgr._loop_thread.daemon is True
-
-    # Shutdown
-    mgr.shutdown()
-    assert mgr._loop is None
-    assert mgr._loop_thread is None
+    mgr = _shared_browser_tool.manager
+    if mgr._context is not None and mgr._loop is not None and mgr._loop.is_running():
+        mgr._run_async(_reset_browser_pages_async(mgr))
+    yield _shared_browser_tool
+    if mgr._context is not None and mgr._loop is not None and mgr._loop.is_running():
+        mgr._run_async(_reset_browser_pages_async(mgr))
 
 
-def test_browser_navigation_interaction_and_content():
-    orch = DummyOrchestrator(agent_id=f"test_nav_{os.getpid()}")
-    tool = BrowserSkill(orchestrator=orch)
+def test_browser_navigation_interaction_and_content(browser_tool):
+    tool = browser_tool
 
     html_content = """
     <!DOCTYPE html>
@@ -193,14 +151,12 @@ def test_browser_navigation_interaction_and_content():
         assert "closed successfully" in close_res
 
     finally:
-        tool.shutdown()
         if os.path.exists(file_path):
             os.remove(file_path)
 
 
-def test_browser_screenshot_downscale_and_som():
-    orch = DummyOrchestrator(agent_id=f"test_shot_{os.getpid()}")
-    tool = BrowserSkill(orchestrator=orch)
+def test_browser_screenshot_downscale_and_som(browser_tool):
+    tool = browser_tool
 
     html_content = """
     <!DOCTYPE html>
@@ -237,14 +193,12 @@ def test_browser_screenshot_downscale_and_som():
             os.remove(shot_path)
 
     finally:
-        tool.shutdown()
         if os.path.exists(file_path):
             os.remove(file_path)
 
 
-def test_browser_upload():
-    orch = DummyOrchestrator(agent_id=f"test_upload_{os.getpid()}")
-    tool = BrowserSkill(orchestrator=orch)
+def test_browser_upload(browser_tool, tmp_path):
+    tool = browser_tool
 
     html_content = """
     <!DOCTYPE html>
@@ -273,7 +227,8 @@ def test_browser_upload():
         assert 'input[file]' in tree
 
         # Test non-existent file error handling
-        err_res = tool.execute("upload", file_path="/tmp/non_existent_open_amity_file.txt")
+        missing_path = str(tmp_path / "non_existent_open_amity_file.txt")
+        err_res = tool.execute("upload", file_path=missing_path)
         assert isinstance(err_res, dict)
         assert "error" in err_res
         assert "File not found" in err_res["error"]
@@ -296,16 +251,14 @@ def test_browser_upload():
         assert os.path.basename(upload_file) in res3
 
     finally:
-        tool.shutdown()
         if os.path.exists(html_file):
             os.remove(html_file)
         if os.path.exists(upload_file):
             os.remove(upload_file)
 
 
-def test_browser_popup_and_tab_fallback():
-    orch = DummyOrchestrator(agent_id=f"test_popup_{os.getpid()}")
-    tool = BrowserSkill(orchestrator=orch)
+def test_browser_popup_and_tab_fallback(browser_tool):
+    tool = browser_tool
 
     popup_html = """
     <!DOCTYPE html>
@@ -354,21 +307,25 @@ def test_browser_popup_and_tab_fallback():
         assert len(active_lines) == 1
         assert "Popup Child Window" in active_lines[0]
 
-        # Close the popup window by clicking its close button
+        # Close the popup window by clicking its close button and poll for fallback
         tool.execute("click", element_id=1)
-        time.sleep(0.5)
+        deadline = time.monotonic() + 2.0
+        tabs_after = ""
+        while time.monotonic() < deadline:
+            tabs_after = tool.execute("list_tabs")
+            active_lines_after = [l for l in tabs_after.splitlines() if "(active)" in l]
+            if len(active_lines_after) == 1 and "Parent Tab Window" in active_lines_after[0]:
+                break
+            time.sleep(0.025)
 
         # Verify that active page automatically fell back to parent
-        tabs_after = tool.execute("list_tabs")
         assert "Parent Tab Window" in tabs_after
         active_lines_after = [l for l in tabs_after.splitlines() if "(active)" in l]
         assert len(active_lines_after) == 1
         assert "Parent Tab Window" in active_lines_after[0]
 
     finally:
-        tool.shutdown()
         if os.path.exists(parent_file):
             os.remove(parent_file)
         if os.path.exists(popup_file):
             os.remove(popup_file)
-

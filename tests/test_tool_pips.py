@@ -2,23 +2,15 @@ import os
 import sys
 import time
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from PySide6.QtWidgets import QApplication, QTextBrowser
 from PySide6.QtCore import Qt
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from unittest.mock import MagicMock
 from core.cerebrum import Cerebrum, Tool
 from core.logger_config import ColorFormatter
 from gui.tool_pips import ToolPip, ToolPipManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 def test_all_tools_have_icons_and_colors():
@@ -278,7 +270,6 @@ def test_tool_pip_drawn_above_scrollbar(qapp):
     center_pos = pip.geometry().center()
     hit_widget = parent_win.childAt(center_pos)
     assert hit_widget == pip, f"Expected pip on top of scrollbar, but hit {hit_widget}"
-
 
 
 def test_execute_tool_call_call_id_routing():

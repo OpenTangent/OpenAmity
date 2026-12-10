@@ -25,5 +25,7 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "directory_summary": "spawn, message, status, dispose background subagents"
 }

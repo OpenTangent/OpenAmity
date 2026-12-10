@@ -288,7 +288,14 @@ def validate_manifest_dict(data: Any) -> Tuple[bool, List[str]]:
                     )
 
     # Optional provenance fields (e.g., set by fork_to_agent)
-    for opt_str_field in ("forked_from_version", "forked_from_tier", "forked_at", "description", "display_name"):
+    for opt_str_field in (
+        "forked_from_version",
+        "forked_from_tier",
+        "forked_at",
+        "description",
+        "display_name",
+        "directory_summary",
+    ):
         if opt_str_field in data and data[opt_str_field] is not None:
             if not isinstance(data[opt_str_field], str):
                 errors.append(f"{opt_str_field} must be a string when present")
@@ -297,6 +304,20 @@ def validate_manifest_dict(data: Any) -> Tuple[bool, List[str]]:
             errors.append(
                 f"forked_from_version must be a valid semver string, got {data['forked_from_version']!r}"
             )
+
+    # Optional Pillar 2 deferred-loading metadata
+    if "loading" in data and data["loading"] is not None:
+        loading_val = data["loading"]
+        if not isinstance(loading_val, str) or loading_val not in ("eager", "deferred"):
+            errors.append(
+                f"loading must be 'eager' or 'deferred' when present, got {loading_val!r}"
+            )
+    if "hot_commands" in data and data["hot_commands"] is not None:
+        hot_cmds = data["hot_commands"]
+        if not isinstance(hot_cmds, list) or not all(
+            isinstance(c, str) and bool(c.strip()) for c in hot_cmds
+        ):
+            errors.append("hot_commands must be a list of non-empty strings when present")
 
     return len(errors) == 0, errors
 

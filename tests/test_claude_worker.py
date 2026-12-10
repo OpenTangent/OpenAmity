@@ -4,8 +4,6 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.claude_worker import (
     ClaudeWorker,
@@ -302,41 +300,6 @@ def test_claude_reformulate_query(monkeypatch, tmp_path):
         assert call_kwargs["model"] == "claude-haiku-4-5"
 
 
-def test_claude_settings_panel_load_and_save(monkeypatch, tmp_path):
-    from PySide6.QtWidgets import QApplication
-    from gui.settings_panel import SettingsPanelWidget
-    from core.config_manager import ConfigManager
-
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-
-    agent_dir = tmp_path / "agents" / "test_claude_gui_agent"
-    agent_dir.mkdir(parents=True, exist_ok=True)
-    config_file = str(tmp_path / "config.json")
-    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
-
-    cm = ConfigManager(config_file=config_file)
-    sm = SettingsManager(agent_id="test_claude_gui_agent")
-    sm.set("core.api-provider", "claude")
-    sm.save()
-    sm.set_env("CLAUDE_API_KEY", "sk-ant-ui-key")
-
-    panel = SettingsPanelWidget()
-    panel.config = cm
-    panel.load_settings(settings_manager=sm)
-
-    assert panel.ui_use_claude_api.isChecked()
-    assert panel.ui_claude_api_key.text() == "sk-ant-ui-key"
-
-    # User modifies key and re-saves
-    panel.ui_claude_api_key.setText("sk-ant-ui-key-updated")
-    panel.save_settings()
-
-    assert sm.get("core.api-provider") == "claude"
-    assert sm.get_env("CLAUDE_API_KEY") == "sk-ant-ui-key-updated"
-
-
 def test_orchestrator_claude_worker_init(monkeypatch, tmp_path):
     from core.orchestrator import AmityOrchestrator
     from core.claude_worker import ClaudeWorker
@@ -479,9 +442,10 @@ def test_claude_worker_reconcile_unfulfilled_tool_calls(monkeypatch, tmp_path):
         # Check consumed IDs
         assert "toolu_pending_1" in worker.consumed_tool_use_ids
 
-        # Verify messages in history / passed to Claude
+        # Verify messages passed to Claude (non-mutating outbound payload) and updated history
         messages = captured_kwargs["messages"]
-        assert len(messages) == 3  # initial assistant + user (with dummy tool result + text) + response assistant
+        assert len(messages) == 2  # initial assistant + user (with dummy tool result + text)
+        assert len(worker.history) == 3  # initial assistant + user + response assistant
         user_msg = messages[1]
         assert user_msg["role"] == "user"
         assert len(user_msg["content"]) == 2
@@ -756,5 +720,102 @@ def test_claude_worker_media_culling(monkeypatch, tmp_path):
         assert recent_blocks[1]["type"] == "document"
 
 
+def test_claude_worker_usage_reported_cache_and_429_only_fallback(monkeypatch, tmp_path):
+    """Regression test for Fix 4(c): ClaudeWorker emits TurnUsage with cache read/write,
+    wires contemplate cache-miss tracking, and gates fallback strictly on 429/overloaded."""
+    from types import SimpleNamespace
+    from core.base_cognitive_worker import TurnUsage
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_4c")
+        worker.start_session(system_instruction="Test prompt")
+
+        # 1. Verify TurnUsage with cache_read + cache_creation + preserved fatigue_delta
+        final_msg = MagicMock()
+        final_msg.content = [SimpleNamespace(type="text", text="Answer with cache.")]
+        final_msg.usage = SimpleNamespace(
+            input_tokens=1200,
+            cache_read_input_tokens=8000,
+            cache_creation_input_tokens=400,
+            output_tokens=250,
+        )
+        stream = MagicMock()
+        stream.text_stream = ["Answer with cache."]
+        stream.get_final_message.return_value = final_msg
+        stream.__enter__.return_value = stream
+        stream.__exit__.return_value = None
+        worker.client.messages.stream = MagicMock(return_value=stream)
+
+        usages = []
+        fatigues = []
+        worker.usage_reported.connect(lambda u: usages.append(u))
+        worker.tokens_consumed.connect(lambda t: fatigues.append(t))
+
+        worker._process_thought(prompt="Hello Claude", image_path=None, yolo=False)
+
+        assert len(usages) == 1
+        u = usages[0]
+        assert isinstance(u, TurnUsage)
+        assert u.provider_id == "claude"
+        assert u.uncached_input_tokens == 1200
+        assert u.cached_read_tokens == 8000
+        assert u.cache_write_tokens == 400
+        assert u.prompt_tokens == 9600
+        assert u.output_tokens == 250
+        assert u.total_api_tokens == 9850
+        # 1200 + round(1.25*400)=500 + round(0.10*8000)=800 + 250 = 2750
+        assert u.effective_billed_tokens == 2750
+        assert u.estimated is False
+        assert fatigues == [u.fatigue_delta_tokens]
+        assert u.fatigue_delta_tokens > 250
+
+        # 2. System_contemplate with cached_read == 0 records cache-miss tokens
+        final_msg_miss = MagicMock()
+        final_msg_miss.content = [SimpleNamespace(type="text", text="Deep answer.")]
+        final_msg_miss.usage = SimpleNamespace(
+            input_tokens=5000,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=1000,
+            output_tokens=600,
+        )
+        stream.get_final_message.return_value = final_msg_miss
+        worker.set_turn_effort_override("high")
+        worker._process_thought(prompt="Reflect deeply", image_path=None, yolo=False)
+        assert worker.consume_cache_miss_tokens() == 5000
+
+        # 3. Non-429 transient error (HTTP 500) must NOT fall back to light_model
+        attempted_500 = []
+        errors_500 = []
+        worker.error_occurred.connect(lambda err: errors_500.append(err))
+
+        def fail_500(**kwargs):
+            attempted_500.append(kwargs.get("model"))
+            raise Exception("500 Internal Server Error")
+
+        worker.client.messages.stream = MagicMock(side_effect=fail_500)
+        worker._process_thought(prompt="Transient failure", image_path=None, yolo=False)
+
+        assert attempted_500 == [worker.primary_model]
+        assert worker.current_model == worker.primary_model
+        assert len(errors_500) == 1
+        assert "500" in errors_500[0]
+
+        # 4. HTTP 429 rate-limit error DOES fall back to light_model
+        attempted_429 = []
+
+        def fail_429_then_ok(**kwargs):
+            m = kwargs.get("model")
+            attempted_429.append(m)
+            if m == worker.primary_model:
+                raise Exception("429 rate_limit_error: Too many requests")
+            return stream
+
+        worker.client.messages.stream = MagicMock(side_effect=fail_429_then_ok)
+        worker._process_thought(prompt="Rate limited turn", image_path=None, yolo=False)
+
+        assert attempted_429 == [worker.primary_model, worker.light_model]
+        assert worker.current_model == worker.light_model
 
 

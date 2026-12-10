@@ -131,6 +131,8 @@ class DecayDeltaSummary:
     total_weight_lost: float = 0.0
     top_faded_drawers: List[Tuple[str, str, str]] = field(default_factory=list)
     observed_at_wake: bool = False
+    total_decayable_edges: int = 0
+    pre_decay_weight: float = 0.0
 
     def is_non_trivial(self) -> bool:
         return bool(
@@ -161,6 +163,8 @@ class DecayDeltaSummary:
             "top_faded_drawers": self.formatted_top_drawers(),
             "top_faded_drawer_tuples": tuples_clean,
             "observed_at_wake": bool(self.observed_at_wake),
+            "total_decayable_edges": int(self.total_decayable_edges),
+            "pre_decay_weight": round(float(self.pre_decay_weight), 6),
         }
 
     @classmethod
@@ -193,6 +197,8 @@ class DecayDeltaSummary:
                 total_weight_lost=float(data.get("total_weight_lost", 0.0) or 0.0),
                 top_faded_drawers=parsed_tuples,
                 observed_at_wake=bool(data.get("observed_at_wake", False)),
+                total_decayable_edges=int(data.get("total_decayable_edges", 0) or 0),
+                pre_decay_weight=float(data.get("pre_decay_weight", 0.0) or 0.0),
             )
         except (TypeError, ValueError):
             return None
@@ -1733,6 +1739,8 @@ class MorphologicalMemoryLayer:
             weakened_edges = 0
             pruned_edges = 0
             total_weight_lost = 0.0
+            total_decayable_edges = 0
+            pre_decay_weight = 0.0
             drawer_loss: Dict[str, float] = {}
             drawer_meta: Dict[str, Tuple[str, str]] = {}
 
@@ -1768,6 +1776,9 @@ class MorphologicalMemoryLayer:
                     # Preserve historical resolved contradictions & structural supersessions intact
                     if (etype == "contradicts" and status != "open") or etype == "supersedes":
                         continue
+
+                    total_decayable_edges += 1
+                    pre_decay_weight += max(0.0, old_w)
 
                     src_hlm = float(r["src_hlm"] if r["src_hlm"] is not None else 1.0)
                     dst_hlm = float(r["dst_hlm"] if r["dst_hlm"] is not None else 1.0)
@@ -1861,6 +1872,8 @@ class MorphologicalMemoryLayer:
                     src = r["source_id"]
                     dst = r["target_id"]
                     old_w = float(r["weight"])
+                    total_decayable_edges += 1
+                    pre_decay_weight += max(0.0, old_w)
                     new_w = post_weights.get((src, dst), old_w * factor)
 
                     if new_w < 0.05:
@@ -1899,13 +1912,20 @@ class MorphologicalMemoryLayer:
                 total_weight_lost=round(total_weight_lost, 6),
                 top_faded_drawers=top_faded,
                 observed_at_wake=False,
+                total_decayable_edges=total_decayable_edges,
+                pre_decay_weight=round(pre_decay_weight, 6),
             )
 
             # Persist non-trivial summary in morpho_meta['last_decay_delta_json'] without
             # letting sub-minute follow-up calls clobber an unobserved significant decay.
             if summary.is_non_trivial():
                 should_persist = True
-                if elapsed_minutes is None and pruned_edges == 0 and elapsed < 1.0 and total_weight_lost < 0.01:
+                if (
+                    elapsed_minutes is None
+                    and pruned_edges == 0
+                    and elapsed < 1.0
+                    and (total_weight_lost / max(pre_decay_weight, 1.0)) < 0.01
+                ):
                     existing_row = conn.execute(
                         "SELECT value FROM morpho_meta WHERE key = 'last_decay_delta_json'"
                     ).fetchone()
@@ -3045,16 +3065,69 @@ class MorphologicalMemoryLayer:
             return True
 
     def clean_retired_goals(self, active_goal_keys: List[str]):
-        """Clean up retired or deleted goal rows from morpho_setpoints."""
+        """Clean up retired or deleted goal rows from morpho_setpoints (preserves `inquiry:*` setpoints)."""
         with self._get_conn() as conn:
             if not active_goal_keys:
-                conn.execute("DELETE FROM morpho_setpoints")
+                conn.execute("DELETE FROM morpho_setpoints WHERE goal_key NOT LIKE 'inquiry:%'")
                 return
             placeholders = ",".join("?" for _ in active_goal_keys)
             conn.execute(
-                f"DELETE FROM morpho_setpoints WHERE goal_key NOT IN ({placeholders})",
+                f"DELETE FROM morpho_setpoints WHERE goal_key NOT LIKE 'inquiry:%' AND goal_key NOT IN ({placeholders})",
                 tuple(active_goal_keys),
             )
+
+    def sync_inquiry_setpoints(self, setpoints_by_key: Dict[str, List[str]]) -> List[str]:
+        """Atomically synchronizes `inquiry:*` setpoints without touching goal/task setpoints."""
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        clean_map: Dict[str, List[str]] = {}
+        for key, drawers in (setpoints_by_key or {}).items():
+            k = str(key or "").strip()
+            if not k.startswith("inquiry:"):
+                continue
+            canon = list(dict.fromkeys(self._canonical_id(d) for d in (drawers or []) if d))
+            if canon:
+                clean_map[k] = canon
+
+        with self._get_conn() as conn:
+            if not clean_map:
+                conn.execute("DELETE FROM morpho_setpoints WHERE goal_key LIKE 'inquiry:%'")
+                return []
+            placeholders = ",".join("?" for _ in clean_map)
+            conn.execute(
+                f"DELETE FROM morpho_setpoints WHERE goal_key LIKE 'inquiry:%' AND goal_key NOT IN ({placeholders})",
+                tuple(clean_map.keys()),
+            )
+            for k, canon_drawers in clean_map.items():
+                payload_json = json.dumps(canon_drawers)
+                conn.execute(
+                    """
+                    INSERT INTO morpho_setpoints
+                        (goal_key, text_hash, target_drawers_json, explicit_drawers_json, corpus_revision, status, updated_at)
+                    VALUES (?, '', ?, ?, 0, 'ok', ?)
+                    ON CONFLICT(goal_key) DO UPDATE SET
+                        target_drawers_json = excluded.target_drawers_json,
+                        explicit_drawers_json = excluded.explicit_drawers_json,
+                        status = 'ok',
+                        updated_at = excluded.updated_at
+                    """,
+                    (k, payload_json, payload_json, now_iso),
+                )
+        return sorted(clean_map.keys())
+
+    def list_inquiry_setpoints(self) -> Dict[str, List[str]]:
+        """Returns all registered `inquiry:*` setpoints mapped to their target drawers."""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT goal_key, target_drawers_json FROM morpho_setpoints WHERE goal_key LIKE 'inquiry:%' ORDER BY goal_key ASC"
+            ).fetchall()
+            out: Dict[str, List[str]] = {}
+            for row in rows:
+                try:
+                    drawers = json.loads(row["target_drawers_json"] or "[]")
+                except Exception:
+                    drawers = []
+                out[str(row["goal_key"])] = list(drawers) if isinstance(drawers, list) else []
+            return out
 
     def get_setpoint(self, goal_key: str) -> Optional[Dict]:
         """Retrieves a morpho_setpoints record if present."""

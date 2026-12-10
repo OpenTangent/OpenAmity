@@ -4,16 +4,58 @@ import time
 import pytest
 from core.browser_manager import BrowserManager
 
-pytestmark = [pytest.mark.integration, pytest.mark.slow]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.slow,
+    pytest.mark.xdist_group("browser"),
+]
+
+
+async def _reset_accessibility_browser_async(mgr: BrowserManager):
+    if mgr._context is None:
+        return
+    open_pages = [p for p in mgr._context.pages if not p.is_closed()]
+    if not open_pages:
+        page = await mgr._context.new_page()
+        mgr._attach_page_listeners(page)
+        mgr._active_page = page
+    else:
+        primary = open_pages[0]
+        for extra in open_pages[1:]:
+            try:
+                await extra.close()
+            except Exception:
+                pass
+        mgr._active_page = primary
+    mgr._tab_history.clear()
+    mgr._page_parents.clear()
+    mgr._recently_opened_page = None
+    try:
+        await mgr._active_page.goto("about:blank", wait_until="load", timeout=5000)
+    except Exception:
+        pass
 
 
 @pytest.fixture
-def browser_mgr():
-    agent_id = f"test_aria_{os.getpid()}"
-    mgr = BrowserManager()
-    mgr.agent_id = agent_id
+def browser_mgr(session_browser_manager, monkeypatch):
+    import asyncio
+    import core.browser_manager as bm
+
+    real_sleep = asyncio.sleep
+
+    async def _fast_local_sleep(delay, *args, **kwargs):
+        return await real_sleep(min(float(delay), 0.02), *args, **kwargs)
+
+    monkeypatch.setattr(bm.asyncio, "sleep", _fast_local_sleep)
+
+    mgr = session_browser_manager
+    orig_get_setting = mgr._get_setting
+    if mgr._context is not None and mgr._loop is not None and mgr._loop.is_running():
+        mgr._run_async(_reset_accessibility_browser_async(mgr))
     yield mgr
-    mgr.shutdown()
+    mgr._get_setting = orig_get_setting
+    if mgr._context is not None and mgr._loop is not None and mgr._loop.is_running():
+        mgr._run_async(_reset_accessibility_browser_async(mgr))
 
 
 def test_pruning_retains_headings_and_interactive(browser_mgr):

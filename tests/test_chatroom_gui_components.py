@@ -5,22 +5,12 @@ import shutil
 import pytest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from PySide6.QtWidgets import QApplication
 from core.agent_manager import AgentManager
 from core.chatroom_manager import ChatroomManager
 from gui.chatroom_sidebar import ChatroomSidebar
 from gui.chatroom_editor_panel import ChatroomEditorPanel
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture
@@ -784,6 +774,5 @@ def test_sidebar_async_glow_state_drowsy_paint_and_aggregate_priority(qapp, temp
     finally:
         sidebar.close()
         qapp.processEvents()
-
 
 

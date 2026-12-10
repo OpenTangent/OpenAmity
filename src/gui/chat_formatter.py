@@ -1,6 +1,7 @@
 import math
 import re
 import html
+import threading
 from html.parser import HTMLParser
 from typing import Dict, Optional
 import markdown
@@ -98,14 +99,26 @@ def balance_html(html_str: str) -> str:
         return html_str
 
 
+_MD_EXTENSIONS = ["fenced_code", "tables", "sane_lists", "nl2br"]
+_MD_THREAD_LOCAL = threading.local()
+
+
+def _get_markdown_renderer() -> markdown.Markdown:
+    """Returns a reusable per-thread markdown.Markdown instance reset for a fresh render."""
+    md = getattr(_MD_THREAD_LOCAL, "renderer", None)
+    if md is None:
+        md = markdown.Markdown(extensions=_MD_EXTENSIONS)
+        _MD_THREAD_LOCAL.renderer = md
+    else:
+        md.reset()
+    return md
+
+
 def render_markdown_to_html(text: str) -> str:
     """Renders text as GitHub-flavored markdown with sane lists, code fences, and tables, ensuring balanced tags."""
     if not text:
         return ""
-    rendered = markdown.markdown(
-        text,
-        extensions=["fenced_code", "tables", "sane_lists", "nl2br"]
-    )
+    rendered = _get_markdown_renderer().convert(text)
     sanitized = sanitize_disallowed_html_tags(rendered)
     return balance_html(sanitized)
 

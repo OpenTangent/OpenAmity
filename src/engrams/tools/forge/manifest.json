@@ -1,0 +1,45 @@
+{
+  "manifest_version": 1,
+  "engram_id": "forge",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Agent Engram Forge",
+  "description": "Profile opt-in RSI Loop 3 Tier 2 Engram authoring, AST/capability gating, isolated pytest verification, atomic activation/rollback, and privacy-gated peer .oap export (Pillars 2 & 7 only)",
+  "required_capabilities": [
+    "memory_read",
+    "deliberation",
+    "filesystem_agent"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.tools.forge": {
+      "type": "boolean",
+      "default": false
+    },
+    "core.forge.fault_quarantine_threshold": {
+      "type": "integer",
+      "default": 3
+    },
+    "core.forge.test_timeout_sec": {
+      "type": "integer",
+      "default": 45
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:ForgeTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  },
+  "loading": "deferred",
+  "directory_summary": "Tier-2 Engram Forge: scaffold, fork, verify, activate, .oap"
+}

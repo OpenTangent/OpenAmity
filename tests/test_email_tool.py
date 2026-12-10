@@ -509,3 +509,184 @@ def test_email_read_email_declaration_requires_explicit_mark_as_read(email_tool_
     assert "Email_mark_as_read" in decls
 
 
+def test_smtp_connection_ssl_starttls_xoauth2_and_error_paths(email_tool_fixture):
+    import base64
+    tool, env, _ = email_tool_fixture
+
+    # 1. Missing host / missing address
+    env["EMAIL_SMTP_HOST"] = ""
+    ok, msg = tool._get_smtp_connection()
+    assert ok is False and "EMAIL_SMTP_HOST" in msg
+    env["EMAIL_SMTP_HOST"] = "smtp.example.com"
+
+    env["EMAIL_ADDRESS"] = ""
+    ok, msg = tool._get_smtp_connection()
+    assert ok is False and "EMAIL_ADDRESS" in msg
+    env["EMAIL_ADDRESS"] = "agent@example.com"
+
+    # 2. SSL (port 465) + password auth
+    mock_smtp_ssl = MagicMock()
+    mock_smtp_ssl.ehlo.return_value = (250, b"OK")
+    with patch("engrams.tools.email.engram.tool.smtplib.SMTP_SSL", return_value=mock_smtp_ssl):
+        ok, conn = tool._get_smtp_connection()
+    assert ok is True and conn is mock_smtp_ssl
+    mock_smtp_ssl.ehlo.assert_called_once()
+    mock_smtp_ssl.login.assert_called_once_with("agent@example.com", "secretpassword")
+
+    # Missing password quits cleanly
+    env["EMAIL_PASSWORD"] = ""
+    mock_smtp_nopw = MagicMock()
+    mock_smtp_nopw.ehlo.return_value = (250, b"OK")
+    with patch("engrams.tools.email.engram.tool.smtplib.SMTP_SSL", return_value=mock_smtp_nopw):
+        ok, msg = tool._get_smtp_connection()
+    assert ok is False and "EMAIL_PASSWORD" in msg
+    mock_smtp_nopw.quit.assert_called_once()
+    env["EMAIL_PASSWORD"] = "secretpassword"
+
+    # 3. STARTTLS (port 587) + password auth
+    env["EMAIL_SMTP_PORT"] = "587"
+    env["EMAIL_SMTP_SECURITY"] = "STARTTLS"
+    mock_smtp_tls = MagicMock()
+    mock_smtp_tls.ehlo.return_value = (250, b"OK")
+    mock_smtp_tls.has_extn.return_value = True
+    with patch("engrams.tools.email.engram.tool.smtplib.SMTP", return_value=mock_smtp_tls):
+        ok, conn = tool._get_smtp_connection()
+    assert ok is True and conn is mock_smtp_tls
+    mock_smtp_tls.starttls.assert_called_once()
+    assert mock_smtp_tls.ehlo.call_count == 2
+
+    # 4. OAuth2 XOAUTH2 success (235)
+    env["EMAIL_AUTH_TYPE"] = "oauth2"
+    env["EMAIL_OAUTH_CLIENT_ID"] = "cid"
+    env["EMAIL_OAUTH_CLIENT_SECRET"] = "csec"
+    env["EMAIL_OAUTH_REFRESH_TOKEN"] = "rtok"
+    mock_smtp_oauth = MagicMock()
+    mock_smtp_oauth.ehlo.return_value = (250, b"OK")
+    mock_smtp_oauth.docmd.return_value = (235, b"2.7.0 Accepted")
+    with (
+        patch("engrams.tools.email.engram.tool.smtplib.SMTP", return_value=mock_smtp_oauth),
+        patch.object(tool._token_manager, "get_access_token", return_value=(True, "live-access-token")),
+    ):
+        ok, conn = tool._get_smtp_connection()
+    assert ok is True and conn is mock_smtp_oauth
+    auth_args = mock_smtp_oauth.docmd.call_args[0]
+    assert auth_args[0] == "AUTH" and auth_args[1].startswith("XOAUTH2 ")
+
+    # 5. OAuth2 token refresh failure quits cleanly
+    mock_smtp_oauth_fail = MagicMock()
+    mock_smtp_oauth_fail.ehlo.return_value = (250, b"OK")
+    with (
+        patch("engrams.tools.email.engram.tool.smtplib.SMTP", return_value=mock_smtp_oauth_fail),
+        patch.object(tool._token_manager, "get_access_token", return_value=(False, "expired refresh token")),
+    ):
+        ok, msg = tool._get_smtp_connection()
+    assert ok is False and "expired refresh token" in msg
+    mock_smtp_oauth_fail.quit.assert_called_once()
+
+    # 6. XOAUTH2 challenge (334 -> empty ack -> 535 rejected)
+    mock_smtp_chal = MagicMock()
+    mock_smtp_chal.ehlo.return_value = (250, b"OK")
+    challenge_b64 = base64.b64encode(b'{"status":"400"}')
+    mock_smtp_chal.docmd.side_effect = [(334, challenge_b64), (535, b"Invalid credentials")]
+    with (
+        patch("engrams.tools.email.engram.tool.smtplib.SMTP", return_value=mock_smtp_chal),
+        patch.object(tool._token_manager, "get_access_token", return_value=(True, "tok")),
+    ):
+        ok, msg = tool._get_smtp_connection()
+    assert ok is False and "535" in msg
+    mock_smtp_chal.quit.assert_called_once()
+
+    # 7. Network exception handled cleanly
+    with patch("engrams.tools.email.engram.tool.smtplib.SMTP", side_effect=OSError("refused")):
+        ok, msg = tool._get_smtp_connection()
+    assert ok is False and "refused" in msg
+
+
+def test_email_list_folders_server_local_and_error_paths(email_tool_fixture):
+    tool, env, _ = email_tool_fixture
+
+    # 1. Server returns folders
+    mock_imap = MagicMock()
+    mock_imap.list.return_value = ("OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\Sent) "/" "Sent"'])
+    with patch.object(tool, "_get_imap_connection", return_value=(True, mock_imap)):
+        out = tool.execute("list_folders")
+    assert "INBOX" in out and "Sent" in out
+    mock_imap.logout.assert_called_once()
+
+    # 2. IMAP failure falls back to local archived folders (and INBOX default when empty)
+    with patch.object(tool, "_get_imap_connection", return_value=(False, "offline")):
+        out_empty = tool.execute("list_folders")
+    assert "- INBOX" in out_empty
+
+    raw = create_sample_rfc822(subject="Archive item")
+    tool.archive.save_email(folder="Work", raw_bytes=raw, server_uid="10", is_read=True)
+    with patch.object(tool, "_get_imap_connection", return_value=(False, "offline")):
+        out_local = tool.execute("list_folders")
+    assert "- Work" in out_local
+
+    # 3. Non-archive mode propagates IMAP connection error
+    env["EMAIL_ARCHIVE_LOCAL"] = "false"
+    with patch.object(tool, "_get_imap_connection", return_value=(False, "auth failed")):
+        out_err = tool.execute("list_folders")
+    assert "Failed to connect to IMAP server" in out_err
+
+
+def test_resolve_attachment_path_traversal_guards_and_send_email(email_tool_fixture, tmp_path, monkeypatch):
+    from engrams.tools.email.engram.tool import _resolve_attachment_path
+
+    tool, env, _ = email_tool_fixture
+
+    # Empty, NUL byte, and '..' traversal strings MUST be rejected
+    assert _resolve_attachment_path("") is None
+    assert _resolve_attachment_path("   ") is None
+    assert _resolve_attachment_path("file\x00.txt") is None
+    assert _resolve_attachment_path("../etc/passwd") is None
+    assert _resolve_attachment_path("subdir/../../secret.txt") is None
+    assert _resolve_attachment_path("..\\..\\secret.txt") is None
+    assert _resolve_attachment_path(str(tmp_path / "missing.pdf")) is None
+
+    # Valid absolute file resolves cleanly
+    att_file = tmp_path / "report.txt"
+    att_file.write_text("Quarterly summary", encoding="utf-8")
+    assert _resolve_attachment_path(str(att_file)) == str(att_file.resolve())
+
+    # Filename in ~/Downloads/<agent_name> resolves cleanly
+    fake_home = tmp_path / "fakehome"
+    dl_dir = fake_home / "Downloads" / "TestAgent"
+    dl_dir.mkdir(parents=True)
+    named_att = dl_dir / "notes.csv"
+    named_att.write_text("a,b\n1,2\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    assert _resolve_attachment_path("notes.csv", agent_name="TestAgent") == str(named_att.resolve())
+
+    # send_email with html_body, cc, bcc, reply_to, in_reply_to, and attachment
+    mock_smtp = MagicMock()
+    with patch.object(tool, "_get_smtp_connection", return_value=(True, mock_smtp)):
+        sent = tool.execute(
+            "send_email",
+            to="bob@example.com",
+            cc="carol@example.com",
+            bcc="audit@example.com",
+            reply_to="reply@example.com",
+            in_reply_to_message_id="<orig@example.com>",
+            subject="Report",
+            body="Plain text body",
+            html_body="<p>HTML body</p>",
+            attachments=[str(att_file)],
+        )
+    assert "successfully sent" in sent.lower() or "sent" in sent.lower()
+    mock_smtp.send_message.assert_called_once()
+    mock_smtp.quit.assert_called_once()
+
+    # Traversal attachment in send_email is rejected before SMTP connect
+    err_att = tool.execute("send_email", to="bob@example.com", subject="Bad", body="x", attachments=["../../etc/passwd"])
+    assert "Error: Attachment file" in err_att
+
+    # _on_email_received forwards cleanly to registered callback
+    received = []
+    tool.email_received_callback = lambda **kw: received.append(kw)
+    tool._on_email_received("alice@test.com", sender_name="Alice", uid="7", message_id="<7@test>")
+    assert len(received) == 1 and received[0]["sender_email"] == "alice@test.com"
+
+
+

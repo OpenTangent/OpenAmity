@@ -4,13 +4,12 @@ import tempfile
 from unittest.mock import MagicMock, patch
 import pytest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.whatsapp_tool import WhatsAppSkill
 
 
 @pytest.fixture
-def mock_whatsapp_tool():
+def mock_whatsapp_tool(tmp_path):
     """Fixture providing a WhatsAppSkill instance with mocked daemon and ready status."""
     mock_orch = MagicMock()
     mock_orch.agent_id = "test-agent-wa"
@@ -24,10 +23,13 @@ def mock_whatsapp_tool():
     mock_status_resp = MagicMock()
     mock_status_resp.json.return_value = {"ready": True}
 
+    wa_data_dir = tmp_path / "dummy_wa_data"
+    wa_data_dir.mkdir(parents=True, exist_ok=True)
+
     with patch("core.whatsapp_daemon.WhatsAppDaemon") as mock_daemon_cls:
         daemon_instance = MagicMock()
         daemon_instance.base_url = "http://127.0.0.1:3000"
-        daemon_instance.data_dir = "/tmp/dummy_wa_data"
+        daemon_instance.data_dir = str(wa_data_dir)
         daemon_instance.is_downloading_chrome = False
         mock_daemon_cls.return_value = daemon_instance
 
@@ -1490,6 +1492,5 @@ def test_whatsapp_format_message_line_defensively_strips_leaked_base64(mock_what
             }
         )
         assert f"[Image (Path: {img_file})] {cap} (MsgID: msg_normal_{idx})" in line
-
 
 

@@ -693,36 +693,14 @@ class WhatsAppDaemon:
         with open(self.lock_file, "w") as f:
             f.write(str(self.node_process.pid))
 
-        def read_output(pipe, label):
-            try:
-                from core.logger_config import agent_id_var
-                agent_id_var.set(self.agent_id)
-            except Exception:
-                pass
-            for line in iter(pipe.readline, ''):
-                if line:
-                    line_str = line.strip()
-                    logging.debug(f"[{label}:{self.port}] {line_str}")
-                    self._parse_message_line(line_str)
-            pipe.close()
-
-        threading.Thread(target=read_output, args=(
+        threading.Thread(target=self._read_output, args=(
             self.node_process.stdout, "WhatsApp-JS"), daemon=True).start()
-        threading.Thread(target=read_output, args=(
+        threading.Thread(target=self._read_output, args=(
             self.node_process.stderr, "WhatsApp-JS-ERR"), daemon=True).start()
 
         self._stopping = False
 
-        def monitor_process(proc):
-            proc.wait()
-            if not self._stopping and self.node_process == proc:
-                logging.error(
-                    f"WhatsApp Node process (port {self.port}) crashed with return code {proc.returncode}. Restarting in 5s...")
-                time.sleep(5)
-                if not self._stopping:
-                    self.restart()
-
-        threading.Thread(target=monitor_process, args=(
+        threading.Thread(target=self._monitor_process, args=(
             self.node_process,), daemon=True).start()
 
         # Wait for server to be ready
@@ -734,6 +712,35 @@ class WhatsAppDaemon:
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 pass
             time.sleep(1)
+
+    def _read_output(self, pipe, label: str):
+        """Reads stdout/stderr lines from the WhatsApp Node bridge and dispatches event parsers."""
+        try:
+            from core.logger_config import agent_id_var
+            agent_id_var.set(self.agent_id)
+        except Exception:
+            pass
+        try:
+            for line in iter(pipe.readline, ''):
+                if line:
+                    line_str = line.strip()
+                    logging.debug(f"[{label}:{self.port}] {line_str}")
+                    self._parse_message_line(line_str)
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _monitor_process(self, proc):
+        """Monitors the Node subprocess and restarts with a 5s backoff on unexpected exit."""
+        proc.wait()
+        if not self._stopping and self.node_process == proc:
+            logging.error(
+                f"WhatsApp Node process (port {self.port}) crashed with return code {proc.returncode}. Restarting in 5s...")
+            time.sleep(5)
+            if not self._stopping:
+                self.restart()
 
     def _parse_message_line(self, line_str: str):
         """Parses [MSG_RECEIVED_JSON], [MSG_REVOKED_JSON], or legacy [MSG_RECEIVED] output and invokes callbacks."""

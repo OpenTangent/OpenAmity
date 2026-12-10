@@ -26,5 +26,13 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "unread",
+    "recent_chat",
+    "send",
+    "mark_read"
+  ],
+  "directory_summary": "recent, voice, location, contact, polls, react, reset"
 }

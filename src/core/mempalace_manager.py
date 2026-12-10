@@ -145,6 +145,7 @@ class MemPalaceManager:
         self._cache_lock = threading.RLock()
         self._mirrors_cache = None
         self._short_term_cache = None
+        self._logical_count_cache = None
         self._corpus_revision = 1
         self._degraded = False
 
@@ -320,6 +321,102 @@ class MemPalaceManager:
         s = str(raw_id)
         m = _CHUNK_RE.match(s)
         return m.group(1) if m else s
+
+    def get_logical_drawer_count(self, col=None) -> Tuple[int, int]:
+        """Read-only cached count of (logical_drawer_count, raw_chunk_count) in ChromaDB.
+
+        Caches on (corpus_rev, raw_chunk_count) and fetches IDs only via col.get(include=[])
+        with offset-free fallback and safe fallback for minimal mocks lacking col.get().
+        """
+        if col is None:
+            col = self._get_collection(create=False)
+        if col is None:
+            return (0, 0)
+
+        raw_chunk_count = 0
+        try:
+            if hasattr(col, "count") and callable(col.count):
+                raw_chunk_count = int(col.count() or 0)
+        except Exception:
+            raw_chunk_count = 0
+
+        if raw_chunk_count <= 0:
+            return (0, 0)
+
+        try:
+            corpus_rev = self.get_corpus_revision()
+        except Exception:
+            corpus_rev = getattr(self, "_corpus_revision", 0)
+
+        cache = getattr(self, "_logical_count_cache", None)
+        if (
+            isinstance(cache, tuple)
+            and len(cache) == 3
+            and cache[0] == corpus_rev
+            and cache[1] == raw_chunk_count
+        ):
+            return (int(cache[2]), raw_chunk_count)
+
+        if not (hasattr(col, "get") and callable(col.get)):
+            return (raw_chunk_count, raw_chunk_count)
+
+        def _extract_ids(batch_obj: Any) -> Optional[List[Any]]:
+            if batch_obj is None:
+                return None
+            ids_val = None
+            if hasattr(batch_obj, "get") and callable(batch_obj.get):
+                try:
+                    ids_val = batch_obj.get("ids")
+                except Exception:
+                    ids_val = None
+            if ids_val is None and hasattr(batch_obj, "ids"):
+                ids_val = getattr(batch_obj, "ids", None)
+            if isinstance(ids_val, (list, tuple, set)):
+                return list(ids_val)
+            return None
+
+        all_ids: List[Any] = []
+        batch_size = 500
+        current_offset = 0
+        supports_offset = True
+        try:
+            while True:
+                kwargs: Dict[str, Any] = {"include": [], "limit": batch_size}
+                if supports_offset and current_offset > 0:
+                    kwargs["offset"] = current_offset
+                try:
+                    batch = col.get(**kwargs)
+                except TypeError as te:
+                    if "offset" in str(te) or "limit" in str(te):
+                        supports_offset = False
+                        batch = col.get(include=[])
+                        ids = _extract_ids(batch)
+                        if ids is None:
+                            return (raw_chunk_count, raw_chunk_count)
+                        all_ids = ids
+                        break
+                    raise
+                b_ids = _extract_ids(batch)
+                if b_ids is None:
+                    return (raw_chunk_count, raw_chunk_count)
+                if not b_ids:
+                    break
+                all_ids.extend(b_ids)
+                if not supports_offset or len(b_ids) < batch_size:
+                    break
+                current_offset += len(b_ids)
+                if current_offset >= raw_chunk_count:
+                    break
+        except Exception:
+            return (raw_chunk_count, raw_chunk_count)
+
+        if not all_ids:
+            return (raw_chunk_count, raw_chunk_count)
+
+        canonical_ids = {cid for cid in (self._canonical_id(pid) for pid in all_ids) if cid}
+        logical_count = len(canonical_ids)
+        self._logical_count_cache = (corpus_rev, raw_chunk_count, logical_count)
+        return (logical_count, raw_chunk_count)
 
     def _init_fts_index(self):
         try:
@@ -910,10 +1007,18 @@ class MemPalaceManager:
         memories = self._load_short_term_memories()
         num_items = len(memories)
         num_words = sum(len(m.get('content', '').split()) for m in memories)
+        num_drawers = 0
         try:
-            num_drawers = self.stack.status().get('total_drawers', 0) if self.stack else 0
+            col = self._get_collection(create=False)
+            if col is not None:
+                num_drawers, _ = self.get_logical_drawer_count(col)
+            elif self.stack:
+                num_drawers = self.stack.status().get('total_drawers', 0)
         except Exception:
-            num_drawers = 0
+            try:
+                num_drawers = self.stack.status().get('total_drawers', 0) if self.stack else 0
+            except Exception:
+                num_drawers = 0
         base_context += f"\n\n[Memory Status: Short-Term ({num_items} items / {num_words} words), Palace ({num_drawers} drawers)]"
 
         st_limit = self._get_budget("short_term_max_chars", 2400)
@@ -1054,7 +1159,69 @@ class MemPalaceManager:
                             w_m = _SCW.get(m_sphere, 0.85)
                             matched_perspective_labels.append(f"perspective:{m_name} (S{m_sphere}, w={w_m:.2f})")
 
-            if not goals and not perspective_injections:
+            # Step 9: Load active Aporetic Inquiry setpoints (bounded weight <= 0.30, top 2 in low-token-mode)
+            inquiry_drawer_weights: Dict[str, float] = {}
+            inquiry_labels: List[str] = []
+            try:
+                inq_enabled = True
+                inq_weight_cap = 0.30
+                inq_max_active = 6
+                is_ltm_inq = False
+                if getattr(self, "agent_id", None):
+                    from core.settings_manager import SettingsManager
+                    sm_inq = SettingsManager(agent_id=self.agent_id)
+                    inq_enabled = bool(sm_inq.get("core.inquiry.enabled", True))
+                    is_ltm_inq = bool(sm_inq.get("core.low-token-mode", False))
+                    try:
+                        raw_cap = sm_inq.get("core.inquiry.setpoint_weight_cap", 0.30)
+                        inq_weight_cap = max(0.05, min(0.30, float(0.30 if raw_cap is None else raw_cap)))
+                    except (TypeError, ValueError):
+                        inq_weight_cap = 0.30
+                    try:
+                        raw_max = sm_inq.get("core.inquiry.max_active", 6)
+                        inq_max_active = max(1, int(6 if raw_max is None else raw_max))
+                    except (TypeError, ValueError):
+                        inq_max_active = 6
+
+                if inq_enabled:
+                    inq_base_dir = os.path.dirname(self.palace_path)
+                    inq_json = os.path.join(inq_base_dir, "inquiries.json")
+                    inq_db = os.path.join(inq_base_dir, "inquiries.db")
+                    if os.path.exists(inq_json) or os.path.exists(inq_db):
+                        from core.inquiry_ledger import InquiryLedgerManager
+                        from core.morphological_layer import SPHERE_COUPLING_WEIGHTS as _INQ_SCW
+                        ledger = InquiryLedgerManager(
+                            agent_id=getattr(self, "agent_id", None),
+                            data_dir=inq_base_dir,
+                        )
+                        cap_n = 2 if is_ltm_inq else inq_max_active
+                        active_inqs = ledger.get_active_anchors(limit=max(cap_n, inq_max_active))
+                        synced_map: Dict[str, List[str]] = {}
+                        for inq in active_inqs:
+                            if len(synced_map) >= cap_n:
+                                break
+                            drawers = [
+                                self.morpho_layer._canonical_id(d)
+                                for d in (inq.get("linked_drawers") or [])
+                                if str(d or "").strip()
+                            ]
+                            drawers = [d for d in dict.fromkeys(drawers) if d]
+                            if not drawers:
+                                continue
+                            inq_sphere = max(1, min(10, int(inq.get("sphere_level", 1) or 1)))
+                            inq_w = round(min(float(_INQ_SCW.get(inq_sphere, 0.30)), inq_weight_cap), 4)
+                            g_key = f"inquiry:{inq['id']}"
+                            synced_map[g_key] = drawers
+                            inquiry_labels.append(f"{g_key} (S{inq_sphere}, w={inq_w:.2f})")
+                            for cid in drawers:
+                                if cid not in inquiry_drawer_weights or inq_w > inquiry_drawer_weights[cid]:
+                                    inquiry_drawer_weights[cid] = inq_w
+                        if hasattr(self.morpho_layer, "sync_inquiry_setpoints"):
+                            self.morpho_layer.sync_inquiry_setpoints(synced_map)
+            except Exception as inq_sp_err:
+                logging.debug(f"Inquiry setpoint coupling skipped softly: {inq_sp_err}")
+
+            if not goals and not perspective_injections and not inquiry_drawer_weights:
                 return ""
 
             col = self._get_collection(create=False)
@@ -1211,6 +1378,9 @@ class MemPalaceManager:
                         drawer_spheres[cid] = goal_sphere
                 all_target_drawers.extend(target_drawers)
 
+            for inq_did in inquiry_drawer_weights:
+                all_target_drawers.append(inq_did)
+
             all_target_drawers = list(dict.fromkeys(all_target_drawers))
             if not all_target_drawers and not perspective_injections:
                 return ""
@@ -1220,6 +1390,11 @@ class MemPalaceManager:
                 did: SPHERE_COUPLING_WEIGHTS.get(lvl, 1.0)
                 for did, lvl in drawer_spheres.items()
             }
+            for inq_did, inq_w in inquiry_drawer_weights.items():
+                if inq_did not in sphere_weights:
+                    sphere_weights[inq_did] = inq_w
+                else:
+                    sphere_weights[inq_did] = max(sphere_weights[inq_did], inq_w)
 
             if "min_potential" in self._morpho_settings and self._morpho_settings.get("min_potential") is not None:
                 min_potential = _safe_float(self._morpho_settings.get("min_potential"), 0.25, 0.0, 1.0)
@@ -1309,7 +1484,7 @@ class MemPalaceManager:
             active_setpoints = [
                 f"{g_key} (S{g_sphere}, w={SPHERE_COUPLING_WEIGHTS.get(g_sphere, 1.0):.2f})"
                 for g_key, _g_text, g_sphere in goals
-            ] + matched_perspective_labels
+            ] + matched_perspective_labels + inquiry_labels
             self._last_prospective_trace = {
                 "active_setpoints": active_setpoints[:12],
                 "min_potential": round(float(min_potential), 4),
@@ -2436,18 +2611,171 @@ class MemPalaceManager:
             mirrors[perspective] = updated
             self._save_mirrors(mirrors)
             self._increment_corpus_revision()
-            return {"success": True, "perspective": perspective, "revision": now_str, "entry": updated}
+            result_payload: Dict[str, Any] = {
+                "success": True,
+                "perspective": perspective,
+                "revision": now_str,
+                "entry": updated,
+            }
+
+            # Optional advisory overconfidence check for `inferred` Mirrors (NEVER hard-clamps confidence!)
+            if final_prov.strip().lower() == "inferred":
+                pred_file = os.path.join(self.palace_path, "predictions.json")
+                if os.path.isfile(pred_file):
+                    try:
+                        from core.active_inference import PredictionLedger
+                        ledger = PredictionLedger(
+                            palace_path=self.palace_path,
+                            agent_id=self.agent_id,
+                            settings_manager=getattr(self, "settings_manager", None),
+                        )
+                        if ledger.enabled:
+                            adv = ledger.inferred_overconfidence_guard(sphere_level=final_sphere)
+                            if isinstance(adv, dict) and adv.get("triggered"):
+                                result_payload["calibration_advisory"] = adv.get("advisory_message", "")
+                                result_payload["overconfidence_warning"] = adv
+                    except Exception as _ai_err:
+                        logging.debug(f"update_mirror active inference advisory skipped: {_ai_err}")
+
+            return result_payload
+
+    def _collect_active_outer_sphere_hints(self) -> Dict[str, Any]:
+        """Read-only, fail-soft lookup of active outer-sphere (S5..S10) Trajectory & Inquiry hints."""
+        spheres: set = set()
+        perspectives: set = set()
+        texts: List[str] = []
+        drawer_ids: set = set()
+
+        try:
+            from config import paths
+            base_dir = paths.get_base_dir_for(self.agent_id)
+        except Exception:
+            base_dir = ""
+
+        if base_dir:
+            # 1. Active Trajectory goals (stored under legacy 'aspirations' key)
+            traj_path = os.path.join(base_dir, "trajectory.json")
+            if os.path.isfile(traj_path):
+                try:
+                    with open(traj_path, "r", encoding="utf-8") as fh:
+                        tdata = json.load(fh)
+                    if isinstance(tdata, dict):
+                        asps = tdata.get("aspirations")
+                        if isinstance(asps, dict):
+                            for tier in ("short_term", "medium_term", "long_term"):
+                                for g in asps.get(tier, []) or []:
+                                    if not isinstance(g, dict):
+                                        continue
+                                    st = str(g.get("status") or "active").strip().lower()
+                                    if st in ("completed", "archived", "cancelled", "canceled"):
+                                        continue
+                                    try:
+                                        sp = int(g.get("sphere_level", 1) or 1)
+                                    except (TypeError, ValueError):
+                                        sp = 1
+                                    if sp >= 5:
+                                        spheres.add(sp)
+                                    desc = str(g.get("description") or "").strip().lower()
+                                    why = str(g.get("why") or "").strip().lower()
+                                    if desc:
+                                        texts.append(desc)
+                                    if why:
+                                        texts.append(why)
+                except Exception:
+                    pass
+
+            # 2. Active Step 9 InquiryLedger items
+            inq_path = os.path.join(base_dir, "inquiries.json")
+            if os.path.isfile(inq_path):
+                try:
+                    with open(inq_path, "r", encoding="utf-8") as fh:
+                        idata = json.load(fh)
+                    if isinstance(idata, dict) and isinstance(idata.get("inquiries"), list):
+                        for inq in idata["inquiries"]:
+                            if not isinstance(inq, dict):
+                                continue
+                            st = str(inq.get("status") or "").strip().lower()
+                            if st not in ("active", "deepened"):
+                                continue
+                            try:
+                                sp = int(inq.get("sphere_level", 1) or 1)
+                            except (TypeError, ValueError):
+                                sp = 1
+                            if sp >= 5:
+                                spheres.add(sp)
+                            q = str(inq.get("question") or "").strip().lower()
+                            if q:
+                                texts.append(q)
+                            for did in inq.get("linked_drawers") or []:
+                                s_did = str(did or "").strip()
+                                if s_did:
+                                    drawer_ids.add(s_did)
+                            eth = inq.get("ethical_case")
+                            if isinstance(eth, dict):
+                                for cs in eth.get("competing_spheres") or []:
+                                    if isinstance(cs, dict):
+                                        try:
+                                            csp = int(cs.get("sphere", 1) or 1)
+                                        except (TypeError, ValueError):
+                                            csp = 1
+                                        if csp >= 5:
+                                            spheres.add(csp)
+                except Exception:
+                    pass
+
+        return {
+            "spheres": spheres,
+            "perspectives": perspectives,
+            "texts": texts,
+            "drawer_ids": drawer_ids,
+        }
+
+    @staticmethod
+    def _normalize_outer_hints(raw_hints: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not isinstance(raw_hints, dict):
+            return {"spheres": set(), "perspectives": set(), "texts": [], "drawer_ids": set()}
+        spheres: set = set()
+        for raw_sp in (raw_hints.get("spheres") or raw_hints.get("sphere_levels") or ()):
+            try:
+                sp = int(raw_sp)
+                if sp >= 5:
+                    spheres.add(sp)
+            except (TypeError, ValueError):
+                pass
+        perspectives = {
+            str(p).strip().lower()
+            for p in (raw_hints.get("perspectives") or ())
+            if str(p or "").strip()
+        }
+        texts = [
+            str(t).strip().lower()
+            for t in (raw_hints.get("texts") or raw_hints.get("keywords") or ())
+            if str(t or "").strip()
+        ]
+        drawer_ids = {
+            str(d).strip()
+            for d in (raw_hints.get("drawer_ids") or raw_hints.get("linked_drawers") or ())
+            if str(d or "").strip()
+        }
+        return {
+            "spheres": spheres,
+            "perspectives": perspectives,
+            "texts": texts,
+            "drawer_ids": drawer_ids,
+        }
 
     def _format_mirrors(
         self,
         mirrors: Dict[str, Any],
         max_chars: Optional[int] = None,
         limit: Optional[int] = 24,
+        active_outer_hints: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Formats mirrors ordered deterministically by concentric sphere priority:
         (sphere_level ASC, timestamp DESC, perspective_name ASC).
-        Enforces strict character budget clamping while protecting S1:Self through S3:Household.
+        Enforces strict character budget clamping while protecting S1:Self through S3:Household,
+        and reserves a bounded rotating S5..S10 Outer-Sphere Contemplative Slot when budget >= 1600.
         """
         if not mirrors:
             return ""
@@ -2475,28 +2803,19 @@ class MemPalaceManager:
                 return val
             return val[: max_len - 3] + "..."
 
-        items = [
+        all_items = [
             (name, self._normalize_mirror_entry(name, data))
             for name, data in mirrors.items()
         ]
         # Multi-pass stable sort:
         # 3. Perspective name ASC
-        items.sort(key=lambda item: item[0])
+        all_items.sort(key=lambda item: item[0])
         # 2. Timestamp DESC (most recent first within each sphere)
-        items.sort(key=lambda item: _extract_ts(item[1]), reverse=True)
+        all_items.sort(key=lambda item: _extract_ts(item[1]), reverse=True)
         # 1. sphere_level ASC
-        items.sort(key=lambda item: int(item[1].get("sphere_level", 2)))
+        all_items.sort(key=lambda item: int(item[1].get("sphere_level", 2)))
 
-        if limit is not None and limit > 0:
-            items = items[:limit]
-
-        header_title = "--- Core Self Perception & Theory of Mind ---"
-        out_blocks: List[str] = [header_title]
-        current_len = len(header_title)
-        tensions: List[str] = []
-
-        built: List[Dict[str, Any]] = []
-        for name, entry in items:
+        def _build_record(idx: int, name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
             sphere = int(entry.get("sphere_level", 2))
             sphere_label = SPHERE_LABELS.get(sphere, f"S{sphere}")
             etype = entry.get("entity_type", "human")
@@ -2562,54 +2881,138 @@ class MemPalaceManager:
                 compact_lines.append(f"  Open Curiosity: {_clamp_field(open_cur, 180)}")
             compact_lines.append(f"  Provenance: {prov} | Confidence: {conf:.2f}")
 
-            built.append({
+            return {
+                "idx": idx,
+                "name": name,
                 "sphere": sphere,
                 "header": header,
+                "evidence_refs": [str(r) for r in (ev_refs or [])],
                 "full_block": "\n".join(block_lines),
                 "compact_block": "\n".join(compact_lines),
                 "tensions": entry_tensions,
-            })
+            }
 
-        for idx, rec in enumerate(built):
-            sphere = rec["sphere"]
+        all_built = [_build_record(idx, name, entry) for idx, (name, entry) in enumerate(all_items)]
+        built = all_built[:limit] if (limit is not None and limit > 0) else list(all_built)
+
+        # Step 11: Protected Outer-Sphere Contemplative Slot (S5..S10) when budget >= 1600
+        outer_selected: Optional[Dict[str, Any]] = None
+        outer_rendered = ""
+        outer_reserved_len = 0
+        outer_candidates = [rec for rec in all_built if rec["sphere"] >= 5]
+
+        if budget >= 1600 and outer_candidates:
+            outer_budget = min(600, int(budget * 0.14))
+            raw_hints = (
+                active_outer_hints
+                if active_outer_hints is not None
+                else self._collect_active_outer_sphere_hints()
+            )
+            hints = self._normalize_outer_hints(raw_hints)
+            hint_spheres = hints["spheres"]
+            hint_perspectives = hints["perspectives"]
+            hint_texts = hints["texts"]
+            hint_drawers = hints["drawer_ids"]
+
+            scored: List[Tuple[Dict[str, Any], int]] = []
+            for rec in outer_candidates:
+                name_low = rec["name"].lower()
+                direct_match = (
+                    (name_low in hint_perspectives)
+                    or (len(name_low) >= 3 and any(name_low in txt for txt in hint_texts))
+                    or any(ev in hint_drawers for ev in rec["evidence_refs"])
+                )
+                sphere_match = rec["sphere"] in hint_spheres
+                score = (2 if direct_match else 0) + (1 if sphere_match else 0)
+                scored.append((rec, score))
+
+            best_score = max(sc for _, sc in scored)
+            if best_score > 0:
+                pool = [rec for rec, sc in scored if sc == best_score]
+            else:
+                pool = outer_candidates
+
+            try:
+                rev = int(self.get_corpus_revision() or 0)
+            except Exception:
+                rev = 0
+            outer_selected = pool[rev % len(pool)]
+
+            outer_rendered = outer_selected["compact_block"]
+            if len(outer_rendered) > outer_budget:
+                suffix = "\n  ...[clamped]"
+                avail = max(len(outer_selected["header"]), outer_budget - len(suffix))
+                outer_rendered = outer_rendered[:avail].rstrip() + suffix
+                if len(outer_rendered) > outer_budget:
+                    outer_rendered = outer_rendered[:outer_budget]
+            outer_reserved_len = len(outer_rendered) + 2
+
+        effective_budget = max(0, budget - outer_reserved_len)
+        header_title = "--- Core Self Perception & Theory of Mind ---"
+        out_blocks: List[str] = [header_title]
+        current_len = len(header_title)
+        tensions: List[str] = []
+
+        # 1. Render ALL S1..S3 entries first using effective_budget (preserving compact_block fallback)
+        inner_recs = [rec for rec in built if rec["sphere"] <= 3]
+        for idx, rec in enumerate(inner_recs):
             header = rec["header"]
             full_block = rec["full_block"]
             compact_block = rec["compact_block"]
 
-            if sphere <= 3:
-                remaining_inner = [b for b in built[idx + 1:] if b["sphere"] <= 3]
-                remaining_inner_compact_needed = sum(len(b["compact_block"]) + 2 for b in remaining_inner)
-                use_compact = (
-                    (current_len + len(full_block) + 2 > budget)
-                    or (
-                        budget >= 1200
-                        and len(remaining_inner) > 0
-                        and (
-                            (len(full_block) + 2) > int(budget * 0.45)
-                            or (current_len + len(full_block) + 2 + remaining_inner_compact_needed > budget)
-                        )
+            remaining_inner = inner_recs[idx + 1:]
+            remaining_inner_compact_needed = sum(len(b["compact_block"]) + 2 for b in remaining_inner)
+            use_compact = (
+                (current_len + len(full_block) + 2 > effective_budget)
+                or (
+                    effective_budget >= 1200
+                    and len(remaining_inner) > 0
+                    and (
+                        (len(full_block) + 2) > int(effective_budget * 0.45)
+                        or (current_len + len(full_block) + 2 + remaining_inner_compact_needed > effective_budget)
                     )
                 )
-                chosen = compact_block if use_compact else full_block
-                add_len = len(chosen) + 2
-                if current_len + add_len <= budget:
-                    out_blocks.append(chosen)
-                    current_len += add_len
-                    tensions.extend(rec["tensions"])
-                else:
-                    avail = budget - current_len - 2 - len("\n  ...[clamped]")
-                    if avail > len(header) + 10:
-                        out_blocks.append(chosen[:avail] + "\n  ...[clamped]")
-                        current_len = len("\n\n".join(out_blocks))
-                        tensions.extend(rec["tensions"])
-                    break
-            else:
-                add_len = len(full_block) + 2
-                if current_len + add_len > budget:
-                    break
-                out_blocks.append(full_block)
+            )
+            chosen = compact_block if use_compact else full_block
+            add_len = len(chosen) + 2
+            if current_len + add_len <= effective_budget:
+                out_blocks.append(chosen)
                 current_len += add_len
                 tensions.extend(rec["tensions"])
+            else:
+                avail = effective_budget - current_len - 2 - len("\n  ...[clamped]")
+                if avail > len(header) + 10:
+                    out_blocks.append(chosen[:avail] + "\n  ...[clamped]")
+                    current_len = len("\n\n".join(out_blocks))
+                    tensions.extend(rec["tensions"])
+                break
+
+        # 2. Collect S4..S10 entries (preserving concentric ordering & avoiding outer_selected duplication)
+        outer_blocks_to_emit: List[Tuple[int, int, str]] = []
+        selected_outer_name = outer_selected["name"] if outer_selected is not None else None
+        if outer_selected is not None and outer_rendered:
+            outer_blocks_to_emit.append(
+                (outer_selected["sphere"], outer_selected["idx"], outer_rendered)
+            )
+            tensions.extend(outer_selected["tensions"])
+
+        for rec in built:
+            if rec["sphere"] <= 3:
+                continue
+            if selected_outer_name is not None and rec["name"] == selected_outer_name:
+                continue
+            full_block = rec["full_block"]
+            add_len = len(full_block) + 2
+            if current_len + add_len > effective_budget:
+                break
+            outer_blocks_to_emit.append((rec["sphere"], rec["idx"], full_block))
+            current_len += add_len
+            tensions.extend(rec["tensions"])
+
+        outer_blocks_to_emit.sort(key=lambda item: (item[0], item[1]))
+        for _, _, blk in outer_blocks_to_emit:
+            out_blocks.append(blk)
+        current_len = len("\n\n".join(out_blocks))
 
         if tensions:
             tension_lines = [
@@ -2624,20 +3027,40 @@ class MemPalaceManager:
         return result[:budget]
 
     @memory_state_operation
-    def get_mirrors_context(self, max_chars: Optional[int] = None, limit: Optional[int] = 24) -> str:
+    def get_mirrors_context(
+        self,
+        max_chars: Optional[int] = None,
+        limit: Optional[int] = 24,
+        active_outer_hints: Optional[Dict[str, Any]] = None,
+    ) -> str:
         """Retrieves concentric-sphere-ordered mirrors context clamped to budget."""
         mirrors = self._load_mirrors()
         if not mirrors:
             return ""
-        return self._format_mirrors(mirrors, max_chars=max_chars, limit=limit)
+        return self._format_mirrors(
+            mirrors,
+            max_chars=max_chars,
+            limit=limit,
+            active_outer_hints=active_outer_hints,
+        )
 
     @memory_state_operation
-    def get_self_perception(self, limit: int = 24, max_chars: Optional[int] = None) -> str:
+    def get_self_perception(
+        self,
+        limit: int = 24,
+        max_chars: Optional[int] = None,
+        active_outer_hints: Optional[Dict[str, Any]] = None,
+    ) -> str:
         """Retrieves core self-perception entries to inject during wake up or bearings."""
         mirrors = self._load_mirrors()
         if not mirrors:
             return ""
-        return self._format_mirrors(mirrors, max_chars=max_chars, limit=limit)
+        return self._format_mirrors(
+            mirrors,
+            max_chars=max_chars,
+            limit=limit,
+            active_outer_hints=active_outer_hints,
+        )
 
     @memory_state_operation
     def get_top_open_curiosity(self, max_sphere: int = 4) -> Optional[Dict[str, Any]]:
@@ -4211,7 +4634,8 @@ class MemPalaceManager:
         fts_idx = getattr(self, "fts_index", None)
         fts_avail = bool(fts_idx is not None and getattr(fts_idx, "available", False))
         fts_count = 0
-        chroma_count = 0
+        logical_count = 0
+        chunk_count = 0
         if fts_avail:
             try:
                 fts_count = int(fts_idx.count() or 0)
@@ -4219,14 +4643,15 @@ class MemPalaceManager:
                 fts_count = 0
         try:
             col = self._get_collection(create=False)
-            if col is not None and hasattr(col, "count") and callable(col.count):
-                chroma_count = int(col.count() or 0)
+            if col is not None:
+                logical_count, chunk_count = self.get_logical_drawer_count(col)
         except Exception:
-            chroma_count = 0
+            logical_count, chunk_count = 0, 0
         return {
             "fts_available": fts_avail,
             "fts_count": fts_count,
-            "chroma_count": chroma_count,
+            "chroma_count": logical_count,
+            "chroma_chunk_count": chunk_count,
         }
 
     def get_last_perception_diagnostics(self) -> Dict[str, Any]:

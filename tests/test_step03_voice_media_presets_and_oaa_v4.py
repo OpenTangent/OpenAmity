@@ -22,9 +22,9 @@ import zipfile
 from unittest.mock import MagicMock, patch
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from PIL import Image
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from config import paths
 from config.presets import AGENT_PRESETS, AgentPresetRegistry, get_preset, list_presets

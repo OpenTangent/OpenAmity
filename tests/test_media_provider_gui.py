@@ -4,21 +4,10 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from gui.settings_panel import SettingsPanelWidget, MediaAccordionCard
 from core.settings_manager import SettingsManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if not app:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 def test_media_accordion_card_structure_and_behavior(qapp):
@@ -44,8 +33,8 @@ def test_media_accordion_card_structure_and_behavior(qapp):
     card.deleteLater()
 
 
-def test_media_provider_initial_state_in_settings_panel(qapp):
-    panel = SettingsPanelWidget()
+def test_media_provider_initial_state_in_settings_panel(settings_panel):
+    panel = settings_panel
     assert hasattr(panel, "media_cards")
     assert len(panel.media_cards) == 2
     assert "openrouter" in panel.media_cards
@@ -60,11 +49,9 @@ def test_media_provider_initial_state_in_settings_panel(qapp):
     assert panel.media_cards["openrouter"].is_expanded is False
     assert panel.media_cards["gemini"].is_expanded is False
 
-    panel.deleteLater()
 
-
-def test_media_provider_accordion_zero_or_one_selection(qapp):
-    panel = SettingsPanelWidget()
+def test_media_provider_accordion_zero_or_one_selection(settings_panel):
+    panel = settings_panel
 
     # Click Gemini card to select
     panel.media_cards["gemini"].clicked.emit()
@@ -96,15 +83,13 @@ def test_media_provider_accordion_zero_or_one_selection(qapp):
     assert panel.media_cards["gemini"].is_expanded is False
     assert panel.media_cards["openrouter"].is_expanded is False
 
-    panel.deleteLater()
 
-
-def test_media_provider_api_key_autofill(qapp, tmp_path, monkeypatch):
+def test_media_provider_api_key_autofill(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_media_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
 
     # Typing into Cognitive Provider Gemini key auto-fills Media Provider and Agent Voice Gemini keys
     panel.ui_gemini_api_key.setText("AIzaSy-TestKey123")
@@ -119,11 +104,9 @@ def test_media_provider_api_key_autofill(qapp, tmp_path, monkeypatch):
     panel.ui_media_gemini_api_key.setText("AIzaSy-CustomMediaKey")
     assert panel.ui_media_gemini_api_key.text() == "AIzaSy-CustomMediaKey"
 
-    panel.deleteLater()
 
-
-def test_media_provider_step_transition_autofill(qapp):
-    panel = SettingsPanelWidget()
+def test_media_provider_step_transition_autofill(settings_panel):
+    panel = settings_panel
     panel.ui_gemini_api_key.setText("AIzaSy-StepKey1")
     panel.ui_openrouter_api_key.setText("sk-or-StepKey2")
 
@@ -140,11 +123,9 @@ def test_media_provider_step_transition_autofill(qapp):
     assert panel.ui_media_gemini_api_key.text() == "AIzaSy-StepKey1"
     assert panel.ui_media_openrouter_api_key.text() == "sk-or-StepKey2"
 
-    panel.deleteLater()
 
-
-def test_cognitive_provider_panel_order_and_voice_autofill(qapp, tmp_path, monkeypatch):
-    panel = SettingsPanelWidget()
+def test_cognitive_provider_panel_order_and_voice_autofill(settings_panel, tmp_path, monkeypatch):
+    panel = settings_panel
 
     # Verify panel order:
     # 0: Agent Presets
@@ -192,10 +173,8 @@ def test_cognitive_provider_panel_order_and_voice_autofill(qapp, tmp_path, monke
     assert panel.ui_media_gemini_api_key.text() == "env-gemini-key-999"
     assert panel.ui_media_openrouter_api_key.text() == "env-openrouter-key-888"
 
-    panel.deleteLater()
 
-
-def test_media_provider_load_and_save_settings(qapp, tmp_path, monkeypatch):
+def test_media_provider_load_and_save_settings(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_media_save_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
@@ -206,7 +185,7 @@ def test_media_provider_load_and_save_settings(qapp, tmp_path, monkeypatch):
     sm.set_env("GEMINI_IMAGE_API_KEY", "test-gemini-image-key")
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(settings_manager=sm)
 
     # Gemini card should be expanded
@@ -225,16 +204,14 @@ def test_media_provider_load_and_save_settings(qapp, tmp_path, monkeypatch):
     assert sm.get("core.media.image-provider") == "openrouter"
     assert sm.get_env("OPENROUTER_IMAGE_API_KEY") == "test-openrouter-image-key"
 
-    panel.deleteLater()
 
-
-def test_openrouter_image_models_fetching_mocked(qapp, tmp_path, monkeypatch):
+def test_openrouter_image_models_fetching_mocked(qapp, settings_panel, tmp_path, monkeypatch):
     cache_file = str(tmp_path / "openrouter_image_models.json")
     default_file = str(tmp_path / "default_openrouter_image_models.json")
     monkeypatch.setattr("config.paths.get_openrouter_image_models_cache_file", lambda: cache_file)
     monkeypatch.setattr("config.paths.get_default_openrouter_image_models_file", lambda: default_file)
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     fake_models = [
         "bytedance-seed/seedream-4.5",
         "black-forest-labs/flux-1.1-pro",
@@ -248,11 +225,10 @@ def test_openrouter_image_models_fetching_mocked(qapp, tmp_path, monkeypatch):
 
     assert "Fetched 3 image models" in panel.ui_media_openrouter_fetch_status.text()
     assert panel.ui_media_openrouter_fetch_btn.isEnabled() is True
-    panel.deleteLater()
 
 
-def test_wizard_mode_with_seven_steps(qapp):
-    panel = SettingsPanelWidget()
+def test_wizard_mode_with_seven_steps(settings_panel):
+    panel = settings_panel
     panel.show()
     panel.set_wizard_mode(True)
 
@@ -276,7 +252,6 @@ def test_wizard_mode_with_seven_steps(qapp):
     panel.wizard_finished.connect(wizard_finished_mock)
     panel.on_save_clicked()
     assert wizard_finished_mock.called is True
-    panel.deleteLater()
 
 
 def test_ensure_openrouter_image_models_cache_seeding(tmp_path, monkeypatch):
@@ -313,8 +288,8 @@ def test_load_cached_openrouter_image_models_auto_seeds_cache(tmp_path, monkeypa
     assert os.path.exists(cache_file)
 
 
-def test_media_provider_autofill_from_tts_key(qapp):
-    panel = SettingsPanelWidget()
+def test_media_provider_autofill_from_tts_key(settings_panel):
+    panel = settings_panel
 
     # Clear keys first
     panel.ui_gemini_api_key.clear()
@@ -329,10 +304,8 @@ def test_media_provider_autofill_from_tts_key(qapp):
     panel.set_section(5)
     assert panel.ui_media_gemini_api_key.text() == "AIzaSy-VoiceTTSKey"
 
-    panel.deleteLater()
 
-
-def test_media_provider_load_settings_fallback_to_tts_key(qapp, tmp_path, monkeypatch):
+def test_media_provider_load_settings_fallback_to_tts_key(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_media_tts_fallback_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
@@ -342,9 +315,8 @@ def test_media_provider_load_settings_fallback_to_tts_key(qapp, tmp_path, monkey
     sm.set_env("GEMINI_TTS_API_KEY", "test-gemini-tts-fallback-key")
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(settings_manager=sm)
 
     assert panel.ui_media_gemini_api_key.text() == "test-gemini-tts-fallback-key"
-    panel.deleteLater()
 

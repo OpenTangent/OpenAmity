@@ -28,5 +28,12 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "sleep",
+    "contemplate",
+    "read_manual"
+  ],
+  "directory_summary": "info, settings, IP, .oaa backups, voice, API keys/docs"
 }

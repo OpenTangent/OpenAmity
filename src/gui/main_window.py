@@ -780,6 +780,12 @@ class MainWindow(QMainWindow):
         if self._shutting_down:
             if hasattr(self, 'chatroom_sidebar') and self.chatroom_sidebar:
                 self.chatroom_sidebar.close()
+            if getattr(self, 'qt_logger', None) is not None:
+                logging.getLogger().removeHandler(self.qt_logger)
+            if getattr(self, 'stdout_logger', None) is not None and sys.stdout is self.stdout_logger:
+                sys.stdout = self.stdout_logger.stream
+            if getattr(self, 'stderr_logger', None) is not None and sys.stderr is self.stderr_logger:
+                sys.stderr = self.stderr_logger.stream
             event.accept()
             return
 

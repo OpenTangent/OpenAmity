@@ -1,10 +1,12 @@
 import logging
+import math
 import re
 import threading
 import json
 import time
+import weakref
 from datetime import datetime, timezone
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, List, Mapping
 from .events import Signal
 
 try:
@@ -59,8 +61,12 @@ def with_agent_context(func):
 
 
 class AmityOrchestrator:
+    _live_instances: "weakref.WeakSet[AmityOrchestrator]" = weakref.WeakSet()
+
     def __init__(self, agent_id=None):
         self.agent_id = agent_id
+        self._shutdown_event = threading.Event()
+        AmityOrchestrator._live_instances.add(self)
         from core.logger_config import agent_id_var
         agent_id_var.set(self.agent_id)
 
@@ -100,6 +106,11 @@ class AmityOrchestrator:
             settings_manager=self.settings_manager,
             engram_manager=self.engram_manager,
         )
+        raw_fault_thresh = self.settings_manager.get("core.forge.fault_quarantine_threshold", 3)
+        try:
+            fault_thresh = max(1, int(raw_fault_thresh or 3))
+        except (TypeError, ValueError):
+            fault_thresh = 3
         self.organ_host = CognitiveOrganHost(
             agent_id=self.agent_id or "default",
             engram_manager=self.engram_manager,
@@ -107,6 +118,7 @@ class AmityOrchestrator:
             orchestrator=self,
             telemetry_store=self.telemetry_store,
             on_system_notification=self._enqueue_system_notification,
+            fault_threshold=fault_thresh,
         )
 
         # State
@@ -115,6 +127,7 @@ class AmityOrchestrator:
         self.is_busy = False
         self.is_thinking = False
         self._pending_settings_reload = False
+        self._pending_engram_reload = False
         self._is_sleep_cycle = False
         self._sleep_cycle_error = False
         self._sleep_phase = None
@@ -123,6 +136,8 @@ class AmityOrchestrator:
         self._sleep_coordinator = None
         self._in_flight_prompt = None
         self._last_prospective_context = None
+        self._pending_prospective_refresh = None
+        self._active_turn_priming = None
 
         from core.session_cache import load_session_cache, normalize_sleep_latch
         self._session_cache_data = load_session_cache(self.agent_id) if not self.is_paused else None
@@ -167,6 +182,9 @@ class AmityOrchestrator:
         self._last_prompt_breakdown = {}
         self._active_turn_perception_context = {}
         self._post_turn_perception_updates = {}
+        self._inquiry_ledger = None
+        self._active_turn_provenance = None
+        self._last_routine_anchor_kind = None
 
         if self._session_cache_data:
             restored_sub = substrate_snapshot_from_dict(
@@ -272,6 +290,9 @@ class AmityOrchestrator:
         self.event_queue = []
         self._pending_interjections = []
         self._interjection_lock = threading.Lock()
+        self._council_lock = threading.RLock()
+        self._active_council_cancel_event = None
+        self._recent_council_dissents = []
         self._audio_interjection_in_progress = False
         self._audio_interjection_event = None
         self.active_subagents = {}
@@ -358,6 +379,8 @@ class AmityOrchestrator:
         )
 
         self.cognitive_worker.thought_received.connect(self.handle_gemini_thought)
+        if hasattr(self.cognitive_worker, 'usage_reported'):
+            self.cognitive_worker.usage_reported.connect(self.record_api_usage)
         if hasattr(self.cognitive_worker, 'tokens_consumed'):
             self.cognitive_worker.tokens_consumed.connect(self.add_fatigue)
         if hasattr(self.cognitive_worker, 'speech_received'):
@@ -660,6 +683,12 @@ class AmityOrchestrator:
             except Exception as _org_wake_err:
                 logging.warning(f"CognitiveOrganHost wake injection warning: {_org_wake_err}")
 
+        # Deterministic Active Inference expiry sweep on wake-up (fail-soft; never blocks startup)
+        try:
+            self.sweep_expired_predictions()
+        except Exception as _ai_wake_err:
+            logging.warning(f"Active Inference wake expiry sweep warning: {_ai_wake_err}")
+
         self.system_prompt, fit_stats = fit_system_prompt_with_stats(
             assembled_prompt, self.settings_manager, tools
         )
@@ -679,38 +708,63 @@ class AmityOrchestrator:
                 dropped_bytes=fit_stats.get("dropped_bytes", 0),
             )
         self._last_prospective_context = self._extract_prospective_block(self.system_prompt)
+        self._pending_prospective_refresh = None
         logging.info(f"Built system prompt: {format_prompt_footprint(self.system_prompt, tools)}")
 
-    def deliver_memory_refresh(self, context):
-        """Replace worker system memory before continuing a refresh tool round trip."""
+    def _format_prospective_refresh_delta(self, context: str) -> str:
+        """Format and bound a prospective attractor delta for dynamic turn-level injection."""
         norm_ctx = (context or "").strip()
-        cur_prompt = getattr(self, "system_prompt", "") or ""
-        if (
-            norm_ctx
-            and norm_ctx == getattr(self, "_last_prospective_context", None)
-            and norm_ctx in cur_prompt
-        ):
-            return
-        from core.prompt_context import replace_memory_context, fit_system_prompt_with_stats
-        # Rebuild other dynamic sections, then put the freshly delivered block
-        # in the authoritative system position (old history remains historical).
-        self.build_system_prompt()
-        prompt = replace_memory_context(self.system_prompt, context)
-        tools = self.cerebrum.get_all_tool_declarations()
-        prompt, fit_stats = fit_system_prompt_with_stats(prompt, self.settings_manager, tools)
-        self._last_fit_stats = dict(fit_stats)
-        ts = getattr(self, "telemetry_store", None)
-        if ts is not None and fit_stats.get("truncated", 0) > 0:
-            ts.record_truncation(
-                category="system_prompt",
-                dropped_count=1,
-                dropped_bytes=fit_stats.get("dropped_bytes", 0),
-            )
-        worker = getattr(self, "gemini_worker", None)
-        if worker is not None:
-            worker.update_system_instruction(prompt)
-        self.system_prompt = prompt
-        self._last_prospective_context = norm_ctx or self._extract_prospective_block(prompt)
+        if not norm_ctx:
+            return ""
+        max_chars = 2400
+        mp = getattr(self, "mempalace_manager", None)
+        if mp is not None and hasattr(mp, "_get_budget") and callable(mp._get_budget):
+            try:
+                raw_budget = mp._get_budget("prospective_max_chars", 2400)
+                if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget > 0:
+                    max_chars = raw_budget
+            except Exception:
+                max_chars = 2400
+        else:
+            sm = getattr(self, "settings_manager", None)
+            if sm is not None:
+                try:
+                    if bool(sm.get("core.low-token-mode", False)):
+                        max_chars = 1200
+                except Exception:
+                    pass
+        max_chars = max(100, max_chars)
+        header = "[Prospective Memory Refresh — Updated Attractors (Supersedes earlier prospective anchors)]:"
+        if norm_ctx.startswith("[Prospective Memory Refresh"):
+            formatted = norm_ctx
+        else:
+            formatted = f"{header}\n{norm_ctx}"
+        if len(formatted) > max_chars:
+            formatted = formatted[: max(0, max_chars - 3)].rstrip() + "..."
+        return formatted
+
+    def consume_pending_prospective_refresh(self) -> str:
+        """Pop and return any queued prospective attractor delta for dynamic turn injection."""
+        pending = getattr(self, "_pending_prospective_refresh", None)
+        self._pending_prospective_refresh = None
+        return pending.strip() if isinstance(pending, str) and pending.strip() else ""
+
+    def deliver_memory_refresh(self, context) -> str:
+        """Queue a KV-cache-safe turn-level prospective memory refresh delta.
+
+        Avoids mutating `system_prompt` or calling `worker.update_system_instruction()`
+        mid-session so static+dynamic system prefixes and rolling conversation history
+        prompt caches remain immutable across the waking session.
+        """
+        norm_ctx = (context or "").strip()
+        if not norm_ctx:
+            return ""
+        if norm_ctx == getattr(self, "_last_prospective_context", None):
+            return ""
+        delta = self._format_prospective_refresh_delta(norm_ctx)
+        self._pending_prospective_refresh = delta
+        self._last_prospective_context = norm_ctx
+        return delta
 
     def _teardown_worker(self):
         if self.gemini_worker:
@@ -722,6 +776,11 @@ class AmityOrchestrator:
                 if hasattr(self.gemini_worker, 'thought_received'):
                     try:
                         self.gemini_worker.thought_received.disconnect(self.handle_gemini_thought)
+                    except Exception:
+                        pass
+                if hasattr(self.gemini_worker, 'usage_reported'):
+                    try:
+                        self.gemini_worker.usage_reported.disconnect(self.record_api_usage)
                     except Exception:
                         pass
                 if hasattr(self.gemini_worker, 'tokens_consumed'):
@@ -747,6 +806,61 @@ class AmityOrchestrator:
             except Exception as e:
                 logging.debug(f"Error during worker cleanup: {e}")
             self.gemini_worker = None
+
+    def reload_engrams(self) -> bool:
+        """Per-agent Tier 2 Engram hot-reload (Pillar 2 tools + Pillar 7 Mind Organs), deferred if thinking."""
+        if getattr(self, "is_thinking", False) or (
+            getattr(self, "gemini_worker", None)
+            and getattr(self.gemini_worker, "is_processing", False)
+        ):
+            logging.info(
+                f"Agent {self.agent_id} is actively thinking. Deferring Engram reload until thought completion."
+            )
+            self._pending_engram_reload = True
+            return False
+
+        cerebrum = getattr(self, "cerebrum", None)
+        if cerebrum is not None and hasattr(cerebrum, "reload_skills"):
+            try:
+                cerebrum.reload_skills()
+            except Exception as _tool_reload_err:
+                logging.warning(f"Cerebrum reload_skills warning during Engram reload: {_tool_reload_err}")
+
+        organ_host = getattr(self, "organ_host", None)
+        if organ_host is not None and hasattr(organ_host, "reload"):
+            try:
+                organ_host.reload()
+            except Exception as _org_reload_err:
+                logging.warning(f"CognitiveOrganHost reload warning during Engram reload: {_org_reload_err}")
+
+        pulse_engine = getattr(self, "pulse_engine", None)
+        if cerebrum is not None and pulse_engine is not None and hasattr(cerebrum, "register_pulse_triggers"):
+            try:
+                cerebrum.register_pulse_triggers(pulse_engine)
+            except Exception as _pulse_reload_err:
+                logging.warning(f"Pulse trigger refresh warning during Engram reload: {_pulse_reload_err}")
+
+        if getattr(self, "mempalace_manager", None) is not None and hasattr(self, "build_system_prompt"):
+            try:
+                self.build_system_prompt()
+            except Exception as _prompt_reload_err:
+                logging.warning(f"System prompt rebuild warning during Engram reload: {_prompt_reload_err}")
+
+        worker = getattr(self, "cognitive_worker", None) or getattr(self, "gemini_worker", None)
+        if (
+            not getattr(self, "is_paused", False)
+            and worker is not None
+            and getattr(worker, "available", False)
+            and hasattr(worker, "start_session")
+            and cerebrum is not None
+        ):
+            try:
+                tools = cerebrum.get_all_tool_declarations()
+                worker.start_session(getattr(self, "system_prompt", ""), tools=tools, clear_history=False)
+            except Exception as _worker_reload_err:
+                logging.warning(f"Worker session refresh warning during Engram reload: {_worker_reload_err}")
+
+        return True
 
     def restart_worker(self):
         if self.is_thinking or (self.gemini_worker and getattr(self.gemini_worker, 'is_processing', False)):
@@ -826,9 +940,137 @@ class AmityOrchestrator:
         self.is_busy = busy
         self.on_busy_state_changed.emit(busy, speaking)
 
-    def add_fatigue(self, tokens: int):
+    def _get_usage_telemetry_lock(self):
+        lock = getattr(self, "_usage_telemetry_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._usage_telemetry_lock = lock
+        return lock
+
+    def _resolve_turn_kind_for_telemetry(self) -> str:
+        if bool(getattr(self, "_is_sleep_cycle", False)):
+            return "sleep"
+        worker = getattr(self, "cognitive_worker", None) or getattr(self, "gemini_worker", None)
+        if worker is not None and hasattr(worker, "get_turn_effort_override"):
+            try:
+                if worker.get_turn_effort_override() is not None:
+                    return "contemplate"
+            except Exception:
+                pass
+        return "user" if getattr(self, "_is_user_interaction", False) else "pulse"
+
+    def record_api_usage(self, usage, *, turn_kind: str = None) -> None:
+        """Records structured real API & prompt-cache telemetry from `worker.usage_reported`.
+
+        Writes the rich row to `telemetry_store.token_consumption` and marks the matching
+        `fatigue_delta_tokens` so the immediately following `tokens_consumed -> add_fatigue()`
+        signal does not double-record a fallback row.
+        """
+        if usage is None:
+            return
+        try:
+            if isinstance(usage, dict):
+                provider_id = str(usage.get("provider_id", "") or "")
+                model_id = str(usage.get("model_id", "") or "")
+                prompt_tokens = max(0, int(usage.get("prompt_tokens", 0) or 0))
+                cached_read_tokens = max(0, int(usage.get("cached_read_tokens", 0) or 0))
+                cache_write_tokens = max(0, int(usage.get("cache_write_tokens", 0) or 0))
+                output_tokens = max(0, int(usage.get("output_tokens", 0) or 0))
+                thoughts_tokens = max(0, int(usage.get("thoughts_tokens", 0) or 0))
+                total_api_tokens = max(0, int(usage.get("total_api_tokens", 0) or 0))
+                effective_billed_tokens = max(0, int(usage.get("effective_billed_tokens", 0) or 0))
+                fatigue_delta = max(0, int(usage.get("fatigue_delta_tokens", 0) or 0))
+            else:
+                provider_id = str(getattr(usage, "provider_id", "") or "")
+                model_id = str(getattr(usage, "model_id", "") or "")
+                prompt_tokens = max(0, int(getattr(usage, "prompt_tokens", 0) or 0))
+                cached_read_tokens = max(0, int(getattr(usage, "cached_read_tokens", 0) or 0))
+                cache_write_tokens = max(0, int(getattr(usage, "cache_write_tokens", 0) or 0))
+                output_tokens = max(0, int(getattr(usage, "output_tokens", 0) or 0))
+                thoughts_tokens = max(0, int(getattr(usage, "thoughts_tokens", 0) or 0))
+                total_api_tokens = max(0, int(getattr(usage, "total_api_tokens", 0) or 0))
+                effective_billed_tokens = max(0, int(getattr(usage, "effective_billed_tokens", 0) or 0))
+                fatigue_delta = max(0, int(getattr(usage, "fatigue_delta_tokens", 0) or 0))
+        except Exception:
+            return
+
+        sm = getattr(self, "settings_manager", None)
+        if not provider_id and sm is not None:
+            try:
+                provider_id = str(sm.get("core.api-provider", "") or "")
+            except Exception:
+                provider_id = ""
+        low_token = False
+        if sm is not None:
+            try:
+                low_token = bool(sm.get("core.low-token-mode", False))
+            except Exception:
+                low_token = False
+
+        eff_turn_kind = turn_kind or self._resolve_turn_kind_for_telemetry()
         ts = getattr(self, "telemetry_store", None)
-        if ts is not None and isinstance(tokens, (int, float)) and int(tokens) > 0:
+        recorded = False
+        if ts is not None and (
+            fatigue_delta > 0
+            or total_api_tokens > 0
+            or effective_billed_tokens > 0
+            or prompt_tokens > 0
+            or output_tokens > 0
+        ):
+            try:
+                ts.record_token_consumption(
+                    tokens=fatigue_delta if fatigue_delta > 0 else (effective_billed_tokens or total_api_tokens),
+                    turn_kind=eff_turn_kind,
+                    provider_id=provider_id,
+                    low_token_mode=low_token,
+                    prompt_tokens=prompt_tokens,
+                    cached_read_tokens=cached_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    output_tokens=output_tokens,
+                    thoughts_tokens=thoughts_tokens,
+                    total_api_tokens=total_api_tokens,
+                    effective_billed_tokens=effective_billed_tokens,
+                    model_id=model_id,
+                )
+                recorded = True
+            except Exception:
+                recorded = False
+
+        if recorded and fatigue_delta > 0 and eff_turn_kind != "subagent":
+            now_m = time.monotonic()
+            tid = threading.get_ident()
+            with self._get_usage_telemetry_lock():
+                pending = getattr(self, "_pending_usage_telemetry_deltas", None)
+                if pending is None:
+                    pending = []
+                    self._pending_usage_telemetry_deltas = pending
+                pending[:] = [item for item in pending if (now_m - item[2]) <= 5.0]
+                pending.append((tid, fatigue_delta, now_m))
+
+    def add_fatigue(self, tokens: int):
+        tok_val = int(tokens) if isinstance(tokens, (int, float)) and not isinstance(tokens, bool) else 0
+        already_recorded = False
+        if tok_val > 0:
+            now_m = time.monotonic()
+            tid = threading.get_ident()
+            with self._get_usage_telemetry_lock():
+                pending = getattr(self, "_pending_usage_telemetry_deltas", None)
+                if pending:
+                    pending[:] = [item for item in pending if (now_m - item[2]) <= 5.0]
+                    for idx, (p_tid, p_delta, _p_ts) in enumerate(pending):
+                        if p_tid == tid and p_delta == tok_val:
+                            pending.pop(idx)
+                            already_recorded = True
+                            break
+                    if not already_recorded:
+                        for idx, (_p_tid, p_delta, _p_ts) in enumerate(pending):
+                            if p_delta == tok_val:
+                                pending.pop(idx)
+                                already_recorded = True
+                                break
+
+        ts = getattr(self, "telemetry_store", None)
+        if ts is not None and tok_val > 0 and not already_recorded:
             try:
                 is_sleep = bool(getattr(self, "_is_sleep_cycle", False))
                 turn_kind = "sleep" if is_sleep else ("user" if getattr(self, "_is_user_interaction", False) else "pulse")
@@ -836,7 +1078,7 @@ class AmityOrchestrator:
                 provider = str(sm.get("core.api-provider", "") or "") if sm is not None else ""
                 low_token = bool(sm.get("core.low-token-mode", False)) if sm is not None else False
                 ts.record_token_consumption(
-                    tokens=int(tokens),
+                    tokens=tok_val,
                     turn_kind=turn_kind,
                     provider_id=provider,
                     low_token_mode=low_token,
@@ -949,6 +1191,12 @@ class AmityOrchestrator:
         now = time.time() if now_ts is None else now_ts
         return (now - float(edited_at)) < window_seconds
 
+    @staticmethod
+    def _is_sleep_channel_header(text: Any) -> bool:
+        """Return True strictly when `text` starts with the system sleep channel header."""
+        s = str(text or "").lstrip()
+        return s.startswith("[CHANNEL: SYSTEM_CONTEMPLATION]")
+
     def has_queued_user_or_sleep_event(self) -> bool:
         queue = getattr(self, "event_queue", None)
         if not isinstance(queue, list):
@@ -958,9 +1206,14 @@ class AmityOrchestrator:
                 continue
             if ev.get("type") == "input":
                 return True
-            if ev.get("purpose") == "Memory consolidation cycle":
-                return True
-            if "Sleep Cycle" in str(ev.get("text", "")):
+            ev_purpose = str(ev.get("purpose", "") or "")
+            ev_purpose_lower = ev_purpose.lower()
+            if (
+                ev_purpose == "Memory consolidation cycle"
+                or "memory consolidation" in ev_purpose_lower
+                or "sleep cycle" in ev_purpose_lower
+                or self._is_sleep_channel_header(ev.get("text", ""))
+            ):
                 return True
         return False
 
@@ -1716,6 +1969,886 @@ class AmityOrchestrator:
             explicit_posture_override=str(explicit_posture) if explicit_posture else None,
         )
 
+    def get_inquiry_ledger(self):
+        """Lazily returns this agent's isolated InquiryLedgerManager (never shared across agents)."""
+        ledger = getattr(self, "_inquiry_ledger", None)
+        if ledger is None:
+            from core.inquiry_ledger import InquiryLedgerManager
+            ledger = InquiryLedgerManager(
+                agent_id=self.agent_id,
+                settings_manager=getattr(self, "settings_manager", None),
+            )
+            self._inquiry_ledger = ledger
+        return ledger
+
+    @property
+    def inquiry_ledger(self):
+        return self.get_inquiry_ledger()
+
+    def record_chatroom_turn_provenance(
+        self,
+        peer_uid: Optional[str] = None,
+        message_ref: Optional[str] = None,
+        room_id: Optional[Any] = None,
+    ) -> None:
+        """Records Chatroom peer provenance for inquiries opened during the active turn."""
+        ref = str(message_ref).strip() if message_ref else (f"chatroom:{room_id}" if room_id is not None else None)
+        self._active_turn_provenance = {
+            "origin": "peer_chatroom",
+            "peer_uid": str(peer_uid).strip() if peer_uid else None,
+            "message_ref": ref,
+        }
+
+    def get_active_turn_provenance(self) -> Dict[str, Any]:
+        """Returns structured provenance for the active turn without exposing raw orchestrator."""
+        if getattr(self, "_is_sleep_cycle", False):
+            return {"origin": "sleep_beat_3", "peer_uid": None, "message_ref": None}
+        active = getattr(self, "_active_turn_provenance", None)
+        if isinstance(active, dict) and active:
+            return dict(active)
+        if getattr(self, "_is_user_interaction", False):
+            return {"origin": "human_dialogue", "peer_uid": None, "message_ref": None}
+        return {}
+
+    def sync_inquiry_setpoints(self) -> Dict[str, float]:
+        """Synchronizes bounded active inquiry setpoints (`<= 0.30`) into MorphologicalMemoryLayer."""
+        sm = getattr(self, "settings_manager", None)
+        is_ltm = bool(sm.get("core.low-token-mode", False)) if sm is not None else False
+        organ_host = getattr(self, "organ_host", None)
+        if organ_host is not None and hasattr(organ_host, "get_mounted_organs"):
+            for entry in organ_host.get_mounted_organs():
+                if entry.engram_id == "aporetic_inquiry" and hasattr(entry.organ, "sync_setpoints"):
+                    try:
+                        return dict(entry.organ.sync_setpoints(low_token_mode=is_ltm) or {})
+                    except Exception:
+                        pass
+        if sm is not None and not bool(sm.get("core.inquiry.enabled", True)):
+            mp = getattr(self, "mempalace_manager", None)
+            ml = getattr(mp, "morpho_layer", None) if mp is not None else None
+            if ml is not None and hasattr(ml, "sync_inquiry_setpoints"):
+                ml.sync_inquiry_setpoints({})
+            return {}
+        from engrams.organs.aporetic_inquiry.engram.organ import (
+            LOW_TOKEN_MAX_SETPOINTS,
+            compute_inquiry_setpoint_weight,
+        )
+        weight_cap = sm.get("core.inquiry.setpoint_weight_cap", 0.30) if sm is not None else 0.30
+        max_active = int(sm.get("core.inquiry.max_active", 6) or 6) if sm is not None else 6
+        cap_count = LOW_TOKEN_MAX_SETPOINTS if is_ltm else max(1, max_active)
+        anchors = self.get_inquiry_ledger().get_active_anchors(limit=max(cap_count, max_active))
+        drawers_by_key: Dict[str, list] = {}
+        weights_out: Dict[str, float] = {}
+        for inq in anchors:
+            if len(drawers_by_key) >= cap_count:
+                break
+            drawers = [str(d).strip() for d in (inq.get("linked_drawers") or []) if str(d or "").strip()]
+            if not drawers:
+                continue
+            g_key = f"inquiry:{inq['id']}"
+            drawers_by_key[g_key] = drawers
+            weights_out[g_key] = compute_inquiry_setpoint_weight(inq.get("sphere_level", 1), weight_cap)
+        mp = getattr(self, "mempalace_manager", None)
+        ml = getattr(mp, "morpho_layer", None) if mp is not None else None
+        if ml is not None and hasattr(ml, "sync_inquiry_setpoints"):
+            ml.sync_inquiry_setpoints(drawers_by_key)
+        return weights_out
+
+    def get_prediction_ledger(self):
+        """Returns agent-private `PredictionLedger` bound to `<palace_path>/predictions.json`."""
+        import os as _os
+        from pathlib import Path as _Path
+        cached = getattr(self, "_prediction_ledger", None)
+        mp = getattr(self, "mempalace_manager", None)
+        raw_palace_p = getattr(mp, "palace_path", None) if mp is not None else None
+        palace_p = str(raw_palace_p) if isinstance(raw_palace_p, (str, _Path)) else None
+        if cached is not None and (not palace_p or _os.path.abspath(palace_p) == cached.palace_path):
+            return cached
+        from core.active_inference import PredictionLedger
+        ledger = PredictionLedger(
+            palace_path=palace_p,
+            agent_id=self.agent_id,
+            settings_manager=getattr(self, "settings_manager", None),
+        )
+        self._prediction_ledger = ledger
+        return ledger
+
+    def sweep_expired_predictions(self, now_utc=None) -> Dict[str, Any]:
+        """Deterministically sweeps expired pending predictions on wake-up and post-sleep."""
+        sm = getattr(self, "settings_manager", None)
+        if sm is not None and hasattr(sm, "get"):
+            if not bool(sm.get("core.empathy.active_inference_enabled", True)):
+                return {"expired_now": 0, "expired_ids": [], "pending_remaining": 0}
+        organ_host = getattr(self, "organ_host", None)
+        if organ_host is not None and hasattr(organ_host, "get_organs"):
+            try:
+                for org in organ_host.get_organs() or []:
+                    if hasattr(org, "sweep_expired") and callable(org.sweep_expired):
+                        return org.sweep_expired(now_utc=now_utc)
+            except Exception as exc:
+                logging.debug(f"ActiveInferenceOrgan.sweep_expired fallback: {exc}")
+        return self.get_prediction_ledger().expire_stale_predictions(now_utc=now_utc)
+
+    def extract_turn_interlocutors(
+        self,
+        *,
+        channel: str = "LOCAL_GUI",
+        sender: str = "",
+        text: str = "",
+        extra_candidates: Optional[Any] = None,
+    ) -> List[str]:
+        """Extracts normalized interlocutor candidates for private pre-turn calibration surfacing.
+
+        Strictly scopes to the active turn's interlocutor(s) + matching AddressBook aliases
+        without bleeding unrelated entities.
+        """
+        from core.active_inference import expand_interlocutor_candidates
+
+        raw_cands: List[str] = []
+        ch_norm = str(channel or "LOCAL_GUI").strip().upper()
+        sender_clean = str(sender or "").strip()
+
+        if ch_norm == "LOCAL_GUI":
+            cfg = getattr(self, "config_manager", None)
+            if cfg is not None and hasattr(cfg, "get"):
+                try:
+                    user_full = str(cfg.get("user-full-name", "") or "").strip()
+                    if user_full and user_full.lower() != "user":
+                        raw_cands.append(user_full)
+                except Exception:
+                    pass
+            if sender_clean and sender_clean.lower() != "user":
+                raw_cands.append(sender_clean)
+        else:
+            if sender_clean and sender_clean.lower() not in ("user", "system"):
+                raw_cands.append(sender_clean)
+            if text:
+                # Extract +OA-XXXX-XXXX agent UIDs (excluding self)
+                own_uid = str(getattr(self, "agent_uid", "") or "").strip().lower()
+                for uid_m in re.findall(r"\+OA-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", text):
+                    if uid_m.lower() != own_uid:
+                        raw_cands.append(uid_m)
+                # Extract structured sender headers in channel pulses
+                for hdr_m in re.findall(
+                    r"(?:^|\n|\|)\s*(?:Sender|From|Author|User|Contact)\s*[:=]\s*([^\n\]\|,]{2,64})",
+                    text,
+                    flags=re.IGNORECASE,
+                ):
+                    val = hdr_m.strip().strip("\"'")
+                    if val and val.lower() not in ("user", "system"):
+                        raw_cands.append(val)
+                # Extract @handles or email addresses
+                for email_m in re.findall(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b", text):
+                    raw_cands.append(email_m)
+                for handle_m in re.findall(r"(?<![A-Za-z0-9._%+\-])@([A-Za-z0-9_.\-]{2,40})", text):
+                    raw_cands.append(f"@{handle_m}")
+
+        if extra_candidates:
+            for item in extra_candidates:
+                s = str(item or "").strip()
+                if s and s.lower() not in ("user", "system"):
+                    raw_cands.append(s)
+
+        if not raw_cands:
+            return []
+
+        ab = getattr(self, "address_book_manager", None)
+        if ab is None:
+            try:
+                import os as _os
+                from config import paths as _paths
+                from core.address_book import AddressBookManager
+                ab_path = _os.path.join(_paths.get_base_dir_for(self.agent_id), "address_book.json")
+                if _os.path.isfile(ab_path):
+                    ab = AddressBookManager(agent_id=self.agent_id, filepath=ab_path)
+            except Exception:
+                ab = None
+
+        return expand_interlocutor_candidates(raw_cands, address_book=ab)
+
+    def get_active_turn_interlocutors(self) -> List[str]:
+        return list(getattr(self, "_active_turn_interlocutors", []) or [])
+
+    def run_shadow_audit(
+        self,
+        *,
+        chat_limit: int = 30,
+        chatroom_limit: int = 20,
+        archive_limit: int = 10,
+        fatigue_ratio_override: Optional[float] = None,
+        low_token_mode: Optional[bool] = None,
+        fatigue_cutoff: Optional[float] = None,
+        scheduled: bool = False,
+        focus: str = "",
+        persist_drawer: bool = False,
+        seed_inquiry: bool = False,
+        record_blind_spots: bool = False,
+        council_dissents: Optional[Any] = None,
+        prior_audits: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Runs a strictly agent-local Shadow Mirror Audit without exposing raw orchestrator or sibling agents."""
+        from core.shadow_audit import run_shadow_mirror_audit
+
+        sm = getattr(self, "settings_manager", None)
+        mp = getattr(self, "mempalace_manager", None)
+        palace_p = getattr(mp, "palace_path", None) if mp is not None else None
+        soul_p = getattr(mp, "soul_jar_path", None) if mp is not None else None
+
+        eff_fatigue = fatigue_ratio_override
+        if eff_fatigue is None and hasattr(self, "get_fatigue"):
+            try:
+                eff_fatigue = float(self.get_fatigue())
+            except Exception:
+                eff_fatigue = None
+
+        eff_prior_audits = prior_audits
+        if eff_prior_audits is None and mp is not None and hasattr(mp, "recall"):
+            try:
+                recalled = mp.recall(wing="sanctuary", room="shadow_audits", limit=5)
+                if isinstance(recalled, str) and recalled.strip() and "No memories found" not in recalled:
+                    eff_prior_audits = [{"content": recalled}]
+            except Exception:
+                eff_prior_audits = None
+
+        eff_dissents = (
+            council_dissents
+            if council_dissents is not None
+            else self.get_council_dissents()
+        )
+
+        audit = run_shadow_mirror_audit(
+            agent_id=self.agent_id,
+            agent_uid=getattr(self, "agent_uid", None),
+            palace_path=palace_p,
+            soul_jar_path=soul_p,
+            settings_manager=sm,
+            chat_limit=chat_limit,
+            chatroom_limit=chatroom_limit,
+            archive_limit=archive_limit,
+            fatigue_ratio_override=eff_fatigue,
+            low_token_mode=low_token_mode,
+            fatigue_cutoff=fatigue_cutoff,
+            scheduled=scheduled,
+            focus=focus,
+            council_dissents=eff_dissents,
+            prior_audits=eff_prior_audits,
+        )
+        out = audit.to_dict()
+
+        if not out.get("skipped_reason"):
+            drawer_id: Optional[str] = None
+            if persist_drawer and mp is not None and hasattr(mp, "add_memory"):
+                add_res = mp.add_memory(
+                    out["formatted_report"],
+                    wing="sanctuary",
+                    room="shadow_audits",
+                )
+                if isinstance(add_res, dict):
+                    drawer_id = str(add_res.get("id") or add_res.get("drawer_id") or "").strip() or None
+                elif isinstance(add_res, str) and add_res.strip():
+                    drawer_id = add_res.strip()
+                out["persisted_drawer_id"] = drawer_id
+
+            if seed_inquiry:
+                from engrams.organs.reflective_selfhood.engram.tool import _build_inquiry_payload
+                payload = _build_inquiry_payload(out, focus=focus, drawer_id=drawer_id)
+                rec = self.get_inquiry_ledger().open_inquiry(**payload)
+                if isinstance(rec, dict) and rec.get("id"):
+                    out["seeded_inquiry_id"] = rec["id"]
+                    try:
+                        self.sync_inquiry_setpoints()
+                    except Exception:
+                        pass
+            if record_blind_spots:
+                try:
+                    added_bs = self.record_shadow_audit_blind_spots(out)
+                    if added_bs:
+                        out["recorded_blind_spots"] = added_bs
+                except Exception as _bs_err:
+                    logging.debug(f"Shadow audit blind-spot feed warning: {_bs_err}")
+        return out
+
+    # ------------------------------------------------------------------
+    # Step 15: RSI Loop 3 — Agent Engram Forge (Tier 2 Authoring & Peer Sharing)
+    # ------------------------------------------------------------------
+    def get_engram_forge(self):
+        """Returns the per-agent Tier 2 EngramForge instance (lazy-initialized)."""
+        forge = getattr(self, "_engram_forge", None)
+        if forge is None:
+            from core.engram_forge import EngramForge
+            sm = getattr(self, "settings_manager", None)
+            em = getattr(self, "engram_manager", None)
+            uid = str(getattr(self, "agent_uid", "") or "").strip()
+            if not uid and sm is not None and hasattr(sm, "get"):
+                uid = str(sm.get("core.agent.uid", "") or "").strip()
+            forge = EngramForge(
+                self.agent_id,
+                engram_manager=em,
+                settings_manager=sm,
+                orchestrator=self,
+                author_uid=uid,
+            )
+            self._engram_forge = forge
+        return forge
+
+    # ------------------------------------------------------------------
+    # Step 16b: RSI Loop 4 — Source-Only Core Improvement Proposals (CIP)
+    # ------------------------------------------------------------------
+    def get_core_proposal_manager(self):
+        """Returns the CoreProposalManager instance (lazy-initialized).
+
+        In RuntimeMode.FLATPAK every API method on CoreProposalManager
+        immediately raises PermissionError (POLICY_FLATPAK_IMMUTABLE).
+        """
+        mgr = getattr(self, "_core_proposal_manager", None)
+        if mgr is None:
+            from core.core_proposals import CoreProposalManager
+            em = getattr(self, "engram_manager", None)
+            gov = getattr(em, "governance", None) if em is not None else None
+            mgr = CoreProposalManager(governance=gov)
+            self._core_proposal_manager = mgr
+        return mgr
+
+    # ------------------------------------------------------------------
+    # Step 14: Layer 0.5 Cognitive Playbook & Loop 2 Self-Experiments
+    # ------------------------------------------------------------------
+    def get_cognitive_playbook(self):
+        """Returns the per-agent Layer 0.5 CognitivePlaybookManager (lazy-initialized)."""
+        pb = getattr(self, "_cognitive_playbook", None)
+        if pb is None:
+            from core.cognitive_playbook import CognitivePlaybookManager
+            sm = getattr(self, "settings_manager", None)
+            raw_cap = sm.get("core.rsi.playbook_max_bytes", 2048) if sm is not None else 2048
+            try:
+                cap = int(raw_cap or 2048)
+            except (TypeError, ValueError):
+                cap = 2048
+            pb = CognitivePlaybookManager(self.agent_id, max_bytes=cap)
+            self._cognitive_playbook = pb
+        return pb
+
+    def get_self_experiment_engine(self):
+        """Returns the per-agent Loop 2 SelfExperimentEngine (lazy-initialized)."""
+        eng = getattr(self, "_self_experiment_engine", None)
+        if eng is None:
+            from core.self_experiment import SelfExperimentEngine
+            mp = getattr(self, "mempalace_manager", None)
+            palace_p = getattr(mp, "palace_path", None) if mp is not None else None
+            eng = SelfExperimentEngine(
+                self.agent_id,
+                settings_manager=getattr(self, "settings_manager", None),
+                telemetry_store=getattr(self, "telemetry_store", None),
+                palace_path=palace_p,
+            )
+            self._self_experiment_engine = eng
+        return eng
+
+    def record_shadow_audit_blind_spots(
+        self,
+        audit_result: Mapping[str, Any],
+        *,
+        min_severity: str = "high",
+    ) -> List[Dict[str, Any]]:
+        """Feeds high-severity Step 11 Shadow Audit hits into Layer 0.5 Active Epistemic Blind Spots."""
+        sm = getattr(self, "settings_manager", None)
+        if sm is not None and not bool(sm.get("core.rsi.playbook_enabled", True)):
+            return []
+        is_ltm = bool(sm.get("core.low-token-mode", False)) if sm is not None else False
+        return self.get_cognitive_playbook().record_blind_spots_from_shadow_audit(
+            audit_result,
+            min_severity=min_severity,
+            low_token_mode=is_ltm,
+            caller_agent_id=self.agent_id,
+        )
+
+    def playbook_manage(self, *, action: str, **kwargs: Any) -> Any:
+        """Executes a Layer 0.5 Cognitive Playbook action strictly scoped to this agent."""
+        sm = getattr(self, "settings_manager", None)
+        if sm is not None and not bool(sm.get("core.rsi.playbook_enabled", True)):
+            raise PermissionError("Layer 0.5 Cognitive Playbook is disabled (core.rsi.playbook_enabled=false).")
+        is_ltm = bool(sm.get("core.low-token-mode", False)) if sm is not None else False
+        pb = self.get_cognitive_playbook()
+        act = str(action or "").strip().lower()
+        if act == "list":
+            inc_ret = bool(kwargs.get("include_retired", False))
+            return {
+                "rules": pb.list_rules(include_retired=inc_ret, caller_agent_id=self.agent_id),
+                "blind_spots": pb.list_blind_spots(include_resolved=inc_ret, caller_agent_id=self.agent_id),
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+                "rendered": pb.render_playbook(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        if act == "due_reviews":
+            return {"due_reviews": pb.get_due_reviews(caller_agent_id=self.agent_id)}
+        if act == "add":
+            rec = pb.add_rule(
+                title=str(kwargs.get("title") or ""),
+                heuristic=str(kwargs.get("heuristic") or ""),
+                domain=str(kwargs.get("domain") or "general"),
+                falsifiable_hypothesis=str(kwargs.get("falsifiable_hypothesis") or ""),
+                evidence_refs=kwargs.get("evidence_refs"),
+                review_after_cycles=int(kwargs.get("review_after_cycles") or 7),
+                low_token_mode=is_ltm,
+                caller_agent_id=self.agent_id,
+            )
+            return {
+                "status": "added",
+                "rule": rec,
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        if act == "revise":
+            rec = pb.revise_rule(
+                str(kwargs.get("rule_id") or ""),
+                title=kwargs.get("title"),
+                heuristic=kwargs.get("heuristic"),
+                domain=kwargs.get("domain"),
+                falsifiable_hypothesis=kwargs.get("falsifiable_hypothesis"),
+                evidence_refs=kwargs.get("evidence_refs"),
+                review_after_cycles=kwargs.get("review_after_cycles"),
+                low_token_mode=is_ltm,
+                caller_agent_id=self.agent_id,
+            )
+            return {
+                "status": "revised",
+                "rule": rec,
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        if act == "retire":
+            rec = pb.retire_rule(
+                str(kwargs.get("rule_id") or ""),
+                reason=str(kwargs.get("reason") or ""),
+                caller_agent_id=self.agent_id,
+            )
+            return {
+                "status": "retired",
+                "rule": rec,
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        if act == "add_blind_spot":
+            rec = pb.record_blind_spot(
+                str(kwargs.get("falsifier_id") or ""),
+                str(kwargs.get("summary") or ""),
+                source=str(kwargs.get("source") or "shadow_audit"),
+                low_token_mode=is_ltm,
+                caller_agent_id=self.agent_id,
+            )
+            return {
+                "status": "recorded",
+                "blind_spot": rec,
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        if act == "resolve_blind_spot":
+            rec = pb.resolve_blind_spot(
+                str(kwargs.get("blind_spot_id") or ""),
+                resolution_note=str(kwargs.get("resolution_note") or ""),
+                caller_agent_id=self.agent_id,
+            )
+            return {
+                "status": "resolved",
+                "blind_spot": rec,
+                "budget": pb.get_budget_status(low_token_mode=is_ltm, caller_agent_id=self.agent_id),
+            }
+        raise ValueError(
+            f"Unknown Playbook_manage action '{act}'. "
+            "Valid: list, add, revise, retire, add_blind_spot, resolve_blind_spot, due_reviews."
+        )
+
+    def self_experiment_manage(self, *, action: str, **kwargs: Any) -> Any:
+        """Executes a Loop 2 SelfExperiment action strictly scoped to this agent."""
+        sm = getattr(self, "settings_manager", None)
+        if sm is not None and not bool(sm.get("core.rsi.experiments_enabled", True)):
+            raise PermissionError("Self-Experiments are disabled (core.rsi.experiments_enabled=false).")
+        eng = self.get_self_experiment_engine()
+        mp = getattr(self, "mempalace_manager", None)
+        morpho = getattr(mp, "morpho_layer", None) if mp is not None else None
+        act = str(action or "").strip().lower()
+        if act == "status":
+            return eng.get_status(caller_agent_id=self.agent_id)
+        if act == "replay":
+            return eng.run_offline_replay(
+                str(kwargs.get("param_key") or ""),
+                kwargs.get("candidate_value"),
+                caller_agent_id=self.agent_id,
+            )
+        if act == "propose":
+            return eng.propose_experiment(
+                param_key=str(kwargs.get("param_key") or ""),
+                candidate_value=kwargs.get("candidate_value"),
+                hypothesis=str(kwargs.get("hypothesis") or ""),
+                horizon_sleep_cycles=int(kwargs.get("horizon_sleep_cycles") or 5),
+                caller_agent_id=self.agent_id,
+            )
+        if act == "conclude":
+            return eng.conclude_experiment(
+                lesson=str(kwargs.get("lesson") or ""),
+                morpho_layer=morpho,
+                caller_agent_id=self.agent_id,
+            )
+        if act == "abort":
+            return eng.abort_experiment(
+                reason=str(kwargs.get("reason") or ""),
+                caller_agent_id=self.agent_id,
+            )
+        if act == "flag_priming_fp":
+            did = str(kwargs.get("drawer_id") or "").strip()
+            if not did:
+                raise ValueError("flag_priming_fp requires a non-empty 'drawer_id'.")
+            ts = getattr(self, "telemetry_store", None)
+            flagged = ts.mark_priming_false_positive(did) if ts is not None else False
+            return {
+                "action": "flag_priming_fp",
+                "drawer_id": did,
+                "flagged": bool(flagged),
+            }
+        raise ValueError(
+            f"Unknown SelfExperiment_manage action '{act}'. "
+            "Valid: status, replay, propose, conclude, abort, flag_priming_fp."
+        )
+
+    def _get_council_lock(self) -> threading.RLock:
+        lock = getattr(self, "_council_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._council_lock = lock
+        return lock
+
+    def get_council_organ(self):
+        """Returns the mounted Pillar 7 `internal_council` organ, if present."""
+        organ_host = getattr(self, "organ_host", None)
+        if organ_host is not None and hasattr(organ_host, "get_mounted_organs"):
+            try:
+                for entry in organ_host.get_mounted_organs():
+                    if entry.engram_id == "internal_council" or entry.organ_id == "internal_council":
+                        return entry.organ
+            except Exception:
+                pass
+        return None
+
+    def get_cultural_commons_manager(self):
+        """Returns a shared CulturalCommonsManager bound to paths.get_cultural_commons_dir()."""
+        from core.cultural_commons import CulturalCommonsManager
+        return CulturalCommonsManager()
+
+    def get_council_dissents(self) -> List[Dict[str, Any]]:
+        """Returns transient Step 12 Council dissent digests (max 10) for Step 11 Shadow Audit."""
+        organ = self.get_council_organ()
+        if organ is not None and hasattr(organ, "get_recent_dissents"):
+            try:
+                org_dissents = organ.get_recent_dissents()
+                if org_dissents:
+                    return list(org_dissents)
+            except Exception:
+                pass
+        with self._get_council_lock():
+            raw = getattr(self, "_recent_council_dissents", None)
+            if isinstance(raw, list):
+                return [dict(d) for d in raw if isinstance(d, dict)]
+        return []
+
+    def record_council_dissent(
+        self,
+        digest: Dict[str, Any],
+        *,
+        tokens_spent: int = 0,
+        cross_model_used: bool = False,
+    ) -> None:
+        """Retains a compact transient dissent digest in memory (max 10) without writing raw transcripts to chat_history."""
+        if not isinstance(digest, dict):
+            return
+        organ = self.get_council_organ()
+        if organ is not None and hasattr(organ, "record_run"):
+            try:
+                organ.record_run(
+                    tokens_spent=tokens_spent,
+                    cross_model_used=cross_model_used,
+                    dissent_digest=digest,
+                )
+            except Exception:
+                pass
+        with self._get_council_lock():
+            buf = getattr(self, "_recent_council_dissents", None)
+            if not isinstance(buf, list):
+                buf = []
+                self._recent_council_dissents = buf
+            buf.append(dict(digest))
+            if len(buf) > 10:
+                del buf[:-10]
+
+    def convene_council(
+        self,
+        topic: str,
+        *,
+        inquiry_id: str = "",
+        case_id: str = "",
+        stances: Optional[Any] = None,
+        cross_model: bool = False,
+        timeout_s: Optional[float] = None,
+        stance_runner: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Executes a bounded, isolated Internal Council deliberation with honest fatigue billing and cooperative abort."""
+        from core.internal_council import run_internal_council
+
+        sm = getattr(self, "settings_manager", None)
+        mp = getattr(self, "mempalace_manager", None)
+
+        # Bounded Inquiry / Casebook excerpt
+        inq_excerpt = None
+        target_inq_id = str(inquiry_id or case_id or "").strip()
+        if target_inq_id and hasattr(self, "get_inquiry_ledger"):
+            try:
+                inq_excerpt = self.get_inquiry_ledger().inspect_inquiry(target_inq_id)
+            except Exception:
+                inq_excerpt = None
+
+        # Bounded Layer 0 core values (strictly non-chat, strictly agent-local)
+        core_values: List[str] = []
+        if sm is not None and hasattr(sm, "get"):
+            raw_vals = sm.get("core.agent.core-values", [])
+            if isinstance(raw_vals, list):
+                core_values = [str(v) for v in raw_vals if str(v or "").strip()]
+
+        # Bounded Sanctuary Mirror excerpts (top S1..S4 only, never raw chat_history dumps)
+        mirror_excerpts: List[Dict[str, Any]] = []
+        if mp is not None:
+            try:
+                mirrors = None
+                if hasattr(mp, "load_mirrors"):
+                    mirrors = mp.load_mirrors()
+                elif hasattr(mp, "_load_mirrors"):
+                    mirrors = mp._load_mirrors()
+                if isinstance(mirrors, dict):
+                    sortable = []
+                    for persp, entry in mirrors.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        try:
+                            sp = int(entry.get("sphere_level", 2) or 2)
+                        except (TypeError, ValueError):
+                            sp = 2
+                        if sp <= 4:
+                            sortable.append((sp, str(persp), entry))
+                    sortable.sort(key=lambda x: (x[0], x[1].lower()))
+                    for sp, persp, entry in sortable[:4]:
+                        mirror_excerpts.append({
+                            "perspective": persp,
+                            "sphere_level": sp,
+                            "perspective_cone": entry.get("perspective_cone", ""),
+                            "subjective_view": entry.get("subjective_view", ""),
+                            "epistemic_boundary": entry.get("epistemic_boundary", ""),
+                        })
+            except Exception:
+                mirror_excerpts = []
+
+        worker = getattr(self, "cognitive_worker", None) or getattr(self, "gemini_worker", None)
+        fatigue = 0.0
+        if hasattr(self, "get_fatigue"):
+            try:
+                fatigue = float(self.get_fatigue())
+            except Exception:
+                fatigue = 0.0
+        budget_posture = ""
+        if hasattr(self, "get_household_budget_posture"):
+            try:
+                budget_posture = str(self.get_household_budget_posture() or "")
+            except Exception:
+                budget_posture = ""
+        elif sm is not None and hasattr(sm, "get"):
+            budget_posture = str(sm.get("core.budget.posture", "") or "")
+
+        cancel_event = threading.Event()
+        with self._get_council_lock():
+            self._active_council_cancel_event = cancel_event
+
+        def _bill_tokens(toks: int) -> None:
+            if toks > 0 and hasattr(self, "add_fatigue"):
+                self.add_fatigue(int(toks))
+
+        try:
+            res = run_internal_council(
+                topic,
+                settings_manager=sm,
+                worker=worker,
+                stances=stances,
+                cross_model=bool(cross_model),
+                inquiry_excerpt=inq_excerpt,
+                mirror_excerpts=mirror_excerpts,
+                core_values=core_values,
+                fatigue_ratio=fatigue,
+                budget_posture=budget_posture,
+                is_sleep_cycle=bool(getattr(self, "_is_sleep_cycle", False)),
+                timeout_s=timeout_s,
+                cancel_event=cancel_event,
+                bill_tokens_cb=_bill_tokens,
+                stance_runner=stance_runner,
+            )
+        finally:
+            with self._get_council_lock():
+                if getattr(self, "_active_council_cancel_event", None) is cancel_event:
+                    self._active_council_cancel_event = None
+
+        out = res.to_dict()
+        if not out.get("skipped_reason") and isinstance(out.get("dissent_digest"), dict):
+            self.record_council_dissent(
+                out["dissent_digest"],
+                tokens_spent=int(out.get("total_tokens", 0) or 0),
+                cross_model_used=bool(out.get("cross_model_used", False)),
+            )
+
+        # Record strictly non-PII deliberation event in telemetry.db
+        ts = getattr(self, "telemetry_store", None)
+        if ts is not None and hasattr(ts, "record_deliberation_event"):
+            try:
+                ts.record_deliberation_event(
+                    kind="council",
+                    effort_depth="council",
+                    stance_count=len(out.get("stances") or []),
+                    tokens_spent=int(out.get("total_tokens", 0) or 0),
+                    cross_model_used=bool(out.get("cross_model_used", False)),
+                    elapsed_ms=int(out.get("elapsed_ms", 0) or 0),
+                    aborted=bool(out.get("aborted", False)),
+                    skipped_reason=str(out.get("skipped_reason") or ""),
+                )
+            except Exception:
+                pass
+
+        # Concise local trace (never polluting Speaker_*)
+        if out.get("skipped_reason"):
+            logging.info(f"[Council skipped: reason={out.get('skipped_reason')}]")
+        else:
+            logging.info(
+                f"[Council convened: stances={len(out.get('stances') or [])}, "
+                f"tokens={int(out.get('total_tokens', 0) or 0)}, "
+                f"cross_model={bool(out.get('cross_model_used', False))}, "
+                f"aborted={bool(out.get('aborted', False))}, "
+                f"elapsed_ms={int(out.get('elapsed_ms', 0) or 0)}]"
+            )
+        return out
+
+    def _has_recent_s2_engagement(self, within_hours: float = 24.0) -> bool:
+        """Returns True if an S2 relational partner re-engaged within the past `within_hours`."""
+        from core.interoception import parse_utc_timestamp
+        now = datetime.now(timezone.utc)
+        cutoff_secs = max(0.0, float(within_hours) * 3600.0)
+
+        mp = getattr(self, "mempalace_manager", None)
+        if mp is not None:
+            mirrors = {}
+            try:
+                if hasattr(mp, "_load_mirrors"):
+                    mirrors = mp._load_mirrors() or {}
+                elif hasattr(mp, "load_mirrors"):
+                    mirrors = mp.load_mirrors() or {}
+            except Exception:
+                mirrors = {}
+            if isinstance(mirrors, dict):
+                for name, entry in mirrors.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(name or "").strip().lower() == "self":
+                        continue
+                    try:
+                        sphere = int(entry.get("sphere_level", 2))
+                    except (TypeError, ValueError):
+                        sphere = 2
+                    if sphere != 2:
+                        continue
+                    for ts_key in ("updated_at", "last_updated", "timestamp"):
+                        dt = parse_utc_timestamp(entry.get(ts_key))
+                        if dt is not None:
+                            delta = (now - dt).total_seconds()
+                            if 0.0 <= delta <= cutoff_secs:
+                                return True
+                            break
+
+        last_rel = getattr(self, "_last_relational_turn_utc", None)
+        if last_rel:
+            dt = parse_utc_timestamp(last_rel)
+            if dt is not None:
+                delta = (now - dt).total_seconds()
+                if 0.0 <= delta <= cutoff_secs:
+                    return True
+        return False
+
+    def _select_routine_pulse_anchor(self, fatigue: float) -> str:
+        """Selects at most 1 dynamic routine-pulse anchor, alternating curiosity vs inquiry and yielding to recent S2."""
+        if not isinstance(fatigue, (int, float)) or isinstance(fatigue, bool) or fatigue >= 0.50:
+            return ""
+        sm = getattr(self, "settings_manager", None)
+        is_low_token = bool(sm.get("core.low-token-mode", False)) if sm is not None else False
+
+        cur = None
+        mp = getattr(self, "mempalace_manager", None)
+        if mp is not None and hasattr(mp, "get_top_open_curiosity"):
+            try:
+                cand = mp.get_top_open_curiosity()
+                if isinstance(cand, dict) and cand.get("perspective") and cand.get("open_curiosity"):
+                    cur = cand
+            except Exception as e:
+                logging.debug(f"Relational curiosity lookup skipped: {e}")
+
+        inq_candidate = None
+        inq_enabled = bool(sm.get("core.inquiry.enabled", True)) if sm is not None else True
+        pulse_anchor_enabled = bool(sm.get("core.inquiry.pulse_anchor_enabled", True)) if sm is not None else True
+        if not is_low_token and inq_enabled and pulse_anchor_enabled:
+            try:
+                organ_host = getattr(self, "organ_host", None)
+                if organ_host is not None and hasattr(organ_host, "get_mounted_organs"):
+                    for entry in organ_host.get_mounted_organs():
+                        if entry.engram_id == "aporetic_inquiry" and hasattr(entry.organ, "select_pulse_anchor"):
+                            inq_candidate = entry.organ.select_pulse_anchor(
+                                fatigue_ratio=fatigue,
+                                low_token_mode=is_low_token,
+                                pulse_category="Scheduled routine",
+                                mark_surfaced=False,
+                            )
+                            break
+                if inq_candidate is None:
+                    from config import paths as _paths
+                    import os as _os
+                    agent_dir = _paths.get_base_dir_for(self.agent_id)
+                    if (
+                        _os.path.exists(_os.path.join(agent_dir, "inquiries.json"))
+                        or _os.path.exists(_os.path.join(agent_dir, "inquiries.db"))
+                    ):
+                        from engrams.organs.aporetic_inquiry.engram.organ import format_pulse_inquiry_anchor
+                        anchors = self.get_inquiry_ledger().get_active_anchors(limit=1)
+                        if anchors:
+                            atext = format_pulse_inquiry_anchor(anchors[0])
+                            if atext:
+                                inq_candidate = {"inquiry": anchors[0], "anchor_text": atext}
+            except Exception as e:
+                logging.debug(f"Aporetic inquiry anchor lookup skipped: {e}")
+
+        choice = None
+        if cur is not None and inq_candidate is not None:
+            cur_sphere = int(cur.get("sphere_level", 2) or 2)
+            if cur_sphere == 2 and self._has_recent_s2_engagement(within_hours=24.0):
+                choice = "curiosity"
+            elif getattr(self, "_last_routine_anchor_kind", None) == "curiosity":
+                choice = "inquiry"
+            else:
+                choice = "curiosity"
+        elif inq_candidate is not None:
+            choice = "inquiry"
+        elif cur is not None:
+            choice = "curiosity"
+
+        if choice == "inquiry" and inq_candidate is not None:
+            try:
+                inq_id = inq_candidate["inquiry"]["id"]
+                self.get_inquiry_ledger().mark_surfaced(inq_id)
+            except Exception:
+                pass
+            self._last_routine_anchor_kind = "inquiry"
+            return f"\n{inq_candidate['anchor_text']}"
+
+        if choice == "curiosity" and cur is not None:
+            self._last_routine_anchor_kind = "curiosity"
+            return (
+                f"\n[Relational Curiosity Anchor ({cur['perspective']} [S{cur['sphere_level']}]): "
+                f"{cur['open_curiosity']} — hold in mind if a natural opening arises; "
+                "remain silent on routine checks if unneeded.]"
+            )
+        return ""
+
     def get_household_budget_posture(self) -> str:
         return str(self.get_household_budget_status().get("posture", "unbounded"))
 
@@ -1815,9 +2948,31 @@ class AmityOrchestrator:
             )
         except (TypeError, ValueError):
             pe_max_age_days = DEFAULT_PRED_ERROR_MAX_AGE_DAYS
+        inq_telemetry = {
+            "active_count": 0,
+            "germinating_count": 0,
+            "ethics_open_count": 0,
+            "stalled_count": 0,
+            "falsifier_hit_count": 0,
+        }
+        try:
+            if sm is None or bool(sm.get("core.inquiry.enabled", True)):
+                inq_dir = paths.get_base_dir_for(self.agent_id)
+                if (
+                    os.path.exists(os.path.join(inq_dir, "inquiries.json"))
+                    or os.path.exists(os.path.join(inq_dir, "inquiries.db"))
+                ):
+                    raw_tel = self.get_inquiry_ledger().get_telemetry_summary()
+                    if isinstance(raw_tel, dict):
+                        for k in inq_telemetry:
+                            inq_telemetry[k] = max(0, int(raw_tel.get(k, 0) or 0))
+        except Exception:
+            pass
+
         dim_tension = compute_epistemic_tension_dimension(
             mirrors=mirrors if isinstance(mirrors, dict) else {},
             open_graph_contradictions=open_contra,
+            inquiry_falsifier_hits=inq_telemetry["falsifier_hit_count"],
             pred_error_max_age_days=pe_max_age_days,
         )
         dim_decay, last_decay_block = compute_decay_delta_dimension(raw_decay)
@@ -1841,6 +2996,7 @@ class AmityOrchestrator:
             trajectory_data=traj_data,
             short_term_memories=stm_items if isinstance(stm_items, list) else [],
             stale_stm_hours=stale_h,
+            stalled_inquiries=inq_telemetry["stalled_count"],
         )
         dim_instrument = compute_instrument_health_dimension(self.get_instrument_health_snapshot())
         dim_budget = self.get_household_budget_status()
@@ -1870,6 +3026,7 @@ class AmityOrchestrator:
             },
             "last_decay_delta": last_decay_block,
             "sleep_cycle": sleep_sync,
+            "inquiry_telemetry": inq_telemetry,
             "custom_organ_signals": {},
         }
 
@@ -2128,10 +3285,23 @@ class AmityOrchestrator:
 
     @with_agent_context
     def stop_all_processing(self):
+        # Abort any in-flight Internal Council stances immediately & cooperatively
+        with self._get_council_lock():
+            council_ev = getattr(self, "_active_council_cancel_event", None)
+            if council_ev is not None:
+                try:
+                    council_ev.set()
+                except Exception:
+                    pass
         if hasattr(self, 'audio_service') and self.audio_service and getattr(self.audio_service, 'running', False):
             self.audio_service.stop_listening()
         if self.gemini_worker and hasattr(self.gemini_worker, 'is_processing') and self.gemini_worker.is_processing:
             self.gemini_worker.abort()
+        elif self.gemini_worker and hasattr(self.gemini_worker, 'set_turn_effort_override'):
+            try:
+                self.gemini_worker.set_turn_effort_override(None)
+            except Exception:
+                pass
         self.stop_speech(update_busy_state=False, notify_controller=True)
 
         self._audio_interjection_in_progress = False
@@ -2491,11 +3661,18 @@ class AmityOrchestrator:
             try:
                 cull_info = worker.consume_media_culling() if hasattr(worker, "consume_media_culling") else {"count": 0}
                 culled_n = int((cull_info or {}).get("count", 0) or 0)
+                culled_bytes = max(0, int((cull_info or {}).get("dropped_bytes", 0) or 0))
                 if culled_n > 0:
                     post_updates.setdefault("truncations", {})["media_culled_count"] = culled_n
+                    if culled_bytes > 0:
+                        post_updates.setdefault("truncations", {})["media_culled_bytes"] = culled_bytes
                     ts = getattr(self, "telemetry_store", None)
                     if ts is not None:
-                        ts.record_truncation(category="media_culling", dropped_count=culled_n)
+                        ts.record_truncation(
+                            category="media_culling",
+                            dropped_count=culled_n,
+                            dropped_bytes=culled_bytes,
+                        )
             except Exception:
                 pass
             try:
@@ -2533,6 +3710,8 @@ class AmityOrchestrator:
             except Exception:
                 pass
         self._post_turn_perception_updates = {}
+        self._active_turn_priming = None
+        self._active_turn_provenance = None
 
         if not getattr(self, "_is_sleep_cycle", False):
             self._write_somatic_state()
@@ -2662,9 +3841,15 @@ class AmityOrchestrator:
 
             if getattr(self, '_pending_settings_reload', False):
                 self._pending_settings_reload = False
+                self._pending_engram_reload = False
                 logging.info(
                     f"Applying deferred settings reload for Agent {self.agent_id} after thought completion.")
                 self.reload_settings()
+            elif getattr(self, '_pending_engram_reload', False):
+                self._pending_engram_reload = False
+                logging.info(
+                    f"Applying deferred Tier 2 Engram hot-reload for Agent {self.agent_id} after thought completion.")
+                self.reload_engrams()
 
             self.set_busy_state(False)
             if self.event_queue:
@@ -2783,6 +3968,45 @@ class AmityOrchestrator:
             except Exception as _tel_sleep_err:
                 logging.debug(f"TelemetryStore sleep metrics warning: {_tel_sleep_err}")
 
+        # Deterministic Active Inference expiry sweep post-sleep
+        try:
+            self.sweep_expired_predictions()
+        except Exception as _ai_sleep_err:
+            logging.warning(f"Post-sleep Active Inference expiry sweep warning: {_ai_sleep_err}")
+
+        # Step 14 post-sleep hooks: advance Layer 0.5 Playbook review cycles & evaluate Loop 2 tripwires
+        playbook_due_count = 0
+        try:
+            if sm is None or bool(sm.get("core.rsi.playbook_enabled", True)):
+                due_rules = self.get_cognitive_playbook().advance_sleep_cycle(caller_agent_id=self.agent_id)
+                playbook_due_count = len(due_rules)
+        except Exception as _pb_sleep_err:
+            logging.warning(f"Post-sleep Playbook review advancement warning: {_pb_sleep_err}")
+
+        try:
+            if sm is None or bool(sm.get("core.rsi.experiments_enabled", True)):
+                morpho_live = getattr(getattr(self, "mempalace_manager", None), "morpho_layer", None)
+                self.get_self_experiment_engine().evaluate_live_tripwires(
+                    morpho_layer=morpho_live,
+                    telemetry_store=ts,
+                    advance_cycle=True,
+                    caller_agent_id=self.agent_id,
+                )
+        except Exception as _exp_sleep_err:
+            logging.warning(f"Post-sleep SelfExperiment tripwire evaluation warning: {_exp_sleep_err}")
+
+        if ts is not None and hasattr(ts, "record_sleep_metric"):
+            try:
+                ts.record_sleep_metric(
+                    fatigue_at_sleep=pre_sleep_fatigue,
+                    beats_completed=beats_completed,
+                    stm_archived_count=0,
+                    stm_spillover_ratio=0.0,
+                    playbook_due_count=playbook_due_count,
+                )
+            except Exception as _sm_err:
+                logging.debug(f"TelemetryStore sleep_metric warning: {_sm_err}")
+
         # Rebuild system prompt so any Beat 3 waking_intuition STM note is visible on wake
         self.build_system_prompt()
 
@@ -2893,6 +4117,7 @@ class AmityOrchestrator:
         self._sleep_phase = None
         self._active_sleep_context = None
         self._sleep_beat3_writes = 0
+        self._active_turn_provenance = None
         self._is_user_interaction = True
         self._speaker_invoked_in_cycle = False
         self._user_turn_nudged = False
@@ -2986,10 +4211,17 @@ class AmityOrchestrator:
                         if norm_prosp != getattr(self, "_last_prospective_context", None):
                             if hasattr(self, "deliver_memory_refresh"):
                                 self.deliver_memory_refresh(prosp_ctx)
+                            else:
+                                self._pending_prospective_refresh = self._format_prospective_refresh_delta(prosp_ctx)
                             self._last_prospective_context = norm_prosp
                 except Exception as e:
                     logging.debug(f"Interlocutor prospective memory refresh error: {e}")
 
+            prospective_delta = self.consume_pending_prospective_refresh()
+            if prospective_delta:
+                prompt += f"{prospective_delta}\n\n"
+
+            self._active_turn_priming = None
             if (
                 hasattr(self, "mempalace_manager")
                 and self.mempalace_manager
@@ -3019,46 +4251,109 @@ class AmityOrchestrator:
                         priming_hint = self.mempalace_manager.prime_for_input(text)
                     if isinstance(priming_hint, str) and priming_hint.strip():
                         prompt += f"{priming_hint.strip()}\n\n"
+                        primed_drawer_ids = {
+                            d.strip()
+                            for d in re.findall(r"- \[Drawer #([^\]]+)\]", priming_hint)
+                            if isinstance(d, str) and d.strip()
+                        }
                         ts = getattr(self, "telemetry_store", None)
+                        priming_event_id = None
                         if ts is not None:
-                            cue_count = len(re.findall(r"- \[Drawer #", priming_hint)) or 1
-                            ts.record_priming_event(
+                            cue_count = len(primed_drawer_ids) or len(re.findall(r"- \[Drawer #", priming_hint)) or 1
+                            mp_trace = getattr(self.mempalace_manager, "_last_priming_trace", None)
+                            max_sim, max_pot = self._extract_priming_trace_scores(
+                                mp_trace,
+                                priming_hint=priming_hint,
+                                fired=True,
+                            )
+                            priming_event_id = ts.record_priming_event(
                                 fired=True,
                                 used=False,
                                 cue_count=cue_count,
                                 char_count=len(priming_hint.strip()),
                                 organ_id="core_mempalace",
+                                max_similarity=max_sim,
+                                max_potential=max_pot,
+                                drawer_ids=sorted(primed_drawer_ids),
                             )
+                        if (
+                            isinstance(priming_event_id, int)
+                            and not isinstance(priming_event_id, bool)
+                            and primed_drawer_ids
+                        ):
+                            self._active_turn_priming = {
+                                "event_id": priming_event_id,
+                                "drawer_ids": primed_drawer_ids,
+                                "marked_used": False,
+                            }
                     else:
                         ts = getattr(self, "telemetry_store", None)
                         if ts is not None:
+                            mp_trace = getattr(self.mempalace_manager, "_last_priming_trace", None)
+                            max_sim, max_pot = self._extract_priming_trace_scores(
+                                mp_trace,
+                                priming_hint="",
+                                fired=False,
+                            )
                             ts.record_priming_event(
                                 fired=False,
                                 used=False,
                                 cue_count=0,
                                 char_count=0,
                                 organ_id="core_mempalace",
+                                max_similarity=max_sim,
+                                max_potential=max_pot,
                             )
                 except Exception as e:
                     logging.debug(f"Perturbation prospective priming skipped: {e}")
 
             organ_host = getattr(self, "organ_host", None)
+            self._active_turn_interlocutors = self.extract_turn_interlocutors(
+                channel="LOCAL_GUI",
+                sender=user_name,
+                text=text or "",
+            )
             self._active_turn_perception_context = {
                 "turn_kind": "contemplate" if is_contemplate else "user",
                 "transition_notice": sub_notice,
                 "modality_records": turn_modality_records,
             }
             recorded_by_lens = False
-            if organ_host is not None and text:
-                try:
-                    prime_ctx = self._build_organ_context("contemplate" if is_contemplate else "user")
-                    organ_prime = organ_host.run_pre_turn_prime(prime_ctx, text)
-                    if organ_prime and organ_prime.turn_priming_fragment:
-                        prompt += f"{organ_prime.turn_priming_fragment}\n\n"
-                    if organ_prime and isinstance(organ_prime.telemetry_metrics, dict) and "perception_lens" in organ_prime.telemetry_metrics:
-                        recorded_by_lens = True
-                except Exception as _org_prime_err:
-                    logging.debug(f"CognitiveOrganHost pre_turn_prime skipped: {_org_prime_err}")
+            try:
+                if organ_host is not None and text:
+                    try:
+                        prime_ctx = self._build_organ_context("contemplate" if is_contemplate else "user")
+                        organ_prime = organ_host.run_pre_turn_prime(prime_ctx, text)
+                        if organ_prime and organ_prime.turn_priming_fragment:
+                            prompt += f"{organ_prime.turn_priming_fragment}\n\n"
+                        if organ_prime and isinstance(organ_prime.telemetry_metrics, dict) and "perception_lens" in organ_prime.telemetry_metrics:
+                            recorded_by_lens = True
+                    except Exception as _org_prime_err:
+                        logging.debug(f"CognitiveOrganHost pre_turn_prime skipped: {_org_prime_err}")
+                elif self._active_turn_interlocutors:
+                    try:
+                        sm_ai = getattr(self, "settings_manager", None)
+                        ai_on = bool(sm_ai.get("core.empathy.active_inference_enabled", True)) if sm_ai is not None else True
+                        ltm_ai = bool(sm_ai.get("core.low-token-mode", False)) if sm_ai is not None else False
+                        if ai_on:
+                            ledger = self.get_prediction_ledger()
+                            matched_preds = ledger.get_pending_for_interlocutor(
+                                self._active_turn_interlocutors,
+                                limit=(1 if ltm_ai else 2),
+                            )
+                            if matched_preds:
+                                cue_lines = ["[Private Calibration Cue — DO NOT quote externally]"]
+                                for mp_item in matched_preds:
+                                    cue_lines.append(
+                                        f"- [{mp_item['id']} | {mp_item['perspective']} | S{mp_item['sphere_level']} | "
+                                        f"{mp_item['basis']} | conf={float(mp_item['stated_confidence']):.2f} | "
+                                        f"exp={str(mp_item.get('expires_at', ''))[:10]}] {str(mp_item.get('expected_state', ''))[:150]}"
+                                    )
+                                prompt += "\n".join(cue_lines) + "\n\n"
+                    except Exception as _ai_cue_err:
+                        logging.debug(f"Direct Active Inference pre-turn cue skipped: {_ai_cue_err}")
+            finally:
+                self._active_turn_interlocutors = []
             if not recorded_by_lens:
                 try:
                     buf = self.get_perception_buffer()
@@ -3179,7 +4474,7 @@ class AmityOrchestrator:
             cat_lower = str(category).lower() if category else ""
             if "chatroom" in cat_lower or "CHATROOM_WATCH" in text:
                 category = "Chatroom message received"
-            elif "memory consolidation" in cat_lower or "sleep cycle" in cat_lower or "Sleep Cycle" in text:
+            elif "memory consolidation" in cat_lower or "sleep cycle" in cat_lower or self._is_sleep_channel_header(text):
                 category = "Memory consolidation cycle"
             elif "whatsapp" in cat_lower or "whatsapp" in text.lower():
                 category = "WhatsApp message received"
@@ -3202,7 +4497,10 @@ class AmityOrchestrator:
             else:
                 category = "Scheduled routine"
 
-        self._is_sleep_cycle = ("Sleep Cycle" in text or category == "Memory consolidation cycle")
+        self._is_sleep_cycle = (
+            category == "Memory consolidation cycle"
+            or self._is_sleep_channel_header(text)
+        )
         if self._is_sleep_cycle:
             self._sleep_cycle_error = False
             if getattr(self, "_sleep_phase", None) is None:
@@ -3217,25 +4515,25 @@ class AmityOrchestrator:
             else:
                 self.record_solitary_pulse()
             self._write_somatic_state()
-        if (
-            not self._is_sleep_cycle
-            and category == "Scheduled routine"
-            and hasattr(self, "mempalace_manager")
-            and self.mempalace_manager
-            and hasattr(self.mempalace_manager, "get_top_open_curiosity")
-        ):
+        if category == "Chatroom message received":
+            room_match = re.search(r"chatroom_id\s*=\s*(\d+)", text or "")
+            msg_ref = f"chatroom:{room_match.group(1)}" if room_match else None
+            self._active_turn_provenance = {
+                "origin": "peer_chatroom",
+                "peer_uid": None,
+                "message_ref": msg_ref,
+            }
+        else:
+            self._active_turn_provenance = None
+
+        if not self._is_sleep_cycle and category == "Scheduled routine":
             try:
                 fatigue = self.get_fatigue() if hasattr(self, "get_fatigue") else 0.0
-                if isinstance(fatigue, (int, float)) and not isinstance(fatigue, bool) and fatigue < 0.50:
-                    cur = self.mempalace_manager.get_top_open_curiosity()
-                    if isinstance(cur, dict) and cur.get("perspective") and cur.get("open_curiosity"):
-                        text += (
-                            f"\n[Relational Curiosity Anchor ({cur['perspective']} [S{cur['sphere_level']}]): "
-                            f"{cur['open_curiosity']} — hold in mind if a natural opening arises; "
-                            "remain silent on routine checks if unneeded.]"
-                        )
+                anchor_suffix = self._select_routine_pulse_anchor(fatigue)
+                if anchor_suffix:
+                    text += anchor_suffix
             except Exception as e:
-                logging.debug(f"Relational curiosity anchor skipped: {e}")
+                logging.debug(f"Routine pulse anchor skipped: {e}")
         if "You are shutting down." not in text:
             self.append_to_conversation("System", f"[Autonomy Pulse: {category}]")
         self.is_thinking = True
@@ -3279,6 +4577,36 @@ class AmityOrchestrator:
                     is_low_token = bool(self.settings_manager.get("core.low-token-mode", False))
                 except Exception:
                     is_low_token = False
+            if category in (
+                "Chatroom message received",
+                "WhatsApp message received",
+                "Email received",
+                "External pulse received",
+            ):
+                try:
+                    ch_tag = category.split()[0].upper()
+                    cands = self.extract_turn_interlocutors(channel=ch_tag, text=text or "")
+                    if cands:
+                        self._active_turn_interlocutors = cands
+                        cue = ""
+                        organ_host = getattr(self, "organ_host", None)
+                        if organ_host is not None and hasattr(organ_host, "get_organs"):
+                            for org in organ_host.get_organs() or []:
+                                if hasattr(org, "format_interlocutor_calibration_cue"):
+                                    cue = org.format_interlocutor_calibration_cue(
+                                        cands,
+                                        low_token_mode=is_low_token,
+                                    )
+                                    break
+                        if cue:
+                            prompt_payload = f"{cue}\n\n{prompt_payload}"
+                except Exception as _ai_pulse_err:
+                    logging.debug(f"Pulse Active Inference calibration cue skipped: {_ai_pulse_err}")
+                finally:
+                    self._active_turn_interlocutors = []
+            prospective_delta = self.consume_pending_prospective_refresh()
+            if prospective_delta:
+                prompt_payload = f"{prospective_delta}\n\n{prompt_payload}"
             if not is_low_token and ("[AGENT_PULSE]" in text or "[CHANNEL:" in text):
                 try:
                     prompt_payload = f"{prompt_payload}\n{self._format_pulse_somatic_stamp()}"
@@ -3370,6 +4698,108 @@ class AmityOrchestrator:
             self.finish_thinking()
             self.set_busy_state(False)
 
+    @staticmethod
+    def _extract_priming_trace_scores(
+        mp_trace: Any,
+        *,
+        priming_hint: str = "",
+        fired: bool = True,
+    ) -> Tuple[float, float]:
+        """Extracts `(max_similarity, max_potential)` from a priming trace dict.
+
+        Supports `prime_for_input_with_trace()` (`fired_drawers` / `near_misses` with
+        `dense_sim` & `potential`), legacy `surfaced` / `sim` / `similarity` keys,
+        and a defensive regex fallback over `priming_hint` on fired turns.
+        """
+        max_sim = 0.0
+        max_pot = 0.0
+
+        def _coerce_pos(val: Any) -> float:
+            if val is None or isinstance(val, bool):
+                return 0.0
+            try:
+                fval = float(val)
+                return fval if math.isfinite(fval) and fval > 0.0 else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        if isinstance(mp_trace, dict):
+            if fired:
+                items = mp_trace.get("fired_drawers") or mp_trace.get("surfaced") or []
+            else:
+                items = mp_trace.get("near_misses") or []
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    sim_val = 0.0
+                    for key in ("dense_sim", "sim", "similarity"):
+                        sim_val = max(sim_val, _coerce_pos(item.get(key)))
+                    max_sim = max(max_sim, sim_val)
+                    max_pot = max(max_pot, _coerce_pos(item.get("potential")))
+
+        if fired and isinstance(priming_hint, str) and priming_hint:
+            if max_sim <= 0.0:
+                for match in re.findall(r"\bsim=([0-9]+(?:\.[0-9]+)?)", priming_hint):
+                    max_sim = max(max_sim, _coerce_pos(match))
+            if max_pot <= 0.0:
+                for match in re.findall(r"\bV=([0-9]+(?:\.[0-9]+)?)", priming_hint):
+                    max_pot = max(max_pot, _coerce_pos(match))
+
+        return max_sim, max_pot
+
+    def _check_priming_usage(
+        self,
+        *,
+        text: Optional[str] = None,
+        function_name: Optional[str] = None,
+        args: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Attributes priming usage (`used=1`) at most once when a primed drawer is fetched or cited."""
+        state = getattr(self, "_active_turn_priming", None)
+        if not isinstance(state, dict) or state.get("marked_used"):
+            return False
+        event_id = state.get("event_id")
+        drawer_ids = state.get("drawer_ids")
+        if (
+            isinstance(event_id, bool)
+            or not isinstance(event_id, int)
+            or event_id <= 0
+            or not drawer_ids
+        ):
+            return False
+
+        matched = False
+        if function_name == "MemPalace_get_memory" and isinstance(args, dict):
+            did = args.get("drawer_id")
+            if isinstance(did, str) and did.strip() in drawer_ids:
+                matched = True
+
+        if not matched and args:
+            try:
+                args_blob = json.dumps(args, default=str) if isinstance(args, dict) else str(args)
+            except Exception:
+                args_blob = str(args)
+            if any(did in args_blob for did in drawer_ids):
+                matched = True
+
+        if not matched and isinstance(text, str) and text:
+            if any(did in text for did in drawer_ids):
+                matched = True
+
+        if not matched:
+            return False
+
+        state["marked_used"] = True
+        ts = getattr(self, "telemetry_store", None)
+        if ts is not None and hasattr(ts, "mark_priming_used"):
+            try:
+                return bool(ts.mark_priming_used(event_id))
+            except Exception as exc:
+                logging.debug(f"Priming usage attribution failed softly: {exc}")
+                return False
+        return True
+
     @with_agent_context
     def handle_gemini_thought(self, text: str, function_calls: list):
         self._in_flight_prompt = None
@@ -3377,6 +4807,17 @@ class AmityOrchestrator:
             f"handle_gemini_thought called with text length: {len(text)}, function_calls count: {len(function_calls) if function_calls else 0}")
 
         clean_text = text.strip() if text else ""
+        if clean_text:
+            self._check_priming_usage(text=clean_text)
+        if function_calls:
+            for call in function_calls:
+                try:
+                    self._check_priming_usage(
+                        function_name=getattr(call, "name", None),
+                        args=getattr(call, "args", None) or {},
+                    )
+                except Exception:
+                    pass
         if clean_text:
             logging.debug(
                 "handle_gemini_thought logging agent thought to info")
@@ -3542,6 +4983,7 @@ class AmityOrchestrator:
                 command_name = function_name.split(
                     "_", 1)[1] if "_" in function_name else ""
                 args = call.args or {}
+                self._check_priming_usage(function_name=function_name, args=args)
 
                 if len(args) == 1 and "text" in args:
                     args_str = str(args["text"])
@@ -3573,6 +5015,25 @@ class AmityOrchestrator:
                     color = getattr(tool_obj, "color", "#888888")
                     is_async = tool_obj.is_command_async(command_name, args)
 
+                # Unwrap Tools_invoke target for accurate async pip & Beat 3 write tracking
+                invoked_target_fn = ""
+                if function_name == "Tools_invoke":
+                    invoked_target_fn = str((args or {}).get("tool_name", "") or "").strip()
+                    if "_" in invoked_target_fn:
+                        t_skill, t_cmd = invoked_target_fn.split("_", 1)
+                        t_obj = (
+                            self.cerebrum._find_tool(t_skill)
+                            if hasattr(self.cerebrum, "_find_tool")
+                            else self.cerebrum.tools.get(t_skill)
+                        )
+                        if t_obj is not None and hasattr(t_obj, "is_command_async"):
+                            inner_args = (args or {}).get("arguments")
+                            is_async = bool(
+                                t_obj.is_command_async(
+                                    t_cmd, inner_args if isinstance(inner_args, dict) else {}
+                                )
+                            )
+
                 import uuid
                 call_id = str(uuid.uuid4())[:8]
 
@@ -3580,11 +5041,22 @@ class AmityOrchestrator:
 
                 if getattr(self, '_is_sleep_cycle', False):
                     is_allowed = None
-                    checker = getattr(self.cerebrum, "is_tool_call_sleep_exempt", None)
-                    if callable(checker):
-                        res = checker(function_name)
-                        if isinstance(res, bool):
-                            is_allowed = res
+                    if function_name == "Tools_discover":
+                        is_allowed = True
+                    elif function_name == "Tools_invoke":
+                        # Outer Tools_invoke passes into Cerebrum dispatch ONLY so Cerebrum enforces
+                        # `is_tool_call_sleep_exempt(target)` on the inner `tool_name`.
+                        if hasattr(self.cerebrum, "_execute_tools_invoke"):
+                            is_allowed = True
+                        else:
+                            checker = getattr(self.cerebrum, "is_tool_call_sleep_exempt", None)
+                            is_allowed = bool(checker(invoked_target_fn)) if (callable(checker) and invoked_target_fn) else False
+                    else:
+                        checker = getattr(self.cerebrum, "is_tool_call_sleep_exempt", None)
+                        if callable(checker):
+                            res = checker(function_name)
+                            if isinstance(res, bool):
+                                is_allowed = res
                     if is_allowed is None:
                         from core.cerebrum import Tool
                         t_cls = Tool.get_tool_class(tool_name, agent_id=getattr(self, "agent_id", None))
@@ -3635,14 +5107,24 @@ class AmityOrchestrator:
                             (function_name, {"result": str(skill_result)}))
 
                     # Track Beat 3 synthesis writes (for synthesized N vs null-pass wake trace)
+                    eff_fn = invoked_target_fn if function_name == "Tools_invoke" and invoked_target_fn else function_name
+                    eff_args = (args or {}).get("arguments") if function_name == "Tools_invoke" else args
+                    if not isinstance(eff_args, dict):
+                        eff_args = {}
                     if (
                         getattr(self, "_is_sleep_cycle", False)
                         and getattr(self, "_sleep_phase", None) == "beat3"
-                        and function_name in (
-                            "MemPalace_add_memory",
-                            "MemPalace_add_short_term",
-                            "MemPalace_link_dialectic",
-                            "MemPalace_update_mirror",
+                        and (
+                            eff_fn in (
+                                "MemPalace_add_memory",
+                                "MemPalace_add_short_term",
+                                "MemPalace_link_dialectic",
+                                "MemPalace_update_mirror",
+                            )
+                            or (
+                                eff_fn == "Inquiry_manage"
+                                and str(eff_args.get("action", "")).strip().lower() not in ("list", "inspect", "")
+                            )
                         )
                     ):
                         res_ok = True
@@ -4080,6 +5562,9 @@ class AmityOrchestrator:
     def _finalize_shutdown(self):
         logging.info("System: Shutting down orchestrator...")
         self._shutdown_flag = True
+        shutdown_event = getattr(self, "_shutdown_event", None)
+        if shutdown_event is not None:
+            shutdown_event.set()
         organ_host = getattr(self, "organ_host", None)
         if organ_host is not None:
             try:
@@ -4108,9 +5593,15 @@ class AmityOrchestrator:
             self.on_shutdown_complete.emit()
 
     def _start_subagent_gc(self):
+        AmityOrchestrator._live_instances.add(self)
+        if getattr(self, "_shutdown_event", None) is None:
+            self._shutdown_event = threading.Event()
+
         def gc_loop():
+            shutdown_event = self._shutdown_event
             while not getattr(self, '_shutdown_flag', False):
-                time.sleep(60)
+                if shutdown_event.wait(60):
+                    break
                 if getattr(self, '_shutdown_flag', False):
                     break
                 now = time.time()
@@ -4121,7 +5612,12 @@ class AmityOrchestrator:
                 for sid in to_dispose:
                     logging.info(f"System: Auto-disposing idle subagent {sid}")
                     self.dispose_subagent(sid)
-        threading.Thread(target=gc_loop, daemon=True).start()
+        self._subagent_gc_thread = threading.Thread(
+            target=gc_loop,
+            daemon=True,
+            name=f"AmityGC-{getattr(self, 'agent_id', None) or 'default'}",
+        )
+        self._subagent_gc_thread.start()
 
     def _register_subagent_call_id(self, sid, call_id):
         if not call_id:

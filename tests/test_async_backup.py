@@ -8,8 +8,8 @@ import tempfile
 import shutil
 from unittest.mock import MagicMock, patch
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.backup_manager import (
     BackupTask,
@@ -58,13 +58,14 @@ def temp_backup_env(monkeypatch):
     shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def test_backup_task_and_manager_units():
+def test_backup_task_and_manager_units(tmp_path):
     """Unit tests for BackupTask state transitions and BackupTaskManager registry."""
+    backups_dir = str(tmp_path / "backups")
     task = BackupTask(
         task_id="backup_test_1",
         target="self",
         agent_id="agent_123",
-        destination_dir="/tmp/backups",
+        destination_dir=backups_dir,
         call_id="call_999"
     )
 
@@ -95,7 +96,7 @@ def test_backup_task_and_manager_units():
     # completed summary
     task.status = "completed"
     task.total_files = 12
-    task.created_paths = ["/tmp/backups/Nova-2026-10-05.oaa"]
+    task.created_paths = [os.path.join(backups_dir, "Nova-2026-10-05.oaa")]
     summary_completed = task.to_status_summary()
     assert "COMPLETED" in summary_completed
     assert "Nova-2026-10-05.oaa" in summary_completed
@@ -104,12 +105,12 @@ def test_backup_task_and_manager_units():
     mgr = BackupTaskManager.get_instance()
     assert mgr is BackupTaskManager.get_instance()
 
-    t1 = mgr.create_task("self", "aid_1", "/tmp")
+    t1 = mgr.create_task("self", "aid_1", backups_dir)
     assert t1.task_id == "backup_1"
     assert mgr.get_task("backup_1") is t1
     assert mgr.get_task() is t1  # most recent
 
-    t2 = mgr.create_task("all", None, "/tmp")
+    t2 = mgr.create_task("all", None, backups_dir)
     assert t2.task_id == "backup_2"
     assert mgr.get_task() is t2
     assert len(mgr.list_tasks()) == 2
@@ -396,6 +397,7 @@ def test_verify_snapshot_restore_required_inventory_fail_closed(temp_backup_env)
     assert "Backup validation failed" in msg2
 
 
+@pytest.mark.gui
 def test_gui_backup_worker_thread_cancellation(temp_backup_env):
     """Test BackupWorkerThread cancel() cooperative cancellation."""
     from gui.settings_panel import BackupWorkerThread

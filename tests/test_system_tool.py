@@ -4,7 +4,6 @@ import socket
 from unittest.mock import MagicMock, patch
 import pytest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.system_tool import SystemTool, get_internal_ip
 
@@ -174,6 +173,18 @@ def test_system_tool_contemplate():
     cerebrum_result_kwargs = cerebrum.execute_tool_call("System_contemplate", {"notes": "evaluating options"})
     assert "Contemplation cycle completed" in cerebrum_result_kwargs
 
+    # 6. Under core.low-token-mode, System_contemplate declaration is pruned while other System tools remain
+    from types import SimpleNamespace
+    ltm_orch = SimpleNamespace(
+        settings_manager=SimpleNamespace(get=lambda k, d=None: True if k == "core.low-token-mode" else d),
+        cerebrum=None,
+    )
+    ltm_tool = SystemTool(orchestrator=ltm_orch)
+    ltm_names = [d["name"] for d in ltm_tool.get_tool_declarations()]
+    assert "System_contemplate" not in ltm_names
+    assert "System_sleep" in ltm_names
+    assert "System_read_manual" in ltm_names
+
 
 def test_system_tool_sleep():
     """Verify System_sleep declaration, execution, guardrails, and Cerebrum routing."""
@@ -233,6 +244,5 @@ def test_system_tool_sleep():
     mock_orch.is_paused = True
     res_paused = tool_with_orch.execute("sleep")
     assert "Agent is paused" in res_paused
-
 
 

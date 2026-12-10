@@ -274,6 +274,54 @@ class OrganRuntime:
         res = self._call("get_post_turn_perception_updates", default={})
         return dict(res) if isinstance(res, dict) else {}
 
+    def get_inquiry_telemetry_summary(self, stalled_days_or_cycles: int = 7) -> Dict[str, int]:
+        self._require("memory_read")
+        res = self._call("get_inquiry_telemetry_summary", int(stalled_days_or_cycles or 7), default={})
+        return dict(res) if isinstance(res, dict) else {}
+
+    def get_active_inquiry_anchors(self, limit: int = 5) -> List[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call("get_active_inquiry_anchors", int(limit or 5), default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def list_inquiries(
+        self,
+        *,
+        status: Optional[str] = None,
+        domain: Optional[str] = None,
+        sphere_level: Optional[int] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call(
+            "list_inquiries",
+            status=status,
+            domain=domain,
+            sphere_level=sphere_level,
+            limit=limit,
+            default=[],
+        )
+        return list(res) if isinstance(res, list) else []
+
+    def inspect_inquiry(self, inquiry_id: str) -> Optional[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call("inspect_inquiry", inquiry_id, default=None)
+        return dict(res) if isinstance(res, dict) else None
+
+    def active_inference_read(self, op: str, **kwargs: Any) -> Any:
+        self._require("memory_read")
+        return self._call("active_inference_read", op, **kwargs)
+
+    def get_active_turn_interlocutors(self) -> List[str]:
+        self._require("memory_read")
+        res = self._call("get_active_turn_interlocutors", default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def get_active_inference_telemetry_summary(self) -> Dict[str, Any]:
+        self._require("memory_read")
+        res = self._call("get_active_inference_telemetry_summary", default={})
+        return dict(res) if isinstance(res, dict) else {}
+
     # --- memory_write ---
     def add_memory(self, content: str, **kwargs: Any) -> Any:
         self._require("memory_write")
@@ -286,6 +334,24 @@ class OrganRuntime:
     def update_mirror(self, perspective: str, **kwargs: Any) -> Any:
         self._require("memory_write")
         return self._call("update_mirror", perspective, **kwargs)
+
+    def mark_inquiry_surfaced(self, inquiry_id: str) -> Optional[Dict[str, Any]]:
+        self._require("memory_write")
+        res = self._call("mark_inquiry_surfaced", inquiry_id, default=None)
+        return dict(res) if isinstance(res, dict) else None
+
+    def sync_inquiry_setpoints(
+        self,
+        setpoints: Mapping[str, Tuple[List[str], float]],
+    ) -> Dict[str, float]:
+        self._require("memory_write")
+        res = self._call("sync_inquiry_setpoints", dict(setpoints), default={})
+        return dict(res) if isinstance(res, dict) else {}
+
+    def active_inference_write(self, op: str, **kwargs: Any) -> Any:
+        self._require("memory_write")
+        self._require("deliberation")
+        return self._call("active_inference_write", op, **kwargs)
 
     # --- interoception ---
     def get_fatigue(self) -> float:
@@ -352,6 +418,86 @@ class OrganRuntime:
     def read_manual(self, topic: str = "") -> str:
         self._require("deliberation")
         return str(self._call("read_manual", topic, default=""))
+
+    def run_shadow_audit(
+        self,
+        *,
+        persist_drawer: bool = False,
+        seed_inquiry: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        self._require("memory_read")
+        self._require("deliberation")
+        if persist_drawer or seed_inquiry:
+            self._require("memory_write")
+        res = self._call(
+            "run_shadow_audit",
+            persist_drawer=bool(persist_drawer),
+            seed_inquiry=bool(seed_inquiry),
+            default={},
+            **kwargs,
+        )
+        return dict(res) if isinstance(res, dict) else {}
+
+    def convene_council(self, **kwargs: Any) -> Dict[str, Any]:
+        self._require("deliberation")
+        self._require("memory_read")
+        res = self._call("convene_council", default={}, **kwargs)
+        return dict(res) if isinstance(res, dict) else {}
+
+    def get_council_dissents(self) -> List[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call("get_council_dissents", default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def record_deliberation_event(self, **kwargs: Any) -> None:
+        self._require("deliberation")
+        self._call("record_deliberation_event", **kwargs)
+
+    # --- Step 13: Dialectical Salons (read-only turn awareness) ---
+    def get_pending_salon_turns(self) -> List[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call("get_pending_salon_turns", default=[])
+        return list(res) if isinstance(res, list) else []
+
+    # --- Layer 0.5 Playbook (Step 14) ---
+    def render_playbook(
+        self,
+        *,
+        low_token_mode: bool = False,
+        max_bytes: Optional[int] = None,
+    ) -> str:
+        self._require("memory_read")
+        res = self._call(
+            "render_playbook",
+            low_token_mode=bool(low_token_mode),
+            max_bytes=max_bytes,
+            default="",
+        )
+        return str(res or "")
+
+    def get_playbook_due_reviews(self) -> List[Dict[str, Any]]:
+        self._require("memory_read")
+        res = self._call("get_playbook_due_reviews", default=[])
+        return list(res) if isinstance(res, list) else []
+
+    def record_playbook_blind_spot(
+        self,
+        falsifier_id: str,
+        summary: str,
+        *,
+        source: str = "shadow_audit",
+    ) -> Dict[str, Any]:
+        self._require("memory_write")
+        self._require("deliberation")
+        res = self._call(
+            "record_playbook_blind_spot",
+            falsifier_id,
+            summary,
+            source=source,
+            default={},
+        )
+        return dict(res) if isinstance(res, dict) else {}
 
     # --- pulse_emit ---
     def schedule_pulse(
@@ -784,6 +930,391 @@ def create_organ_runtime(
     def _get_agent_data_dir() -> str:
         return paths.get_agent_data_dir(eff_agent_id)
 
+    def _get_inquiry_ledger():
+        if orchestrator is not None and hasattr(orchestrator, "get_inquiry_ledger"):
+            return orchestrator.get_inquiry_ledger()
+        from core.inquiry_ledger import InquiryLedgerManager
+        return InquiryLedgerManager(agent_id=eff_agent_id, settings_manager=sm)
+
+    def _get_inquiry_telemetry_summary(stalled_days_or_cycles: int = 7) -> Dict[str, int]:
+        if not bool(_get_setting("core.inquiry.enabled", True)):
+            return {
+                "active_count": 0,
+                "germinating_count": 0,
+                "ethics_open_count": 0,
+                "stalled_count": 0,
+                "falsifier_hit_count": 0,
+            }
+        try:
+            agent_dir = paths.get_base_dir_for(eff_agent_id)
+            if not (
+                os.path.exists(os.path.join(agent_dir, "inquiries.json"))
+                or os.path.exists(os.path.join(agent_dir, "inquiries.db"))
+            ):
+                return {
+                    "active_count": 0,
+                    "germinating_count": 0,
+                    "ethics_open_count": 0,
+                    "stalled_count": 0,
+                    "falsifier_hit_count": 0,
+                }
+            return _get_inquiry_ledger().get_telemetry_summary(
+                stalled_days_or_cycles=int(stalled_days_or_cycles or 7)
+            )
+        except Exception:
+            return {
+                "active_count": 0,
+                "germinating_count": 0,
+                "ethics_open_count": 0,
+                "stalled_count": 0,
+                "falsifier_hit_count": 0,
+            }
+
+    def _get_active_inquiry_anchors(limit: int = 5) -> List[Dict[str, Any]]:
+        try:
+            agent_dir = paths.get_base_dir_for(eff_agent_id)
+            if not (
+                os.path.exists(os.path.join(agent_dir, "inquiries.json"))
+                or os.path.exists(os.path.join(agent_dir, "inquiries.db"))
+            ):
+                return []
+            return _get_inquiry_ledger().get_active_anchors(limit=int(limit or 5))
+        except Exception:
+            return []
+
+    def _list_inquiries(
+        *,
+        status: Optional[str] = None,
+        domain: Optional[str] = None,
+        sphere_level: Optional[int] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        try:
+            return _get_inquiry_ledger().list_inquiries(
+                status=status,
+                domain=domain,
+                sphere_level=sphere_level,
+                limit=limit,
+            )
+        except Exception:
+            return []
+
+    def _inspect_inquiry(inquiry_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return _get_inquiry_ledger().inspect_inquiry(inquiry_id)
+        except Exception:
+            return None
+
+    def _mark_inquiry_surfaced(inquiry_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return _get_inquiry_ledger().mark_surfaced(inquiry_id)
+        except Exception:
+            return None
+
+    def _sync_inquiry_setpoints(setpoints: Dict[str, Tuple[List[str], float]]) -> Dict[str, float]:
+        mp = _get_mempalace()
+        ml = getattr(mp, "morpho_layer", None) if mp is not None else None
+        registered: Dict[str, float] = {}
+        drawers_by_key: Dict[str, List[str]] = {}
+        for k, pair in (setpoints or {}).items():
+            if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+                continue
+            drawers, weight = pair[0], pair[1]
+            if drawers:
+                drawers_by_key[str(k)] = list(drawers)
+                registered[str(k)] = round(min(0.30, max(0.05, float(weight))), 4)
+        if ml is not None and hasattr(ml, "sync_inquiry_setpoints"):
+            try:
+                ml.sync_inquiry_setpoints(drawers_by_key)
+            except Exception:
+                pass
+        return registered
+
+    def _get_prediction_ledger():
+        if orchestrator is not None and hasattr(orchestrator, "get_prediction_ledger"):
+            cand = orchestrator.get_prediction_ledger()
+            if hasattr(cand, "predictions_path") and isinstance(getattr(cand, "predictions_path", None), str):
+                return cand
+        from pathlib import Path as _Path
+        from core.active_inference import PredictionLedger
+        mp = _get_mempalace()
+        raw_p = getattr(mp, "palace_path", None) if mp is not None else None
+        palace_p = str(raw_p) if isinstance(raw_p, (str, _Path)) else None
+        return PredictionLedger(palace_path=palace_p, agent_id=eff_agent_id, settings_manager=sm)
+
+    def _active_inference_read(op: str, **kwargs: Any) -> Any:
+        ledger = _get_prediction_ledger()
+        if op == "list_pending":
+            return ledger.list_pending(
+                perspective=kwargs.get("perspective"),
+                limit=kwargs.get("limit", 25),
+                now_utc=kwargs.get("now_utc"),
+            )
+        if op == "pending_for_interlocutor":
+            return ledger.get_pending_for_interlocutor(
+                kwargs.get("candidates") or [],
+                limit=kwargs.get("limit", 2),
+                now_utc=kwargs.get("now_utc"),
+            )
+        if op == "overconfidence_guard":
+            return ledger.inferred_overconfidence_guard(
+                sphere_level=kwargs.get("sphere_level"),
+                threshold=kwargs.get("threshold"),
+            )
+        if op == "stats":
+            return ledger.get_calibration_summary(now_utc=kwargs.get("now_utc"))
+        if op == "telemetry_summary":
+            return ledger.get_telemetry_summary(now_utc=kwargs.get("now_utc"))
+        raise ValueError(f"Unknown active_inference_read op: {op!r}")
+
+    def _active_inference_write(op: str, **kwargs: Any) -> Any:
+        ledger = _get_prediction_ledger()
+        if op == "predict":
+            return ledger.register_prediction(**kwargs)
+        if op == "calibrate":
+            return ledger.calibrate_prediction(**kwargs)
+        if op == "expire_stale":
+            return ledger.expire_stale_predictions(now_utc=kwargs.get("now_utc"))
+        raise ValueError(f"Unknown active_inference_write op: {op!r}")
+
+    def _get_active_turn_interlocutors() -> List[str]:
+        if orchestrator is not None and hasattr(orchestrator, "get_active_turn_interlocutors"):
+            res = orchestrator.get_active_turn_interlocutors()
+            return list(res) if isinstance(res, list) else []
+        return []
+
+    def _get_active_inference_telemetry_summary() -> Dict[str, Any]:
+        empty = {
+            "pending_count": 0,
+            "calibrated_count": 0,
+            "expired_count": 0,
+            "expired_ratio": 0.0,
+            "mean_brier": 0.0,
+            "inferred_overconfidence_spheres": [],
+            "max_inferred_overconfidence_bias": 0.0,
+            "recent_contradicted_count": 0,
+        }
+        if not bool(_get_setting("core.empathy.active_inference_enabled", True)):
+            return empty
+        try:
+            ledger = _get_prediction_ledger()
+            if not os.path.isfile(ledger.predictions_path):
+                return empty
+            return ledger.get_telemetry_summary()
+        except Exception:
+            return empty
+
+    def _run_shadow_audit(
+        *,
+        persist_drawer: bool = False,
+        seed_inquiry: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        if orchestrator is not None and hasattr(orchestrator, "run_shadow_audit"):
+            res = orchestrator.run_shadow_audit(
+                persist_drawer=persist_drawer,
+                seed_inquiry=seed_inquiry,
+                **kwargs,
+            )
+            return dict(res) if isinstance(res, dict) else {}
+        from core.shadow_audit import run_shadow_mirror_audit
+        mp = _get_mempalace()
+        palace_p = getattr(mp, "palace_path", None) if mp is not None else None
+        uid = getattr(orchestrator, "agent_uid", None) if orchestrator is not None else None
+        fat = kwargs.pop("fatigue_ratio_override", None)
+        if fat is None and orchestrator is not None and hasattr(orchestrator, "get_fatigue"):
+            try:
+                fat = float(orchestrator.get_fatigue())
+            except Exception:
+                fat = None
+        audit = run_shadow_mirror_audit(
+            agent_id=eff_agent_id,
+            agent_uid=uid,
+            palace_path=palace_p,
+            settings_manager=sm,
+            fatigue_ratio_override=fat,
+            chat_limit=kwargs.get("chat_limit", 30),
+            chatroom_limit=kwargs.get("chatroom_limit", 20),
+            archive_limit=kwargs.get("archive_limit", 10),
+            low_token_mode=kwargs.get("low_token_mode"),
+            fatigue_cutoff=kwargs.get("fatigue_cutoff"),
+            scheduled=bool(kwargs.get("scheduled", False)),
+            focus=str(kwargs.get("focus") or ""),
+            council_dissents=(
+                kwargs.get("council_dissents")
+                if kwargs.get("council_dissents") is not None
+                else _get_council_dissents()
+            ),
+            prior_audits=kwargs.get("prior_audits"),
+        )
+        out = audit.to_dict()
+        if not out.get("skipped_reason"):
+            drawer_id: Optional[str] = None
+            if persist_drawer and mp is not None and hasattr(mp, "add_memory"):
+                add_res = mp.add_memory(
+                    out["formatted_report"],
+                    wing="sanctuary",
+                    room="shadow_audits",
+                )
+                if isinstance(add_res, dict):
+                    drawer_id = str(add_res.get("id") or add_res.get("drawer_id") or "").strip() or None
+                elif isinstance(add_res, str) and add_res.strip():
+                    drawer_id = add_res.strip()
+                out["persisted_drawer_id"] = drawer_id
+            if seed_inquiry:
+                from engrams.organs.reflective_selfhood.engram.tool import _build_inquiry_payload
+                payload = _build_inquiry_payload(out, focus=str(kwargs.get("focus") or ""), drawer_id=drawer_id)
+                rec = _get_inquiry_ledger().open_inquiry(**payload)
+                if isinstance(rec, dict) and rec.get("id"):
+                    out["seeded_inquiry_id"] = rec["id"]
+        return out
+
+    def _get_council_dissents() -> List[Dict[str, Any]]:
+        if orchestrator is not None and hasattr(orchestrator, "get_council_dissents"):
+            try:
+                res = orchestrator.get_council_dissents()
+                return list(res) if isinstance(res, list) else []
+            except Exception:
+                return []
+        return []
+
+    def _record_deliberation_event(**kwargs: Any) -> None:
+        store = ts
+        if store is None:
+            try:
+                store = TelemetryStore(eff_agent_id)
+            except Exception:
+                return
+        if hasattr(store, "record_deliberation_event"):
+            store.record_deliberation_event(
+                kind=str(kwargs.get("kind") or "contemplate"),
+                effort_depth=str(kwargs.get("effort_depth") or "low"),
+                stance_count=int(kwargs.get("stance_count", 0) or 0),
+                tokens_spent=int(kwargs.get("tokens_spent", 0) or 0),
+                cross_model_used=bool(kwargs.get("cross_model_used", False)),
+                elapsed_ms=int(kwargs.get("elapsed_ms", 0) or 0),
+                aborted=bool(kwargs.get("aborted", False)),
+                skipped_reason=str(kwargs.get("skipped_reason") or ""),
+            )
+
+    def _convene_council(**kwargs: Any) -> Dict[str, Any]:
+        if orchestrator is not None and hasattr(orchestrator, "convene_council"):
+            res = orchestrator.convene_council(**kwargs)
+            return dict(res) if isinstance(res, dict) else {}
+        from core.internal_council import run_internal_council
+        topic = str(kwargs.get("topic") or "").strip()
+        inq_id = str(kwargs.get("inquiry_id") or kwargs.get("case_id") or "").strip()
+        inq_excerpt = _inspect_inquiry(inq_id) if inq_id else None
+        worker = None
+        if orchestrator is not None:
+            worker = getattr(orchestrator, "cognitive_worker", None) or getattr(orchestrator, "gemini_worker", None)
+        budget_posture = ""
+        if orchestrator is not None and hasattr(orchestrator, "get_household_budget_posture"):
+            try:
+                budget_posture = str(orchestrator.get_household_budget_posture() or "")
+            except Exception:
+                budget_posture = ""
+        else:
+            budget_posture = str(_get_setting("core.budget.posture", "") or "")
+        bill_cb = getattr(orchestrator, "add_fatigue", None) if orchestrator is not None else None
+        res_obj = run_internal_council(
+            topic,
+            settings_manager=sm,
+            worker=worker,
+            stances=kwargs.get("stances"),
+            cross_model=bool(kwargs.get("cross_model", False)),
+            inquiry_excerpt=inq_excerpt,
+            fatigue_ratio=_get_fatigue(),
+            budget_posture=budget_posture,
+            is_sleep_cycle=_is_sleep_cycle(),
+            timeout_s=kwargs.get("timeout_s"),
+            stance_runner=kwargs.get("stance_runner"),
+            bill_tokens_cb=bill_cb,
+        )
+        out = res_obj.to_dict()
+        _record_deliberation_event(
+            kind="council",
+            effort_depth="council",
+            stance_count=len(out.get("stances") or []),
+            tokens_spent=int(out.get("total_tokens", 0) or 0),
+            cross_model_used=bool(out.get("cross_model_used", False)),
+            elapsed_ms=int(out.get("elapsed_ms", 0) or 0),
+            aborted=bool(out.get("aborted", False)),
+            skipped_reason=str(out.get("skipped_reason") or ""),
+        )
+        return out
+
+    def _get_playbook_manager():
+        if orchestrator is not None and hasattr(orchestrator, "get_cognitive_playbook"):
+            return orchestrator.get_cognitive_playbook()
+        from core.cognitive_playbook import CognitivePlaybookManager
+        raw_cap = _get_setting("core.rsi.playbook_max_bytes", 2048)
+        try:
+            cap = int(raw_cap or 2048)
+        except (TypeError, ValueError):
+            cap = 2048
+        return CognitivePlaybookManager(eff_agent_id, max_bytes=cap)
+
+    def _render_playbook(*, low_token_mode: bool = False, max_bytes: Optional[int] = None) -> str:
+        if not bool(_get_setting("core.rsi.playbook_enabled", True)):
+            return ""
+        try:
+            pb = _get_playbook_manager()
+            return pb.render_playbook(
+                low_token_mode=bool(low_token_mode),
+                max_bytes_override=max_bytes,
+                caller_agent_id=eff_agent_id,
+            )
+        except Exception as exc:
+            logger.debug(f"OrganRuntime.render_playbook warning: {exc}")
+            return ""
+
+    def _get_playbook_due_reviews() -> List[Dict[str, Any]]:
+        if not bool(_get_setting("core.rsi.playbook_enabled", True)):
+            return []
+        try:
+            pb = _get_playbook_manager()
+            return pb.get_due_reviews(caller_agent_id=eff_agent_id)
+        except Exception as exc:
+            logger.debug(f"OrganRuntime.get_playbook_due_reviews warning: {exc}")
+            return []
+
+    def _record_playbook_blind_spot(
+        falsifier_id: str,
+        summary: str,
+        *,
+        source: str = "shadow_audit",
+    ) -> Dict[str, Any]:
+        pb = _get_playbook_manager()
+        return pb.record_blind_spot(
+            falsifier_id,
+            summary,
+            source=source,
+            low_token_mode=bool(_get_setting("core.low-token-mode", False)),
+            caller_agent_id=eff_agent_id,
+        )
+
+    def _get_pending_salon_turns() -> List[Dict[str, Any]]:
+        try:
+            db_path = paths.get_chatroom_db_path()
+            if not os.path.isfile(db_path):
+                return []
+            uid = ""
+            if orchestrator is not None:
+                raw_uid = getattr(orchestrator, "agent_uid", None)
+                if isinstance(raw_uid, str) and raw_uid.strip():
+                    uid = raw_uid.strip()
+            if not uid:
+                raw_uid = _get_setting("core.agent.uid", "")
+                if isinstance(raw_uid, str) and raw_uid.strip():
+                    uid = raw_uid.strip()
+            if not uid:
+                return []
+            from core.chatroom_manager import ChatroomManager
+            return ChatroomManager(db_path=db_path).get_pending_salon_turns_for_agent(uid)
+        except Exception:
+            return []
+
     handlers: Dict[str, Callable[..., Any]] = {
         "get_setting": _get_setting,
         "get_secret": _get_secret,
@@ -806,9 +1337,19 @@ def create_organ_runtime(
         "record_perception_trace": _record_perception_trace,
         "update_latest_perception_trace": _update_latest_perception_trace,
         "get_post_turn_perception_updates": _get_post_turn_perception_updates,
+        "get_inquiry_telemetry_summary": _get_inquiry_telemetry_summary,
+        "get_active_inquiry_anchors": _get_active_inquiry_anchors,
+        "list_inquiries": _list_inquiries,
+        "inspect_inquiry": _inspect_inquiry,
+        "active_inference_read": _active_inference_read,
+        "active_inference_write": _active_inference_write,
+        "get_active_turn_interlocutors": _get_active_turn_interlocutors,
+        "get_active_inference_telemetry_summary": _get_active_inference_telemetry_summary,
         "add_memory": _add_memory,
         "add_short_term": _add_short_term,
         "update_mirror": _update_mirror,
+        "mark_inquiry_surfaced": _mark_inquiry_surfaced,
+        "sync_inquiry_setpoints": _sync_inquiry_setpoints,
         "get_fatigue": _get_fatigue,
         "get_somatic_state": _get_somatic_state,
         "get_somatic_token_snapshot": _get_somatic_token_snapshot,
@@ -822,6 +1363,14 @@ def create_organ_runtime(
         "record_telemetry_metric": _record_telemetry_metric,
         "request_effort_override": _request_effort_override,
         "read_manual": _read_manual,
+        "run_shadow_audit": _run_shadow_audit,
+        "convene_council": _convene_council,
+        "get_council_dissents": _get_council_dissents,
+        "record_deliberation_event": _record_deliberation_event,
+        "get_pending_salon_turns": _get_pending_salon_turns,
+        "render_playbook": _render_playbook,
+        "get_playbook_due_reviews": _get_playbook_due_reviews,
+        "record_playbook_blind_spot": _record_playbook_blind_spot,
         "schedule_pulse": _schedule_pulse,
         "view_agenda": _view_agenda,
         "get_agent_data_dir": _get_agent_data_dir,

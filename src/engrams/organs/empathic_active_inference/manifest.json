@@ -1,0 +1,50 @@
+{
+  "manifest_version": 1,
+  "engram_id": "empathic_active_inference",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Empathic Active Inference & Calibration",
+  "description": "Selective closed-loop prediction and calibration engine across S1..S10 (Pillar 7 MemoryLens + DeliberationProtocol and Pillar 2 sleep-exempt ActiveInference_manage tool)",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.empathy.active_inference_enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.empathy.max_pending_per_entity": {
+      "type": "integer",
+      "default": 3
+    },
+    "core.empathy.default_ttl_days": {
+      "type": "integer",
+      "default": 14
+    },
+    "core.empathy.overconfidence_threshold": {
+      "type": "number",
+      "default": 0.25
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:ActiveInferenceTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:ActiveInferenceOrgan"
+    ]
+  },
+  "loading": "eager"
+}

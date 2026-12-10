@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QTextEdit, QTextBrowser, QProgressBar)
@@ -155,15 +156,17 @@ class AgentView(QWidget):
     ui_tool_finished = Signal(str)
     ui_listening_state_changed = Signal(bool)
     ui_speech_playback_state_changed = Signal(object)
+    BATCH_SIZE = 50
+    MAX_GUI_MESSAGES = 150
 
     def __init__(self, orchestrator: AmityOrchestrator, parent=None):
         super().__init__(parent)
         self.orchestrator = orchestrator
         self.settings_manager = orchestrator.settings_manager
         self.config_manager = ConfigManager()
+        self._cached_user_display_name = None
+        self._cached_config_stat = None
         self.chat_history_manager = getattr(orchestrator, 'chat_history_manager', None)
-        self.BATCH_SIZE = 50
-        self.MAX_GUI_MESSAGES = 150
         self._loaded_messages = []
         self._expanded_thought_cards = set()
         self._has_more_history = True
@@ -449,11 +452,11 @@ class AgentView(QWidget):
             self.visualizer.set_active(True)
             if was_at_bottom:
                 self._scroll_conversation_to_bottom()
-                QTimer.singleShot(0, self._scroll_conversation_to_bottom)
+                QTimer.singleShot(0, self, self._scroll_conversation_to_bottom)
         else:
             self.visualizer.set_active(False)
             self.visualizer.hide()
-        QTimer.singleShot(0, self.speech_button_manager.sync_buttons)
+        QTimer.singleShot(0, self, self.speech_button_manager.sync_buttons)
 
     def set_busy_state(self, busy: bool, speaking: bool = False):
         if self.orchestrator.is_paused:
@@ -652,11 +655,28 @@ class AgentView(QWidget):
     def _on_speech_card_stop_requested(self):
         SpeechPlaybackController.instance().stop_all_speech()
 
-    def _get_user_display_name(self) -> str:
+    def _get_user_display_name(self, force_refresh: bool = False) -> str:
         try:
-            return self.config_manager.get("user-full-name", "").strip() or "User"
+            config_file = getattr(self.config_manager, "config_file", None)
+            stat_sig = None
+            if config_file:
+                try:
+                    st = os.stat(config_file)
+                    stat_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    stat_sig = None
+            if (
+                not force_refresh
+                and self._cached_user_display_name is not None
+                and stat_sig == self._cached_config_stat
+            ):
+                return self._cached_user_display_name
+            name = (self.config_manager.get("user-full-name", "") or "").strip() or "User"
+            self._cached_user_display_name = name
+            self._cached_config_stat = stat_sig
+            return name
         except Exception:
-            return "User"
+            return self._cached_user_display_name or "User"
 
     def _classify_sender(self, sender: str, user_name: str) -> str:
         if sender == "Thoughts":
@@ -669,14 +689,15 @@ class AgentView(QWidget):
             return "system"
         return "agent"
 
-    def _is_speech_transcript_message(self, m: dict) -> bool:
+    def _is_speech_transcript_message(self, m: dict, user_name: str = None) -> bool:
         if not isinstance(m, dict):
             return False
         sender = m.get("sender", "Agent")
         content = (m.get("content") or "").strip()
         if not content:
             return False
-        user_name = self._get_user_display_name()
+        if user_name is None:
+            user_name = self._get_user_display_name()
         if self._classify_sender(sender, user_name) != "agent":
             return False
         msg_type = (m.get("message_type") or "").strip().lower()
@@ -812,7 +833,7 @@ class AgentView(QWidget):
 
         user_name = self._get_user_display_name()
         role = self._classify_sender(sender, user_name)
-        is_speech_card = self._is_speech_transcript_message(m)
+        is_speech_card = self._is_speech_transcript_message(m, user_name=user_name)
 
         if role == "interjection":
             display_name = f"{user_name} (Interjection)"

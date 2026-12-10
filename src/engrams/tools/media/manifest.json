@@ -25,5 +25,7 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "directory_summary": "read image/PDF/audio, generate image, transcribe audio"
 }

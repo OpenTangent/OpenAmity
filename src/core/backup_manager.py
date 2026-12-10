@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import stat
@@ -50,7 +51,7 @@ EXCLUDED_DIR_NAMES = {
     "browser_data", "audio_cache", "generated_media", "media", "web_cache",
     "whatsapp_data", "whatsapp_bridge"
 }
-EXCLUDED_ENGRAM_DIR_NAMES = {"__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".git"}
+EXCLUDED_ENGRAM_DIR_NAMES = {"__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".git", ".staging"}
 EXCLUDED_FILE_NAMES = {
     "SingletonLock", "SingletonCookie", "SingletonSocket",
     "daemon.pid", "daemon.port", ".last_engine_update",
@@ -78,10 +79,13 @@ REQUIRED_INVENTORY = [
 ]
 
 CORE_MEMORY_INVENTORY = [
-    "mempalace/identity.txt", "mempalace/mirrors.json", "mempalace/short_term_mem.json",
+    "mempalace/identity.txt", "mempalace/mirrors.json", "mempalace/predictions.json",
+    "mempalace/short_term_mem.json",
     "mempalace/short_term_archive.json", "mempalace/identity_approvals.json",
     "mempalace/identity_delta_journal.json", "mempalace/corpus_meta.json",
-    "mempalace/morpho_graph.db", "mempalace/chroma.sqlite3", "trajectory.db"
+    "mempalace/morpho_graph.db", "mempalace/chroma.sqlite3", "trajectory.db",
+    "inquiries.json", "inquiries.db",
+    "playbook.json", "self_experiment_state.json",
 ]
 
 
@@ -676,6 +680,8 @@ def _collect_bundled_tier2_engrams(
             continue
         if _should_exclude_dir(entry.name, "engrams"):
             continue
+        if entry.name == ".rollback":
+            continue
         manifest_path = os.path.join(entry.path, "manifest.json")
         if not os.path.isfile(manifest_path):
             continue
@@ -979,6 +985,33 @@ def _verify_staged_tier2_engrams(
             continue
         if entry.name.startswith((".staging_", ".rollback_")) or entry.name in EXCLUDED_ENGRAM_DIR_NAMES:
             return False, f"Disallowed staging/cache directory inside bundled Tier 2 engrams/: {entry.name}", 0
+        if entry.name == ".rollback":
+            # Step 15: .rollback/<engram_id>/ snapshots travel with .oaa v4; verify symlink-free & valid manifests
+            for rb_root, rb_dirs, rb_files in os.walk(entry.path, followlinks=False):
+                for d in rb_dirs:
+                    if os.path.islink(os.path.join(rb_root, d)):
+                        return False, f"Symlink directory forbidden inside Tier 2 engrams/.rollback/: {d}", 0
+                for f in rb_files:
+                    if os.path.islink(os.path.join(rb_root, f)):
+                        return False, f"Symlink file forbidden inside Tier 2 engrams/.rollback/: {f}", 0
+            for rb_entry in sorted(os.scandir(entry.path), key=lambda e: e.name):
+                if not rb_entry.is_dir(follow_symlinks=False):
+                    continue
+                rb_manifest_path = os.path.join(rb_entry.path, "manifest.json")
+                if os.path.isfile(rb_manifest_path):
+                    try:
+                        with open(rb_manifest_path, "r", encoding="utf-8") as mf:
+                            rb_manifest = json.load(mf)
+                        ok_rb, rb_errs = validate_manifest_dict(rb_manifest)
+                        if not ok_rb:
+                            return (
+                                False,
+                                f"Bundled rollback Tier 2 Engram '{rb_entry.name}' failed manifest.json validation: {'; '.join(rb_errs)}",
+                                0,
+                            )
+                    except Exception as rb_exc:
+                        return False, f"Bundled rollback Tier 2 Engram '{rb_entry.name}' has corrupt manifest.json: {rb_exc}", 0
+            continue
         discovered_dirs[entry.name] = entry.path
 
     # Verify every declared bundled Tier 2 Engram exists
@@ -1143,8 +1176,8 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
                     copied = os.path.join(target, name)
                     if _is_sqlite_db_file(name):
                         try:
-                            with sqlite3.connect(f"file:{os.path.abspath(original)}?mode=ro", uri=True, timeout=10) as src:
-                                with sqlite3.connect(copied) as dst:
+                            with contextlib.closing(sqlite3.connect(f"file:{os.path.abspath(original)}?mode=ro", uri=True, timeout=10)) as src:
+                                with contextlib.closing(sqlite3.connect(copied)) as dst:
                                     src.backup(dst)
                                     if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                                         raise RuntimeError(f"Snapshot database integrity failed: {original}")
@@ -1312,7 +1345,7 @@ def _create_agent_backup_from_source(
         db_rel = os.path.relpath(full_f, agent_dir).replace(os.sep, "/")
         db_key = legacy_db_keys.get(db_rel, db_rel)
         try:
-            with sqlite3.connect(f"file:{os.path.abspath(full_f)}?mode=ro", uri=True, timeout=2.0) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{os.path.abspath(full_f)}?mode=ro", uri=True, timeout=2.0)) as conn:
                 cur = conn.cursor()
                 u_ver = cur.execute("PRAGMA user_version").fetchone()[0]
                 p_cnt = cur.execute("PRAGMA page_count").fetchone()[0]
@@ -1324,7 +1357,7 @@ def _create_agent_backup_from_source(
     morpho_f = os.path.join(agent_dir, "mempalace", "morpho_graph.db")
     if os.path.exists(morpho_f):
         try:
-            with sqlite3.connect(f"file:{os.path.abspath(morpho_f)}?mode=ro", uri=True, timeout=2.0) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{os.path.abspath(morpho_f)}?mode=ro", uri=True, timeout=2.0)) as conn:
                 cur = conn.cursor()
                 row = cur.execute("SELECT value FROM morpho_meta WHERE key = 'corpus_revision'").fetchone()
                 if row:
@@ -1457,7 +1490,7 @@ def _create_agent_backup_from_source(
                 "store_versions": store_versions,
                 "bundled_tier2_engrams": bundled_tier2,
                 "required_engrams": required_tier1,
-                "excluded": sorted(list(EXCLUDED_DIR_NAMES | {"engrams/<id>/.cache"})),
+                "excluded": sorted(list(EXCLUDED_DIR_NAMES | {"engrams/<id>/.cache", "engrams/.staging"})),
                 "restore_notes": {
                     "whatsapp": "WhatsApp session data is excluded by default. Re-pair via QR code upon agent restore."
                 },
@@ -2072,10 +2105,23 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
             except Exception as me:
                 return {"valid": False, "error": f"Failed validating mempalace/mirrors.json: {me}"}
 
+        predictions_check_path = os.path.join(actual_root, "mempalace", "predictions.json")
+        if os.path.exists(predictions_check_path):
+            try:
+                with open(predictions_check_path, "r", encoding="utf-8") as pf:
+                    preds_data = json.load(pf)
+                if not isinstance(preds_data, dict) or not isinstance(preds_data.get("predictions"), list):
+                    return {
+                        "valid": False,
+                        "error": "Invalid mempalace/predictions.json structure: expected dict with 'predictions' list",
+                    }
+            except Exception as pe:
+                return {"valid": False, "error": f"Failed validating mempalace/predictions.json: {pe}"}
+
         traj_db_check_path = os.path.join(actual_root, "trajectory.db")
         if os.path.exists(traj_db_check_path):
             try:
-                with sqlite3.connect(f"file:{os.path.abspath(traj_db_check_path)}?mode=ro", uri=True) as conn:
+                with contextlib.closing(sqlite3.connect(f"file:{os.path.abspath(traj_db_check_path)}?mode=ro", uri=True)) as conn:
                     # On-disk trajectory.db intentionally retains the legacy 'aspirations' table name for Trajectory goals.
                     cols = {row[1] for row in conn.execute("PRAGMA table_info(aspirations)").fetchall()}
                     if cols and not {"id", "description", "why", "sphere_level"}.issubset(cols):

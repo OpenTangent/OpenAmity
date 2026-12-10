@@ -177,9 +177,8 @@ def test_audio_service_direct_multimodal_and_finish_listening():
     assert service.finish_flag is True
 
 
-def test_gui_coupled_controls_and_interjection_badge():
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+def test_gui_coupled_controls_and_interjection_badge(qapp):
+    app = qapp
 
     orch = AmityOrchestrator.__new__(AmityOrchestrator)
     orch.agent_id = "test_gui_agent"

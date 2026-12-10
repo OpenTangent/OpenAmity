@@ -1,5 +1,7 @@
 import os
 import base64
+import hmac
+import secrets
 import time
 import logging
 import urllib.parse
@@ -89,6 +91,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
     """Local HTTP request handler to capture OAuth2 authorization code callback."""
     code: Optional[str] = None
     error: Optional[str] = None
+    expected_state: Optional[str] = None
 
     def log_message(self, format, *args):
         # Suppress standard HTTP server access logs
@@ -99,6 +102,20 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
 
         if "code" in params:
+            if OAuthCallbackHandler.expected_state is not None:
+                received_state = params.get("state", [None])[0]
+                if not received_state or not hmac.compare_digest(
+                    str(received_state), str(OAuthCallbackHandler.expected_state)
+                ):
+                    OAuthCallbackHandler.error = "state_mismatch"
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<!DOCTYPE html><html><body><h2>Authentication Failed</h2>"
+                        b"<p>Error: OAuth state mismatch (CSRF check failed).</p></body></html>"
+                    )
+                    return
             OAuthCallbackHandler.code = params["code"][0]
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -200,8 +217,10 @@ def execute_desktop_oauth_flow(
     scopes = scopes or DEFAULT_EMAIL_SCOPES
     redirect_uri = f"http://localhost:{port}/callback"
 
+    csrf_state = secrets.token_urlsafe(24)
     OAuthCallbackHandler.code = None
     OAuthCallbackHandler.error = None
+    OAuthCallbackHandler.expected_state = csrf_state
 
     server = None
     for bind_host in ["127.0.0.1", "localhost", "0.0.0.0"]:
@@ -221,7 +240,8 @@ def execute_desktop_oauth_flow(
         "response_type": "code",
         "scope": " ".join(scopes),
         "access_type": "offline",
-        "prompt": "consent"
+        "prompt": "consent",
+        "state": csrf_state,
     }
     auth_url = f"{auth_uri}?{urllib.parse.urlencode(params)}"
 
@@ -238,6 +258,8 @@ def execute_desktop_oauth_flow(
         server.server_close()
     except Exception:
         pass
+    finally:
+        OAuthCallbackHandler.expected_state = None
 
     if OAuthCallbackHandler.error:
         return False, {"error": f"OAuth authorization denied: {OAuthCallbackHandler.error}"}

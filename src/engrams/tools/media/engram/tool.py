@@ -25,7 +25,7 @@ class MediaSkill(Tool):
     commands = ["read", "generate", "transcribe_audio"]
 
     def get_tool_declarations(self) -> List[Dict[str, Any]]:
-        return [
+        decls = [
             {
                 "name": "Media_read",
                 "description": "Load a local image, audio file, or PDF into multimodal context.",
@@ -38,20 +38,6 @@ class MediaSkill(Tool):
                         }
                     },
                     "required": ["file_path"]
-                }
-            },
-            {
-                "name": "Media_generate",
-                "description": "Generate an image into a temporary 24-hour cache (copy keepers to ~/Pictures/<YourName>/ or share before expiry).",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "prompt": {
-                            "type": "STRING",
-                            "description": "Image description."
-                        }
-                    },
-                    "required": ["prompt"]
                 }
             },
             {
@@ -69,6 +55,22 @@ class MediaSkill(Tool):
                 }
             }
         ]
+        if not self.is_low_token_mode():
+            decls.insert(1, {
+                "name": "Media_generate",
+                "description": "Generate an image into a temporary 24-hour cache (copy keepers to ~/Pictures/<YourName>/ or share before expiry).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "prompt": {
+                            "type": "STRING",
+                            "description": "Image description."
+                        }
+                    },
+                    "required": ["prompt"]
+                }
+            })
+        return decls
 
     def _save_generated_image(self, image: Image.Image) -> Dict[str, Any]:
         if not (self.orchestrator and getattr(self.orchestrator, 'agent_id', None)):

@@ -5,11 +5,10 @@ import shutil
 import time
 import json
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from config import paths
 from core.settings_manager import SettingsManager
 from core.orchestrator import AmityOrchestrator
@@ -25,15 +24,6 @@ from core.chatgpt_worker import ChatGptWorker
 from core.deepseek_worker import DeepSeekWorker
 from core.openrouter_worker import OpenRouterWorker
 from core.backup_manager import EXCLUDED_FILE_NAMES
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture

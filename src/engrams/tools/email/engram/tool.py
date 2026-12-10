@@ -82,6 +82,13 @@ def _resolve_attachment_path(raw_path: str, agent_name: str = "Agent") -> Option
         return None
 
     raw_path = str(raw_path).strip()
+    if not raw_path or "\x00" in raw_path:
+        return None
+    # Reject path traversal segments ('..') cleanly
+    norm_parts = raw_path.replace("\\", "/").split("/")
+    if ".." in norm_parts:
+        return None
+
     expanded = os.path.expanduser(raw_path)
     if os.path.isfile(expanded):
         return os.path.abspath(expanded)

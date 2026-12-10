@@ -6,6 +6,7 @@ import time
 import getpass
 import psutil
 import json
+import logging
 import urllib.request
 import threading
 from datetime import datetime
@@ -321,7 +322,7 @@ class SystemTool(Tool):
                     "required": ["topic"]
                 }
             },
-            {
+            *([] if self.is_low_token_mode() else [{
                 "name": "System_contemplate",
                 "description": "Contemplate deeply by escalating next-turn reasoning effort ('medium'|'high'|'max', auto-reverts; clamped under low-token or >=70% fatigue).",
                 "parameters": {
@@ -338,7 +339,7 @@ class SystemTool(Tool):
                         }
                     }
                 }
-            },
+            }]),
             {
                 "name": "System_sleep",
                 "description": "Enter silent Memory Consolidation (Sleep Cycle), resetting context and fatigue to 0%, or arm/cancel a deferred idle sleep latch (e.g. idle with no near pulses, elevated fatigue, or end of a milestone).",
@@ -1036,9 +1037,12 @@ class SystemTool(Tool):
 
         focus_clean = str(focus or "").strip()
 
-        # Check low-token-mode, fatigue ceiling (>= 70%), and Step 5 rolling household budget posture
+        # Check low-token-mode, fatigue ceiling (core.deliberation.council_fatigue_cutoff, default 0.70),
+        # contemplate_max_depth, and Step 5 rolling household budget posture
         is_low_token = False
         budget_posture = ""
+        contemplate_max_depth = "max"
+        fatigue_cutoff = 0.70
         try:
             sm = self._get_settings_manager() if self.orchestrator is not None else None
         except Exception:
@@ -1047,11 +1051,23 @@ class SystemTool(Tool):
             try:
                 is_low_token = bool(sm.get("core.low-token-mode", False))
                 budget_posture = str(sm.get("core.budget.posture", "") or "").strip().lower()
+                raw_max = str(sm.get("core.deliberation.contemplate_max_depth", "max") or "max").strip().lower()
+                if raw_max in ("medium", "high", "max"):
+                    contemplate_max_depth = raw_max
+                raw_cut = sm.get("core.deliberation.council_fatigue_cutoff", 0.70)
+                if isinstance(raw_cut, (int, float)) and not isinstance(raw_cut, bool):
+                    fatigue_cutoff = max(0.30, min(0.90, float(raw_cut)))
             except Exception:
                 pass
         elif getattr(self, "facade", None) is not None:
             is_low_token = bool(self.facade.get_setting("core.low-token-mode", False))
             budget_posture = str(self.facade.get_setting("core.budget.posture", "") or "").strip().lower()
+            raw_max = str(self.facade.get_setting("core.deliberation.contemplate_max_depth", "max") or "max").strip().lower()
+            if raw_max in ("medium", "high", "max"):
+                contemplate_max_depth = raw_max
+            raw_cut = self.facade.get_setting("core.deliberation.council_fatigue_cutoff", 0.70)
+            if isinstance(raw_cut, (int, float)) and not isinstance(raw_cut, bool):
+                fatigue_cutoff = max(0.30, min(0.90, float(raw_cut)))
 
         # Resolve live rolling household budget posture (TelemetryStore + rolling caps)
         if self.orchestrator is not None and hasattr(self.orchestrator, "get_household_budget_posture"):
@@ -1093,20 +1109,24 @@ class SystemTool(Tool):
             except Exception:
                 fatigue = 0.0
 
+        depth_rank = {"low": 0, "medium": 1, "high": 2, "max": 3}
         effective = requested
         clamp_reason = ""
         if is_low_token and requested != "low":
             effective = "low"
             clamp_reason = "core.low-token-mode is active"
-        elif fatigue >= 0.70 and requested != "low":
+        elif fatigue >= fatigue_cutoff and requested != "low":
             effective = "low"
-            clamp_reason = f"fatigue is {fatigue * 100.0:.0f}% (>= 70% threshold)"
+            clamp_reason = f"fatigue is {fatigue * 100.0:.0f}% (>= {fatigue_cutoff * 100.0:.0f}% threshold)"
         elif budget_posture in ("cap_reached", "hard_cap", "exhausted") and requested != "low":
             effective = "low"
             clamp_reason = f"household budget posture is '{budget_posture}'"
         elif budget_posture in ("conserve", "tight") and requested in ("high", "max"):
             effective = "low"
             clamp_reason = f"household budget posture is '{budget_posture}'"
+        elif depth_rank.get(requested, 1) > depth_rank.get(contemplate_max_depth, 3):
+            effective = contemplate_max_depth
+            clamp_reason = f"core.deliberation.contemplate_max_depth is '{contemplate_max_depth}'"
 
         applied = False
         worker = None
@@ -1121,6 +1141,52 @@ class SystemTool(Tool):
         elif getattr(self, "facade", None) is not None and self.facade.has_capability("deliberation"):
             res = self.facade.request_effort_override(effective)
             applied = res is not None
+
+        # Emit strictly non-PII deliberation telemetry event (Step 12 §3.4)
+        try:
+            ts_store = getattr(self.orchestrator, "telemetry_store", None) if self.orchestrator is not None else None
+            if ts_store is not None and hasattr(ts_store, "record_deliberation_event"):
+                ts_store.record_deliberation_event(
+                    kind="contemplate",
+                    effort_depth=effective,
+                    stance_count=0,
+                    tokens_spent=0,
+                    cross_model_used=False,
+                    elapsed_ms=0,
+                    aborted=False,
+                    skipped_reason="",
+                )
+            elif getattr(self, "facade", None) is not None and self.facade.has_capability("deliberation") and hasattr(self.facade, "record_deliberation_event"):
+                self.facade.record_deliberation_event(
+                    kind="contemplate",
+                    effort_depth=effective,
+                    stance_count=0,
+                    tokens_spent=0,
+                    cross_model_used=False,
+                    elapsed_ms=0,
+                    aborted=False,
+                    skipped_reason="",
+                )
+            elif self._get_agent_id():
+                from core.telemetry_store import TelemetryStore
+                TelemetryStore(agent_id=self._get_agent_id()).record_deliberation_event(
+                    kind="contemplate",
+                    effort_depth=effective,
+                    stance_count=0,
+                    tokens_spent=0,
+                    cross_model_used=False,
+                    elapsed_ms=0,
+                    aborted=False,
+                    skipped_reason="",
+                )
+        except Exception:
+            pass
+
+        # Concise local log trace (never polluting Speaker_*)
+        clamp_tag = f", clamped_from={requested}" if clamp_reason else ""
+        logging.getLogger("tool.System").info(
+            f"[Contemplate escalated: depth={effective}{clamp_tag}, applied={applied}]"
+        )
 
         focus_clause = f" Focus: {focus_clean}." if focus_clean else ""
         if clamp_reason:

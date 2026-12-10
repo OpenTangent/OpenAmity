@@ -188,6 +188,7 @@ class SleepContext:
     beat3_skip_reason: str = ""
     phase1_beat_ids: List[str] = field(default_factory=list)
     phase2_beat_ids: List[str] = field(default_factory=list)
+    active_perspectives: List[str] = field(default_factory=list)
 
     def to_organ_context(self) -> OrganContext:
         return OrganContext(
@@ -357,6 +358,7 @@ class SleepCycleCoordinator:
         session_episodes: int = 0,
         is_emergency_override: Optional[bool] = None,
         is_full_sleep_override: Optional[bool] = None,
+        active_perspectives: Optional[Sequence[str]] = None,
     ) -> SleepContext:
         is_emergency, is_full = classify_full_sleep(
             trigger_source=trigger_source,
@@ -388,6 +390,7 @@ class SleepCycleCoordinator:
             session_episodes=max(0, int(session_episodes or 0)),
             sleep_settings=self.load_sleep_settings(),
             sleep_started_ts=time.time(),
+            active_perspectives=[str(p).strip() for p in (active_perspectives or ()) if str(p or "").strip()],
         )
 
     # ------------------------------------------------------------------
@@ -495,6 +498,71 @@ class SleepCycleCoordinator:
             "It is time to consolidate and clear your active session memory."
         )
 
+    def _get_beat2_active_inference_fragment(self, ctx: SleepContext) -> str:
+        """Fetches optional Beat 2 Active Inference calibration reminder ('' when pending == 0)."""
+        if self.organ_host is not None and hasattr(self.organ_host, "get_organs"):
+            try:
+                for org in self.organ_host.get_organs() or []:
+                    if hasattr(org, "build_beat2_calibration_fragment") and callable(org.build_beat2_calibration_fragment):
+                        frag = org.build_beat2_calibration_fragment(
+                            active_perspectives=ctx.active_perspectives or None,
+                            low_token_mode=bool(ctx.low_token_mode),
+                        )
+                        return str(frag or "").strip()
+            except Exception as exc:
+                logger.debug(f"SleepCycleCoordinator: Beat 2 active inference organ fragment skipped: {exc}")
+
+        # Standalone fallback when no CognitiveOrganHost is mounted
+        try:
+            sm = self.settings_manager
+            if sm is not None and hasattr(sm, "get"):
+                if not bool(sm.get("core.empathy.active_inference_enabled", True)):
+                    return ""
+            from pathlib import Path as _Path
+            mp = self.mempalace_manager
+            raw_p = getattr(mp, "palace_path", None) if mp is not None else None
+            palace_p = str(raw_p) if isinstance(raw_p, (str, _Path)) else None
+            if not palace_p and self.agent_dir and isinstance(self.agent_dir, (str, _Path)):
+                palace_p = os.path.join(str(self.agent_dir), "mempalace")
+            if not palace_p or not os.path.isfile(os.path.join(palace_p, "predictions.json")):
+                return ""
+            from core.active_inference import PredictionLedger
+            ledger = PredictionLedger(
+                palace_path=palace_p,
+                agent_id=self.agent_id,
+                settings_manager=sm,
+            )
+            pending = ledger.list_pending(limit=25)
+            if not pending:
+                return ""
+            cap = 2 if ctx.low_token_mode else 5
+            chosen = pending[:cap]
+            if ctx.low_token_mode:
+                items_str = "; ".join(
+                    f"{p.get('id')}({p.get('perspective')}, conf={float(p.get('stated_confidence', 0.5)):.2f})"
+                    for p in chosen
+                )
+                return (
+                    f"   - Active Inference Calibration (Optional): Pending expectations ({items_str}). "
+                    "Calibrate any that received real evidence today via ActiveInference_manage(action='calibrate', ...)."
+                )
+            lines = ["   - Active Inference Calibration (Selective, Evidence-Based):"]
+            for item in chosen:
+                lines.append(
+                    f"     * [{item.get('id')} | {item.get('perspective')} | S{item.get('sphere_level', 2)} | "
+                    f"{item.get('basis', 'inferred')} | conf={float(item.get('stated_confidence', 0.5)):.2f}] "
+                    f"{str(item.get('expected_state') or '')[:120]}"
+                )
+            lines.append(
+                "     If today's logs provided concrete evidence for any pending expectation above, close the loop with "
+                "ActiveInference_manage(action='calibrate', prediction_id=..., outcome=..., lesson=...). "
+                "Leave untested expectations pending; do NOT manufacture routine predictions for every Mirror update."
+            )
+            return "\n".join(lines)
+        except Exception as exc:
+            logger.debug(f"SleepCycleCoordinator: Beat 2 fallback active inference skipped: {exc}")
+            return ""
+
     def build_phase1_prompt(self, ctx: SleepContext) -> Tuple[str, str, List[str]]:
         """Builds the Phase 1 consolidation prompt from resolved Phase 1 `ConsolidationBeat` organs."""
         entries = self._resolve_beat_entries()
@@ -515,8 +583,13 @@ class SleepCycleCoordinator:
                 organ_id, organ, mounted, hook_name="build_beat_prompt", fn=organ.build_beat_prompt, args=(ctx,)
             )
             if ok_prompt and isinstance(prompt_txt, str) and prompt_txt.strip():
+                section_text = prompt_txt.strip()
+                if organ_id == "beat_2_empathy_cone" or int(getattr(organ, "beat_order", 100)) == 2:
+                    ai_frag = self._get_beat2_active_inference_fragment(ctx)
+                    if ai_frag:
+                        section_text = f"{section_text}\n{ai_frag}"
                 active_ids.append(organ_id)
-                phase1_sections.append(prompt_txt.strip())
+                phase1_sections.append(section_text)
 
         opening = self._build_opening_text(ctx)
         body = "\n".join(phase1_sections)

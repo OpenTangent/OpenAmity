@@ -28,3 +28,9 @@ chroma.sqlite3
 logs/
 build-dir/
 .flatpak-builder/
+
+# Test & coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/

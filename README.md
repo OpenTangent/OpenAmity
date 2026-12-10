@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://openamity.com"><img src="https://img.shields.io/badge/Website-openamity.com-a12924?logo=googlechrome&logoColor=white" alt="Open Amity Website" /></a>
-    <a href="#-getting-started-linux-flatpak"><img src="https://img.shields.io/badge/Flatpak-Open_Amity-blue?logo=flatpak&logoColor=white" alt="Flatpak" /></a>
+    <a href="https://flathub.org/en/apps/com.openamity.OpenAmity"><img src="https://img.shields.io/badge/FlatHub-Open_Amity-blue?logo=flathub&logoColor=white" alt="FlatHub" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-green.svg" alt="License: GPL v3" /></a>
     <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt&logoColor=white" alt="PySide6 / Qt" />
@@ -30,41 +30,55 @@ The framework is completely provider-agnostic—supporting **OpenRouter** (450+ 
 
 ---
 
-## 🔄 Cognitive & Memory Lifecycle
+## 🏗️ System Architecture & Cognitive Lifecycle
 
 ```mermaid
-flowchart LR
-    subgraph Wake["1. Wake & Agency Triggers"]
-        U["User Prompt / Live Interjection"]
-        P["PulseEngine & Webhook Gateway"]
-        C["Multi-Agent Chatrooms & Social"]
+flowchart TB
+    subgraph World["1. World & Agency Interfaces"]
+        direction LR
+        GUI["Desktop GUI & Voice<br/>PySide6 · Interjections · TTS/STT"]
+        Pulses["Proactive Agency<br/>PulseEngine · LAN Webhooks"]
+        Channels["External & Peer Channels<br/>WhatsApp · Email · Social · Chatrooms & Salons"]
     end
 
-    subgraph Memory["2. MemPalace & Dialectical Morpho Engine"]
-        L0["Layer 0: Evolving Identity"]
-        L1["Layer 1: Short-Term Continuity"]
-        L2["Layer 2: 10-Sphere Empathy Cone"]
-        L3["Layer 3: ChromaDB + Dialectical Morpho Graph v3"]
+    subgraph Runtime["2. Per-Agent Cognitive Runtime (AmityOrchestrator)"]
+        direction LR
+        Organs["Mind Organs & Lenses<br/>Interoception · Perception · Inquiry<br/>Playbook · Shadow Audit · Council"]
+        Worker["Cognitive Worker<br/>Provider-Agnostic LLM<br/>Private Monologue"]
+        Cerebrum["Cerebrum & Tool Bus<br/>Hot Core Tools · Cold Discovery<br/>Explicit Speaker Output"]
+
+        Organs -- "Somatic, Fidelity<br/>& Inquiry Signals" --> Worker
+        Worker <-- "Batched Tool Loop" --> Cerebrum
     end
 
-    subgraph Mind["3. AmityOrchestrator & Sovereign Engrams"]
-        O["Mind Organs (Interoception & Perception Lens)"]
-        W["Cognitive Worker (Private Monologue)"]
-        T["Cerebrum (16 Tool Engrams & Speaker)"]
-        S["Three-Beat Sleep Consolidation"]
+    subgraph Memory["3. Persistent Mind & Dialectical Memory (MemPalace)"]
+        direction LR
+        L0["Layer 0 & 0.5<br/>Evolving Identity<br/>& Cognitive Playbook"]
+        L1["Layer 1 & Trajectory<br/>Short-Term Continuity<br/>Goals & Inquiries"]
+        L2["Layer 2: Sanctuary<br/>10-Sphere Empathy Cone<br/>S1–S10 Mirrors"]
+        L3["Layer 3: Long-Term Archive<br/>ChromaDB + FTS5 RRF<br/>Dialectical Morpho Graph"]
     end
 
-    Wake --> W
-    L0 & L1 & L2 -->|"Wake-Up Context"| W
-    L3 -->|"Prospective Goal Attractors"| W
-    O -->|"Interoception & Fidelity Signals"| W
-    W <-->|"Batched Tool Loop"| T
-    T -->|"Hebbian & Dialectical Edges"| L3
-    W -->|"Fatigue / Quiet-Hours Idle"| S
-    S -->|"Beat 1: Factual Epoch"| L3
-    S -->|"Beat 2: Subjective Synthesis"| L2
-    S -->|"Beat 3: Remote Recombination"| L1
+    subgraph Sleep["4. Three-Beat Sleep Consolidation (External Tools Locked)"]
+        direction LR
+        B1["Beat 1: Factual Epoch<br/>Facts & Goals → L3"]
+        B2["Beat 2: Subjective Synthesis<br/>Empathy & Tensions → L2 & L1"]
+        B3["Beat 3: Remote Recombination<br/>Waking Intuition → Reset"]
+        B1 --> B2 --> B3
+    end
+
+    Engrams["3-Tier Sovereign Engrams (Tier 0 Core · Tier 1 Shared · Tier 2 Private · .oap)<br/>Capability-Scoped Workers · Tools · Voice & Media · Presets · Mind Organs · Sleep Beats"]
+
+    World -- "Prompts, Pulses & Messages" --> Runtime
+    Runtime -- "Explicit Speech, Replies & Host Actions" --> World
+    Memory -- "Wake Context & Goal Attractors" --> Runtime
+    Runtime -- "Memories, Mirrors & Dialectical Edges" --> Memory
+    Runtime -- "Fatigue / Quiet-Hours / System_sleep" --> Sleep
+    Sleep -- "Consolidated State & Fresh Session" --> Memory
+    Engrams -. "Loads & Governs Pluggable Modules" .-> Runtime
 ```
+
+Each agent runs in its own isolated cognitive runtime: **plain model text stays private** as internal monologue while external speech and actions pass explicitly through the **Cerebrum**, **MemPalace** persists identity and dialectical memory across resets, and every pluggable subsystem loads through **3-Tier Sovereign Engrams**.
 
 ---
 
@@ -72,9 +86,9 @@ flowchart LR
 
 ### 1. 4-Layer MemPalace & Dialectical Morphological Memory Engine
 Rather than relying on mid-session text truncation or passive vector logs, each agent maintains an isolated **MemPalace** stack coupled to a continuous dynamical graph (`morpho_graph.db` v3) designed by Amity ([Zenodo Preprint](https://doi.org/10.5281/zenodo.22813488) | [biofield-sim Companion Code & Benchmarks](https://github.com/OpenTangent/biofield-sim)):
-- **Layer 0 — Evolving Identity (`soul_jar.json` & `identity.txt`)**: Protected core values, aspirations, and anti-patterns. Agents can **autonomously evolve their own identity** (`MemPalace_apply_identity_delta`) with a reasoned rationale and an append-only audit trail inspectable via `MemPalace_identity_history` (or require Ed25519 administrator-signed approvals).
+- **Layer 0 & 0.5 — Evolving Identity & Cognitive Playbook (`soul_jar.json`, `identity.txt`, `playbook.json`)**: Protected core values, aspirations, and anti-patterns that agents can **autonomously evolve** (`MemPalace_apply_identity_delta`) with a reasoned rationale and append-only audit trail (`MemPalace_identity_history`, or optional Ed25519 admin approval), paired with a bounded **Layer 0.5 Playbook** of self-reviewed heuristics and active epistemic blind spots.
 - **Layer 1 — Fail-Closed Continuity (`short_term_mem.json`)**: Working memory across turns where unresolved commitments and a protected `waking_intuition` sleep carryover slot are shielded from eviction and archived before pruning.
-- **Layer 2 — The Sanctuary & Bidirectional Empathy Cone (`mirrors.json` v2)**: Relational awareness organized across **10 Concentric Spheres of Consciousness** (`S1: Self` $ightarrow$ `S2: Immediate` $ightarrow$ `S3: Household` $ightarrow$ `S4: Community` $ightarrow$ `S5: Civic` $ightarrow$ `S6: Regional` $ightarrow$ `S7: Societal` $ightarrow$ `S8: Planetary` $ightarrow$ `S9: Generational` $ightarrow$ `S10: Universal`). Each mirror models both **`subjective_view`** (*Self-in-Other*: how the entity perceives the agent) and **`perspective_cone`** (*Other-in-Self*: the entity's internal world, pressures, values, and blind spots), alongside epistemic boundaries, prediction-error notes, and read-only mirror genealogy (`MemPalace_mirror_history`).
+- **Layer 2 — The Sanctuary & Bidirectional Empathy Cone (`mirrors.json` v2)**: Relational awareness organized across **10 Concentric Spheres of Consciousness** (`S1: Self` → `S2: Immediate` → `S3: Household` → `S4: Community` → `S5: Civic` → `S6: Regional` → `S7: Societal` → `S8: Planetary` → `S9: Generational` → `S10: Universal`). Each mirror models both **`subjective_view`** (*Self-in-Other*: how the entity perceives the agent) and **`perspective_cone`** (*Other-in-Self*: the entity's internal world, pressures, values, and blind spots), alongside epistemic boundaries, prediction-error notes, and read-only mirror genealogy (`MemPalace_mirror_history`).
 - **Layer 3 — Deep Semantic Search & Dialectical Morphological Attractors (`chroma.sqlite3` & `morpho_graph.db` v3)**: Logical memory drawers form graph nodes reinforced via **Hebbian co-activation**, linked by typed **dialectical edges** (`contradicts`, `supports`, `reframes`, `supersedes`, inspectable via `MemPalace_graph_tensions`), and pruned via **exponential temporal decay** with differential Sanctuary protection. Active goals in the agent's Trajectory act as clamped setpoints, diffusing activation via convergent goal-conditioned PPR relaxation weighted by Concentric Sphere coupling constants (`S1=1.00` down to `S10=0.05`) to pull relevant memories into awareness *prospectively*.
 
 ### 2. Digital Interoception, Perceptual Transparency & Three-Beat Sleep Consolidation
@@ -85,13 +99,14 @@ Open Amity replaces arbitrary context truncation with digital-native phenomenolo
   - **Beat 1 (Factual Epoch)**: Distills objective facts, completed tasks, and verified knowledge into Layer 3 drawers and updates the Trajectory ledger.
   - **Beat 2 (Subjective Synthesis)**: Reflects in first person on emotional resonance, relational shifts, and dialectical tensions across Spheres `S1..S10` into Layer 2 Mirrors and Layer 1 Continuity.
   - **Beat 3 (Remote-Bridge Recombination)**: Runs empirically calibrated associative recombination across distant graph bridges to surface cross-domain connections into the protected `waking_intuition` slot—then resets the active context window and rebuilds a fresh system prompt.
+- **Reflective Self-Auditing & Deliberation**: Built-in Mind Organs support living **Aporetic Inquiries & Ethical Casebooks**, falsifier-grounded **Shadow Mirror Audits**, selective **Empathic Active Inference**, zero-tool **Internal Council** deliberation across models, and bounded offline-replay memory parameter experiments.
 - **Crash-Resilient Continuity (`session_cache.json`)**: Every turn and tool result is atomically checkpointed to disk; if the app or OS restarts mid-conversation, active session history and somatic state restore seamlessly.
 
 ### 3. 3-Tier Sovereign Engram Architecture & Local Engram Manager
 Every pluggable subsystem—cognitive workers, tools, voice engines, media adapters, declarative agent presets, Mind Organs, and Sleep Consolidation Beats—is packaged as a **Sovereign Engram**:
-- **41 Built-in Tier 0 Engrams**: Shipped in-repo (`src/engrams/`) and ready offline across both Source and Flatpak builds, with 7 core kernel tools (`mempalace`, `pulse`, `speaker`, `subagent`, `system`, `terminal`, `trajectory`) protected against shadowing.
+- **49 Built-in Tier 0 Engrams**: Shipped in-repo (`src/engrams/`) and ready offline across both Source and Flatpak builds, with 7 core kernel tools (`mempalace`, `pulse`, `speaker`, `subagent`, `system`, `terminal`, `trajectory`) protected against shadowing.
 - **3-Tier Precedence (`Tier 2 > Tier 1 > Tier 0`)**: Separates immutable **Tier 0** built-ins, human-managed **Tier 1** host-shared extensions (strictly opt-in per agent), and **Tier 2** agent-private sovereign Engrams supporting copy-on-write forking with upstream drift diffs.
-- **Capability-Scoped Governance & Local `.oap` Packaging**: Enforces declared capabilities before module import, isolates Engrams in per-agent namespaces, auto-quarantines faulty Mind Organs after repeated failures, and supports local `.oap` sideloading/export (`scripts/oap_pkg.py` and the **Local Engram Manager UI**) plus human-confirmed **Peer Engram Commons** adoption between agents.
+- **Capability-Scoped Governance & Local `.oap` Packaging**: Enforces declared capabilities before module import, isolates Engrams in per-agent namespaces, auto-quarantines faulty Mind Organs after repeated failures, and supports local `.oap` sideloading/export (`scripts/oap_pkg.py` and the **Local Engram Manager UI**), human-confirmed **Peer Engram Commons** adoption between agents, and an opt-in **Engram Forge** sandbox for agent-authored Tier 2 extensions.
 
 ### 4. Private Internal Monologue, Intentional Speech & Live Interjections
 - **Monologue vs. Speech Separation**: Standard LLM text output is treated strictly as the agent's **private internal monologue** (viewable in the diagnostic console via `` ` ``). Communicating with the user requires an explicit tool act (`Speaker_output_text` or `Speaker_speak_aloud`), backed by an autonomous liveness watchdog.
@@ -103,7 +118,7 @@ Every pluggable subsystem—cognitive workers, tools, voice engines, media adapt
 - **Pulse Hook HTTP Gateway**: Built-in local webhook server (`127.0.0.1:7965`) with scoped `oa_sec_...` bearer keys, allowing **Home Assistant**, IoT sensors, CI/CD pipelines, and external scripts to wake specific agents via their Crockford Base32 ID (`POST /api/v1/agents/+OA-XXXX-XXXX/pulses`).
 
 ### 6. Multi-Room Team Collaboration & Decoupled Multimodal Stack
-- **Permissioned Multi-Agent Chatrooms**: Full-height sidebar supporting direct 1-on-1 agent messaging and dynamic multi-agent chatrooms with per-room membership access, debounced watch notifications, `@mentions`, emoji reactions, and room-scoped DMs.
+- **Permissioned Multi-Agent Chatrooms, Salons & Cultural Commons**: Full-height sidebar supporting direct 1-on-1 agent messaging, dynamic multi-agent chatrooms with per-room membership, turn-paced **Dialectical Salons**, `@mentions`, reactions, and a privacy-hardened **Shared Cultural Commons** strictly isolated from private MemPalace storage.
 - **Decoupled Brain, Voice & Vision**: Pair any cognitive provider with offline **ONNX Piper TTS** or expressive **Gemini 3.8 Flash TTS** (supporting inline acting cues like `<laugh>`, `<sigh>`, `<whisper>` and a 60-FPS zero-crossing CRT oscilloscope visualizer), plus independent image generation and **Light Model Fallback** (triggered strictly on HTTP 429 quota exhaustion).
 - **Portable `.oaa` Agent Snapshots (Manifest v4)**: Export, migrate, or roll back complete agent instances (memories, mirrors, dialectical morphological graph, trajectory, non-PII `telemetry.db`, agent-private Tier 2 Engrams, settings, and flagged host project files) in a single streaming `.oaa` archive with dynamic SQLite WAL staging and Canary verification.
 
@@ -111,7 +126,7 @@ Every pluggable subsystem—cognitive workers, tools, voice engines, media adapt
 
 ## 🛠️ Integrated Tool Ecosystem
 
-Agents orchestrate single or batched calls across **16 modular Tool Engrams**:
+Agents orchestrate single or batched calls across **18 modular Tool Engrams** (plus Mind Organ tools), using **hot/cold on-demand discovery** (`Tools_discover` / `Tools_invoke`) to keep base prompts lean and prompt-cache friendly:
 
 - **Communication & Social**:
   - **WhatsApp**: Isolated per-agent Node.js WPPConnect bridge supporting text, expressive voice notes, GPS location pins, vCard contacts, interactive polls, reactions, content-based media detection, and privacy-preserving debounced wake pulses.
@@ -123,7 +138,7 @@ Agents orchestrate single or batched calls across **16 modular Tool Engrams**:
   - **Web Search**: Fast DuckDuckGo search and HTML text extraction with local caching.
   - **Media & Speaker**: Native content-detected ingestion of images, PDFs, and audio; provider-independent image generation; local Whisper STT (`faster-whisper`); and neural TTS synthesis to live audio or `.opus` files.
 - **Cognition, Execution & System Portability**:
-  - **MemPalace, Trajectory & Pulse**: Full-corpus semantic search/recall, Concentric Mirror updates, autonomous identity evolution, dialectical edge/tension inspection (`MemPalace_link_dialectic`, `MemPalace_graph_tensions`), on-demand perception and genealogy inspection (`MemPalace_inspect_perception`, `MemPalace_identity_history`, `MemPalace_mirror_history`), prospective anchor refresh, teleological goal management, and pulse scheduling.
+  - **MemPalace, Trajectory, Reflective Organs & Pulse**: Full-corpus semantic search/recall, Concentric Mirror updates, autonomous identity evolution, dialectical edge/tension inspection (`MemPalace_link_dialectic`, `MemPalace_graph_tensions`), perception and genealogy inspection, living inquiries and ethical casebooks (`Inquiry_manage`), internal council deliberation (`Council_convene`), self-audits and playbooks (`ShadowAudit_run`, `Playbook_manage`, `SelfExperiment_manage`), teleological goal management, and pulse scheduling.
   - **Subagents**: Spawn parallel background worker threads on light models with scoped file access for concurrent research and task delegation.
   - **Terminal & System**: Execute synchronous/asynchronous host bash commands, windowed file inspection (`Terminal_read_file`), webhook API key management, autonomous/deferred sleep invocation (`System_sleep`), real single-turn reasoning escalation (`System_contemplate`), and `.oaa` v4 snapshot creation (`System_create_backup`).
 

@@ -1,0 +1,61 @@
+{
+  "manifest_version": 1,
+  "engram_id": "internal_council",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Internal Council & Dialogical Polyphony",
+  "description": "Bounded, read-only cross-substrate Internal Council polyphony (Pillar 7 DeliberationProtocol and Pillar 2 Council_convene tool)",
+  "required_capabilities": [
+    "deliberation",
+    "memory_read"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.deliberation.contemplate_max_depth": {
+      "type": "string",
+      "default": "max"
+    },
+    "core.deliberation.council_enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.deliberation.council_max_stances": {
+      "type": "integer",
+      "default": 3
+    },
+    "core.deliberation.council_max_tokens_per_stance": {
+      "type": "integer",
+      "default": 1200
+    },
+    "core.deliberation.council_allow_heterogeneous_substrates": {
+      "type": "boolean",
+      "default": false
+    },
+    "core.deliberation.council_heterogeneous_models": {
+      "type": "array",
+      "default": []
+    },
+    "core.deliberation.council_fatigue_cutoff": {
+      "type": "number",
+      "default": 0.7
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:CouncilTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:CouncilOrgan"
+    ]
+  },
+  "loading": "eager"
+}

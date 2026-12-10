@@ -32,6 +32,8 @@ class ChatroomBridgeSignals(QObject):
 class ChatroomView(QWidget):
     ui_event_received = Signal(dict)
     agent_tab_requested = Signal(str)
+    BATCH_SIZE = 50
+    MAX_GUI_MESSAGES = 150
 
     def __init__(self, agent_manager, parent=None, chatroom_id: int = 1):
         super().__init__(parent)
@@ -39,8 +41,6 @@ class ChatroomView(QWidget):
         self.chatroom_id = chatroom_id
         self.manager = ChatroomManager()
         self._uid_to_name_cache = {}
-        self.BATCH_SIZE = 50
-        self.MAX_GUI_MESSAGES = 150
         self._loaded_messages = []
         self._has_more_history = True
         self._is_loading_history = False

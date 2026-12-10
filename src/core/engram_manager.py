@@ -60,6 +60,10 @@ STATE_FILENAME = "engram_state.json"
 STATE_VERSION = 1
 
 
+_MANIFEST_PARSE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
+_MANIFEST_CACHE_LOCK = threading.Lock()
+
+
 class EngramError(RuntimeError):
     """Base error for Engram management operations."""
 
@@ -112,6 +116,25 @@ class ResolvedEngram:
     def pillars(self) -> Dict[str, List[str]]:
         raw = self.manifest.get("pillars", {})
         return {k: list(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    @property
+    def loading(self) -> str:
+        raw = self.manifest.get("loading")
+        if isinstance(raw, str) and raw.strip().lower() in ("eager", "deferred"):
+            return raw.strip().lower()
+        return "deferred"
+
+    @property
+    def hot_commands(self) -> Tuple[str, ...]:
+        raw = self.manifest.get("hot_commands")
+        if isinstance(raw, list):
+            return tuple(str(c).strip() for c in raw if isinstance(c, str) and c.strip())
+        return ()
+
+    @property
+    def directory_summary(self) -> str:
+        raw = self.manifest.get("directory_summary")
+        return raw.strip() if isinstance(raw, str) else ""
 
 
 @dataclass(frozen=True)
@@ -511,18 +534,39 @@ class EngramManager:
 
         def _try_register_entry(entry: os.DirEntry) -> bool:
             manifest_path = os.path.join(entry.path, "manifest.json")
-            if not os.path.isfile(manifest_path):
-                return False
             try:
-                with open(manifest_path, "r", encoding="utf-8") as mf:
-                    manifest = json.load(mf)
-            except Exception as exc:
-                logger.warning(f"EngramManager: Corrupt manifest in {entry.path}: {exc}")
-                return True
-            ok, errs = validate_manifest_dict(manifest)
-            if not ok:
-                logger.warning(f"EngramManager: Invalid manifest in {entry.path}: {errs}")
-                return True
+                st = os.stat(manifest_path)
+            except OSError:
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return False
+
+            abs_manifest = os.path.abspath(manifest_path)
+            cache_key = (st.st_mtime_ns, st.st_size)
+            with _MANIFEST_CACHE_LOCK:
+                cached = _MANIFEST_PARSE_CACHE.get(abs_manifest)
+            if cached is not None and cached[0] == cache_key[0] and cached[1] == cache_key[1]:
+                manifest = cached[2]
+                if manifest is None:
+                    return True
+            else:
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as mf:
+                        manifest = json.load(mf)
+                except Exception as exc:
+                    logger.warning(f"EngramManager: Corrupt manifest in {entry.path}: {exc}")
+                    with _MANIFEST_CACHE_LOCK:
+                        _MANIFEST_PARSE_CACHE[abs_manifest] = (cache_key[0], cache_key[1], None)
+                    return True
+                ok, errs = validate_manifest_dict(manifest)
+                if not ok:
+                    logger.warning(f"EngramManager: Invalid manifest in {entry.path}: {errs}")
+                    with _MANIFEST_CACHE_LOCK:
+                        _MANIFEST_PARSE_CACHE[abs_manifest] = (cache_key[0], cache_key[1], None)
+                    return True
+                with _MANIFEST_CACHE_LOCK:
+                    _MANIFEST_PARSE_CACHE[abs_manifest] = (cache_key[0], cache_key[1], manifest)
+
             engram_id = manifest["engram_id"]
             if engram_id != entry.name:
                 logger.warning(
@@ -670,7 +714,7 @@ class EngramManager:
                     atomic_json_write(state_path, state)
 
     def restore_engram_rollback(self, agent_id: str, engram_id: str) -> Optional[str]:
-        """Restores the newest valid `.rollback_*` snapshot matching `engram_id` if present.
+        """Restores the newest valid `.rollback/<engram_id>` or `.rollback_*` snapshot if present.
 
         Returns the restored manifest `version` string, or `None` if no valid rollback exists.
         """
@@ -684,31 +728,43 @@ class EngramManager:
         with self._lock:
             with state_barrier(barrier_root):
                 candidates: List[Tuple[float, str, Dict[str, Any]]] = []
+
+                def _consider_candidate(cand_path: str) -> None:
+                    if os.path.islink(cand_path) or not os.path.isdir(cand_path):
+                        return
+                    manifest_path = os.path.join(cand_path, "manifest.json")
+                    if not os.path.isfile(manifest_path):
+                        return
+                    try:
+                        with open(manifest_path, "r", encoding="utf-8") as mf:
+                            manifest = json.load(mf)
+                    except Exception:
+                        return
+                    ok, _ = validate_manifest_dict(manifest)
+                    if not ok or manifest.get("engram_id") != engram_id:
+                        return
+                    try:
+                        mtime = os.lstat(cand_path).st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, cand_path, manifest))
+
+                # Step 15 canonical rollback path: <agent_engrams_dir>/.rollback/<engram_id>/
+                canonical_rb = os.path.join(tier_root, ".rollback", engram_id)
+                if os.path.exists(canonical_rb):
+                    _consider_candidate(canonical_rb)
+
+                # Legacy canary rollback snapshots: <agent_engrams_dir>/.rollback_<uuid>/
                 try:
                     entries = list(os.scandir(tier_root))
                 except OSError:
-                    return None
+                    entries = []
                 for entry in entries:
                     if not entry.name.startswith(".rollback_"):
                         continue
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    manifest_path = os.path.join(entry.path, "manifest.json")
-                    if not os.path.isfile(manifest_path):
-                        continue
-                    try:
-                        with open(manifest_path, "r", encoding="utf-8") as mf:
-                            manifest = json.load(mf)
-                    except Exception:
-                        continue
-                    ok, _ = validate_manifest_dict(manifest)
-                    if not ok or manifest.get("engram_id") != engram_id:
-                        continue
-                    try:
-                        mtime = entry.stat(follow_symlinks=False).st_mtime
-                    except OSError:
-                        mtime = 0.0
-                    candidates.append((mtime, entry.path, manifest))
+                    _consider_candidate(entry.path)
 
                 if not candidates:
                     return None
@@ -1070,10 +1126,13 @@ class EngramManager:
         agent_id: Optional[str] = None,
         enable_for_agent: bool = True,
         extra_state_meta: Optional[Dict[str, Any]] = None,
+        preserve_rollback: bool = False,
     ) -> str:
         """Atomically swaps `staging_dir` into `<tier_root>/<engram_id>` under `state_barrier`.
 
         Rotates any existing version to `.rollback_<uuid>` and restores it cleanly on failure.
+        When `preserve_rollback=True` (used by Step 15 EngramForge), retains the displaced
+        prior version at `<tier_root>/.rollback/<engram_id>/` for manual or auto-quarantine rollback.
         """
         live_dir = os.path.join(tier_root, engram_id)
         rollback_dir = os.path.join(tier_root, f".rollback_{uuid.uuid4().hex[:12]}")
@@ -1102,6 +1161,7 @@ class EngramManager:
                     state = self.load_agent_state(agent_id)
                     state.setdefault("installed", {})[engram_id] = record
                     state.setdefault("quarantined", {}).pop(engram_id, None)
+                    state.setdefault("consecutive_faults", {})[engram_id] = 0
                     if enable_for_agent and engram_id in state.get("disabled_engrams", []):
                         state["disabled_engrams"] = [
                             x for x in state["disabled_engrams"] if x != engram_id
@@ -1143,9 +1203,24 @@ class EngramManager:
                 if os.path.exists(staging_dir):
                     shutil.rmtree(staging_dir, ignore_errors=True)
 
-            # Commit succeeded; remove rollback directory
+            # Commit succeeded; either preserve prior version in .rollback/<engram_id>/ or remove it
             if had_previous and os.path.exists(rollback_dir):
-                shutil.rmtree(rollback_dir, ignore_errors=True)
+                if preserve_rollback:
+                    rb_parent = os.path.join(tier_root, ".rollback")
+                    os.makedirs(rb_parent, exist_ok=True)
+                    canonical_rb = os.path.join(rb_parent, engram_id)
+                    stale_rb = os.path.join(rb_parent, f".stale_{engram_id}_{uuid.uuid4().hex[:8]}")
+                    try:
+                        if os.path.exists(canonical_rb):
+                            os.replace(canonical_rb, stale_rb)
+                        os.replace(rollback_dir, canonical_rb)
+                    finally:
+                        if os.path.exists(stale_rb):
+                            shutil.rmtree(stale_rb, ignore_errors=True)
+                        if os.path.exists(rollback_dir):
+                            shutil.rmtree(rollback_dir, ignore_errors=True)
+                else:
+                    shutil.rmtree(rollback_dir, ignore_errors=True)
 
         if agent_id:
             self.unload_engram_modules(agent_id, engram_id)

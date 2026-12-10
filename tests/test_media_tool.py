@@ -8,7 +8,6 @@ import urllib.error
 import pytest
 from PIL import Image
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.media_tool import MediaSkill
 
@@ -84,6 +83,11 @@ def test_media_generate_missing_prompt(media_tool_fixture):
 def test_media_generate_low_token_mode(media_tool_fixture):
     tool, _, stored_settings, _ = media_tool_fixture
     stored_settings["core.low-token-mode"] = True
+
+    decl_names = [d["name"] for d in tool.get_tool_declarations()]
+    assert "Media_generate" not in decl_names
+    assert "Media_read" in decl_names
+    assert "Media_transcribe_audio" in decl_names
 
     res = tool.execute("generate", prompt="A neon sunset")
     assert "Error: Media_generate is disabled when Low Token Mode is active." in res["result"]
@@ -658,7 +662,5 @@ def test_media_read_accepts_audio_saved_with_bin_extension(media_tool_fixture, t
     res = tool.execute("read", file_path=str(opus_file))
     assert res["result"] == f"Successfully attached media file: {str(opus_file)}"
     assert res["media"] == [str(opus_file)]
-
-
 
 

@@ -26,5 +26,13 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "run",
+    "read_file",
+    "run_async",
+    "check_status"
+  ],
+  "directory_summary": "kill_task, flag_for_backup"
 }

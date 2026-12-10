@@ -1,8 +1,6 @@
 import sys
 import os
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.uid_generator import generate_agent_uid, is_valid_agent_uid, CROCKFORD_BASE32_ALPHABET
 

@@ -24,5 +24,11 @@
     "gui": [],
     "agents": [],
     "cognitive_organs": []
-  }
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "speak_aloud",
+    "output_text"
+  ],
+  "directory_summary": "TTS to .opus file (speak_to_file)"
 }

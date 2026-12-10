@@ -16,8 +16,6 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QMouseEvent, QTextTable
 from PySide6.QtWidgets import QApplication
 
-# Add src to sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.cerebrum import Tool
 from core.chat_history_manager import ChatHistoryManager
@@ -30,14 +28,6 @@ from gui.chat_formatter import (
     thought_card_id_at_viewport_pos,
 )
 from gui.logger_formatter import QtLoggingHandler
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    yield app
 
 
 @pytest.fixture

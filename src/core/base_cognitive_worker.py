@@ -29,6 +29,77 @@ logger = logging.getLogger("core.base_cognitive_worker")
 VALID_EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "max")
 
 
+def safe_nonneg_int(val: Any) -> int:
+    """Safely coerces a numeric scalar (excluding bools/mocks) to a non-negative int."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def compute_effective_billed_tokens(
+    *,
+    uncached_input_tokens: int = 0,
+    cached_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    output_tokens: int = 0,
+    additive_thoughts_tokens: int = 0,
+) -> int:
+    """Computes cache-weighted effective billed tokens across LLM providers.
+
+    Formula:
+        uncached_in + int(round(1.25 * cache_write)) + int(round(0.10 * cached_read))
+        + output + additive_thoughts
+
+    `additive_thoughts_tokens` should only be non-zero for providers whose reported
+    `output_tokens` excludes reasoning/thoughts tokens (e.g., Gemini `thoughts_token_count`).
+    """
+    u_in = safe_nonneg_int(uncached_input_tokens)
+    c_read = safe_nonneg_int(cached_read_tokens)
+    c_write = safe_nonneg_int(cache_write_tokens)
+    out = safe_nonneg_int(output_tokens)
+    add_th = safe_nonneg_int(additive_thoughts_tokens)
+    return u_in + int(round(1.25 * c_write)) + int(round(0.10 * c_read)) + out + add_th
+
+
+@dataclass(frozen=True)
+class TurnUsage:
+    """Structured per-turn real API token and prompt-cache telemetry.
+
+    Maintains a clean channel split between real provider billing / cache metrics
+    (for Household Budget and diagnostics) and marginal session-fatigue deltas
+    (`fatigue_delta_tokens`, for somatic fatigue).
+    """
+
+    provider_id: str
+    model_id: str = ""
+    prompt_tokens: int = 0
+    uncached_input_tokens: int = 0
+    cached_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    thoughts_tokens: int = 0
+    total_api_tokens: int = 0
+    effective_billed_tokens: int = 0
+    fatigue_delta_tokens: int = 0
+    estimated: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "provider_id": str(self.provider_id or "").strip().lower(),
+            "model_id": str(self.model_id or "").strip(),
+            "prompt_tokens": safe_nonneg_int(self.prompt_tokens),
+            "uncached_input_tokens": safe_nonneg_int(self.uncached_input_tokens),
+            "cached_read_tokens": safe_nonneg_int(self.cached_read_tokens),
+            "cache_write_tokens": safe_nonneg_int(self.cache_write_tokens),
+            "output_tokens": safe_nonneg_int(self.output_tokens),
+            "thoughts_tokens": safe_nonneg_int(self.thoughts_tokens),
+            "total_api_tokens": safe_nonneg_int(self.total_api_tokens),
+            "effective_billed_tokens": safe_nonneg_int(self.effective_billed_tokens),
+            "fatigue_delta_tokens": safe_nonneg_int(self.fatigue_delta_tokens),
+            "estimated": bool(self.estimated),
+        }
+
+
 @dataclass(frozen=True)
 class SubstrateSnapshot:
     """Immutable snapshot describing the active cognitive substrate ("Light Source")."""
@@ -98,7 +169,8 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
     """Abstract base class for Pillar 1 Cognitive Worker Engrams.
 
     Subclasses must preserve Open Amity's cognitive reliability guarantees:
-    - Signals: `thought_received`, `tokens_consumed`, `error_occurred` (and optional `speech_received`, `substrate_changed`)
+    - Signals: `thought_received`, `tokens_consumed`, `usage_reported`, `error_occurred`
+      (and optional `speech_received`, `substrate_changed`)
     - Session lifecycle: `start_session`, `stop_session`, `abort`, `send_prompt`,
       `send_function_responses`, `update_system_instruction`, `get_session_history`,
       `set_session_history`
@@ -118,6 +190,8 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
             self.thought_received = Signal()
         if not hasattr(self, "tokens_consumed") or self.tokens_consumed is None:
             self.tokens_consumed = Signal()
+        if not hasattr(self, "usage_reported") or self.usage_reported is None:
+            self.usage_reported = Signal()
         if not hasattr(self, "error_occurred") or self.error_occurred is None:
             self.error_occurred = Signal()
         if not hasattr(self, "substrate_changed") or self.substrate_changed is None:
@@ -130,6 +204,7 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
         self._turn_modality_fidelity: List[Any] = []
         self._turn_media_culled_count: int = 0
         self._turn_media_culled_types: List[str] = []
+        self._turn_media_culled_bytes: int = 0
         self._turn_cache_miss_tokens: int = 0
 
     def _get_perception_lock(self) -> threading.RLock:
@@ -164,13 +239,65 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
             self._turn_modality_fidelity = []
             return buf
 
-    def record_media_culling(self, count: int, media_types: Iterable[str] = ()) -> None:
+    @staticmethod
+    def _estimate_media_part_bytes(part: Any) -> int:
+        """Estimates serialized payload bytes for a culled multimodal content part."""
+        try:
+            if isinstance(part, dict):
+                ptype = part.get("type")
+                if ptype == "image_url":
+                    img = part.get("image_url")
+                    url = img.get("url", "") if isinstance(img, dict) else ""
+                    if isinstance(url, str) and url:
+                        return len(url.encode("utf-8"))
+                elif ptype == "input_audio":
+                    aud = part.get("input_audio")
+                    data = aud.get("data", "") if isinstance(aud, dict) else ""
+                    if isinstance(data, str) and data:
+                        return len(data.encode("utf-8"))
+                elif ptype == "file":
+                    fobj = part.get("file")
+                    fdata = fobj.get("file_data", "") if isinstance(fobj, dict) else ""
+                    if isinstance(fdata, str) and fdata:
+                        return len(fdata.encode("utf-8"))
+                elif ptype in ("image", "document"):
+                    src = part.get("source")
+                    data = src.get("data", "") if isinstance(src, dict) else ""
+                    if isinstance(data, str) and data:
+                        return len(data.encode("utf-8"))
+                import json as _json
+                return len(_json.dumps(part, default=str).encode("utf-8"))
+
+            inline_data = getattr(part, "inline_data", None)
+            if inline_data is not None:
+                raw = getattr(inline_data, "data", None)
+                if isinstance(raw, (bytes, bytearray)):
+                    return len(raw)
+                if isinstance(raw, str):
+                    return len(raw.encode("utf-8"))
+            file_data = getattr(part, "file_data", None)
+            if file_data is not None:
+                uri = getattr(file_data, "file_uri", None)
+                if isinstance(uri, str) and uri:
+                    return len(uri.encode("utf-8"))
+        except Exception:
+            pass
+        return 0
+
+    def record_media_culling(
+        self,
+        count: int,
+        media_types: Iterable[str] = (),
+        dropped_bytes: int = 0,
+    ) -> None:
         """Records older media attachments evicted by `_cull_old_media()` during this turn."""
         n = max(0, int(count or 0))
         if n <= 0:
             return
+        b = max(0, int(dropped_bytes or 0))
         with self._get_perception_lock():
             self._turn_media_culled_count = int(getattr(self, "_turn_media_culled_count", 0) or 0) + n
+            self._turn_media_culled_bytes = int(getattr(self, "_turn_media_culled_bytes", 0) or 0) + b
             existing = list(getattr(self, "_turn_media_culled_types", None) or [])
             for mt in media_types or ():
                 if mt:
@@ -178,13 +305,15 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
             self._turn_media_culled_types = existing
 
     def consume_media_culling(self) -> Dict[str, Any]:
-        """Drains and returns media culling counts accumulated during the active turn."""
+        """Drains and returns media culling counts and bytes accumulated during the active turn."""
         with self._get_perception_lock():
             count = int(getattr(self, "_turn_media_culled_count", 0) or 0)
+            dropped_bytes = int(getattr(self, "_turn_media_culled_bytes", 0) or 0)
             types_list = sorted(set(getattr(self, "_turn_media_culled_types", None) or []))
             self._turn_media_culled_count = 0
+            self._turn_media_culled_bytes = 0
             self._turn_media_culled_types = []
-            return {"count": count, "types": types_list}
+            return {"count": count, "types": types_list, "dropped_bytes": dropped_bytes}
 
     def record_cache_miss_tokens(self, tokens: int) -> None:
         """Records prompt-cache miss tokens (e.g. during `System_contemplate` depth escalation)."""
@@ -200,6 +329,43 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
             val = int(getattr(self, "_turn_cache_miss_tokens", 0) or 0)
             self._turn_cache_miss_tokens = 0
             return val
+
+    def _emit_turn_usage(
+        self,
+        usage: TurnUsage,
+        *,
+        effort_override_active: Optional[bool] = None,
+    ) -> None:
+        """Emits dual-channel turn usage telemetry without conflating fatigue and billing.
+
+        (a) Emits structured `usage_reported(TurnUsage)` for real API & cache telemetry.
+        (b) Emits marginal `tokens_consumed(int)` when `fatigue_delta_tokens > 0`.
+        (c) Records `uncached_input_tokens` into the contemplate cache-miss tracker when
+            a single-turn effort override was active and `cached_read_tokens == 0`.
+        """
+        if usage is None:
+            return
+        override_active = (
+            bool(effort_override_active)
+            if effort_override_active is not None
+            else (self.get_turn_effort_override() is not None)
+        )
+        if (
+            override_active
+            and safe_nonneg_int(usage.cached_read_tokens) == 0
+            and safe_nonneg_int(usage.uncached_input_tokens) > 0
+        ):
+            self.record_cache_miss_tokens(safe_nonneg_int(usage.uncached_input_tokens))
+
+        sig_usage = getattr(self, "usage_reported", None)
+        if sig_usage is not None:
+            sig_usage.emit(usage)
+
+        fatigue_delta = safe_nonneg_int(usage.fatigue_delta_tokens)
+        if fatigue_delta > 0:
+            sig_tok = getattr(self, "tokens_consumed", None)
+            if sig_tok is not None:
+                sig_tok.emit(fatigue_delta)
 
     def _emit_runtime_substrate_fallback(self, reason: str = "http_429_quota") -> None:
         """Flags runtime light-model fallback and notifies connected listeners."""
@@ -231,11 +397,12 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
         history_list: list,
         culled_count: int,
         media_types: Iterable[str] = (),
+        dropped_bytes: int = 0,
     ) -> None:
         """Records `_cull_old_media()` evictions and appends a 1-line qualifier to the active user turn."""
         if culled_count <= 0:
             return
-        self.record_media_culling(culled_count, media_types)
+        self.record_media_culling(culled_count, media_types, dropped_bytes=dropped_bytes)
         if not self._modality_fidelity_notices_enabled() or not history_list:
             return
         try:
@@ -374,6 +541,39 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
     @abstractmethod
     def get_substrate_info(self) -> SubstrateSnapshot:
         """Returns an immutable SubstrateSnapshot of current provider/model state."""
+
+    def run_ephemeral_deliberation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model_override: Optional[str] = None,
+        max_tokens: int = 1200,
+        timeout_s: float = 30.0,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        """Executes a side-effect-free, pure-text single-shot deliberation (`tools=[]`).
+
+        MUST NEVER mutate worker conversation history, `session_cache.json`, configured
+        primary model, or active `turn_effort_override`. Subclasses override this with
+        provider-native single-shot text generation and exact token extraction.
+        """
+        eff_model = str(model_override or getattr(self, "current_model", "") or "").strip()
+        return {
+            "text": "",
+            "tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "provider": str(getattr(self, "provider_id", "") or ""),
+            "model": eff_model,
+            "substrate_snapshot": None,
+            "elapsed_ms": 0,
+            "error": (
+                f"Ephemeral deliberation is not available for provider "
+                f"'{getattr(self, 'provider_id', 'unknown')}'."
+            ),
+        }
 
     @classmethod
     @abstractmethod

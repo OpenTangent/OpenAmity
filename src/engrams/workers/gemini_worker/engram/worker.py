@@ -1,4 +1,10 @@
-from core.base_cognitive_worker import BaseCognitiveWorker, SubstrateSnapshot
+from core.base_cognitive_worker import (
+    BaseCognitiveWorker,
+    SubstrateSnapshot,
+    TurnUsage,
+    compute_effective_billed_tokens,
+    safe_nonneg_int,
+)
 from core.media_type import detect_mime_type
 from core.prompt_context import (
     fit_system_prompt,
@@ -292,28 +298,65 @@ class GeminiWorker(BaseCognitiveWorker):
             self.error_occurred.emit(f"Session Start Error: {e}")
 
     def get_session_history(self) -> list:
-        """Exports active chat history into a normalized list of turns."""
+        """Exports active chat history into a normalized list of logical turns.
+
+        Coalesces consecutive streamed `assistant` (`model`) chunks appended by
+        `google-genai` `send_message_stream()` and skips thought-only parts so
+        logical turn counts, sleep pressure, and session restoration stay accurate.
+        """
         with self._chat_lock:
             history = self._get_chat_history()
             messages = []
+            last_piece_kind = None  # "text" | "marker" | None
             for content in history:
                 role = "user" if getattr(content, "role", "") == "user" else "assistant"
-                parts_text = []
+                pieces = []  # list of (kind, text)
                 if getattr(content, "parts", None):
                     for p in content.parts:
+                        if getattr(p, "thought", False) is True:
+                            continue
                         if getattr(p, "text", None):
-                            parts_text.append(p.text)
+                            pieces.append(("text", p.text))
                         elif getattr(p, "function_call", None):
                             fc = p.function_call
                             args = dict(fc.args) if getattr(fc, "args", None) else {}
-                            parts_text.append(f"[Tool invocation: {fc.name}({json.dumps(args, default=str)})]")
+                            pieces.append(("marker", f"[Tool invocation: {fc.name}({json.dumps(args, default=str)})]"))
                         elif getattr(p, "function_response", None):
                             fr = p.function_response
                             resp = dict(fr.response) if getattr(fr, "response", None) else {}
-                            parts_text.append(f"[Tool Result: {fr.name} -> {json.dumps(resp, default=str)}]")
+                            pieces.append(("marker", f"[Tool Result: {fr.name} -> {json.dumps(resp, default=str)}]"))
                         elif getattr(p, "inline_data", None) or getattr(p, "file_data", None):
-                            parts_text.append("[Media attachment from earlier in session]")
-                messages.append({"role": role, "content": "\n".join(parts_text)})
+                            pieces.append(("marker", "[Media attachment from earlier in session]"))
+                if not pieces:
+                    continue
+
+                # Coalesce consecutive assistant streaming chunks into one logical turn
+                if role == "assistant" and messages and messages[-1]["role"] == "assistant":
+                    acc = messages[-1]["content"]
+                    prev_kind = last_piece_kind
+                    for kind, seg in pieces:
+                        if not acc:
+                            acc = seg
+                        elif kind == "text" and prev_kind == "text":
+                            acc += seg
+                        else:
+                            acc += "\n" + seg
+                        prev_kind = kind
+                    messages[-1]["content"] = acc
+                    last_piece_kind = prev_kind
+                else:
+                    acc = ""
+                    prev_kind = None
+                    for kind, seg in pieces:
+                        if not acc:
+                            acc = seg
+                        elif kind == "text" and prev_kind == "text":
+                            acc += seg
+                        else:
+                            acc += "\n" + seg
+                        prev_kind = kind
+                    messages.append({"role": role, "content": acc})
+                    last_piece_kind = prev_kind
             return messages
 
     def set_session_history(self, messages: list):
@@ -383,6 +426,7 @@ class GeminiWorker(BaseCognitiveWorker):
         """Strips heavy multimodal tokens from older chat history (> 4 turns) and returns `(count, types)`."""
         culled_count = 0
         culled_types = []
+        culled_bytes = 0
         history = self._get_chat_history()
         history_len = len(history)
         if history_len > 4:
@@ -407,6 +451,7 @@ class GeminiWorker(BaseCognitiveWorker):
                                         logging.debug(f"Could not delete pruned file {part.file_data.file_uri}: {e}")
                             mtype = "audio" if "audio" in mime else ("image" if "image" in mime else "file")
                             culled_types.append(mtype)
+                            culled_bytes += self._estimate_media_part_bytes(part)
                             culled_count += 1
                             new_parts.append(types.Part.from_text(
                                 text="[Media attachment automatically culled to save tokens/memory]"))
@@ -415,12 +460,13 @@ class GeminiWorker(BaseCognitiveWorker):
                             new_parts.append(part)
                     if modified:
                         content_msg.parts = new_parts
+        self._last_culled_bytes = culled_bytes
         return culled_count, culled_types
 
     def _cull_media_from_history(self):
         cnt, types_list = self._cull_old_media()
         if cnt > 0:
-            self.record_media_culling(cnt, types_list)
+            self.record_media_culling(cnt, types_list, dropped_bytes=getattr(self, "_last_culled_bytes", 0))
         return cnt
 
     def get_substrate_info(self) -> SubstrateSnapshot:
@@ -759,7 +805,7 @@ class GeminiWorker(BaseCognitiveWorker):
         # Intelligent Media Culling: Strip heavy multimodal tokens from older context (> 4 turns)
         culled_count, culled_types = self._cull_old_media()
         if culled_count > 0:
-            self.record_media_culling(culled_count, culled_types)
+            self.record_media_culling(culled_count, culled_types, dropped_bytes=getattr(self, "_last_culled_bytes", 0))
             if self._modality_fidelity_notices_enabled():
                 try:
                     from core.perception import format_media_culling_qualifier
@@ -828,6 +874,7 @@ class GeminiWorker(BaseCognitiveWorker):
                     logging.debug("send_message_stream returned.")
                     full_text = ""
                     function_calls = []
+                    last_usage_metadata = None
                     logging.debug("Beginning to iterate over response_stream...")
                     for chunk_num, chunk in enumerate(response_stream):
                         logging.debug(
@@ -837,6 +884,9 @@ class GeminiWorker(BaseCognitiveWorker):
                                 "_abort_flag is True, returning from _process_thought")
                             self.is_processing = False
                             return
+                        um = getattr(chunk, 'usage_metadata', None)
+                        if um is not None:
+                            last_usage_metadata = um
                         if getattr(chunk, 'parts', None):
                             for part in chunk.parts:
                                 if getattr(part, 'text', None):
@@ -850,20 +900,77 @@ class GeminiWorker(BaseCognitiveWorker):
                             "_abort_flag is True after stream, returning")
                         return
 
-                    # Token tracking (excluding static system instruction and tool declarations)
-                    tokens = 0
-                    if 'chunk' in locals() and hasattr(chunk, 'usage_metadata') and chunk.usage_metadata:
-                        output_tokens = getattr(chunk.usage_metadata, 'candidates_token_count', 0) or 0
-                        est_input_chars = sum(len(str(p)) for p in content) if ('content' in locals() and content) else 0
-                        input_tokens = int(est_input_chars / 4)
-                        tokens = output_tokens + input_tokens
-                    else:
-                        # Fallback estimate
-                        est_content_chars = sum(len(str(p)) for p in content) if ('content' in locals() and content) else 0
-                        tokens = int((est_content_chars + len(full_text)) / 4)
+                    # Dual-channel token tracking: real API/cache billing + marginal fatigue delta (with thoughts)
+                    est_input_chars = sum(len(str(p)) for p in content) if ('content' in locals() and content) else 0
+                    turn_input_est = int(est_input_chars / 4)
 
-                    if tokens > 0 and hasattr(self, 'tokens_consumed'):
-                        self.tokens_consumed.emit(tokens)
+                    if last_usage_metadata is not None:
+                        prompt_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'prompt_token_count', 0))
+                        cached_read = safe_nonneg_int(getattr(last_usage_metadata, 'cached_content_token_count', 0))
+                        if prompt_tokens > 0 and cached_read > prompt_tokens:
+                            cached_read = prompt_tokens
+                        uncached_in = max(0, prompt_tokens - cached_read)
+                        output_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'candidates_token_count', 0))
+                        thoughts_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'thoughts_token_count', 0))
+                        reported_total = safe_nonneg_int(getattr(last_usage_metadata, 'total_token_count', 0))
+                        has_real_usage = (
+                            prompt_tokens > 0
+                            or output_tokens > 0
+                            or thoughts_tokens > 0
+                            or reported_total > 0
+                        )
+                    else:
+                        prompt_tokens = 0
+                        cached_read = 0
+                        uncached_in = 0
+                        output_tokens = 0
+                        thoughts_tokens = 0
+                        reported_total = 0
+                        has_real_usage = False
+
+                    if has_real_usage:
+                        if cached_read > 0:
+                            logging.debug(
+                                f"Gemini prompt cache [{model_name}]: read={cached_read}/{prompt_tokens} tokens"
+                            )
+                        total_api = max(reported_total, prompt_tokens + output_tokens + thoughts_tokens)
+                        effective_billed = compute_effective_billed_tokens(
+                            uncached_input_tokens=uncached_in,
+                            cached_read_tokens=cached_read,
+                            cache_write_tokens=0,
+                            output_tokens=output_tokens,
+                            additive_thoughts_tokens=thoughts_tokens,
+                        )
+                        # Gemini excludes thoughts_token_count from candidates_token_count: bill both honestly
+                        fatigue_delta = output_tokens + thoughts_tokens + turn_input_est
+                        estimated = False
+                    else:
+                        est_out = int(len(full_text) / 4)
+                        fatigue_delta = int((est_input_chars + len(full_text)) / 4)
+                        prompt_tokens = turn_input_est
+                        uncached_in = turn_input_est
+                        cached_read = 0
+                        output_tokens = est_out
+                        thoughts_tokens = 0
+                        total_api = fatigue_delta
+                        effective_billed = fatigue_delta
+                        estimated = True
+
+                    turn_usage = TurnUsage(
+                        provider_id=self.provider_id,
+                        model_id=str(model_name or ""),
+                        prompt_tokens=prompt_tokens,
+                        uncached_input_tokens=uncached_in,
+                        cached_read_tokens=cached_read,
+                        cache_write_tokens=0,
+                        output_tokens=output_tokens,
+                        thoughts_tokens=thoughts_tokens,
+                        total_api_tokens=total_api,
+                        effective_billed_tokens=effective_billed,
+                        fatigue_delta_tokens=fatigue_delta,
+                        estimated=estimated,
+                    )
+                    self._emit_turn_usage(turn_usage, effort_override_active=bool(effort_override))
 
                     if not function_calls and full_text:
                         from core.session_cache import has_fake_tool_invocation_text, sanitize_fake_tool_assistant_text
@@ -1088,6 +1195,143 @@ class GeminiWorker(BaseCognitiveWorker):
                 continue
 
         return user_prompt
+
+    def run_ephemeral_deliberation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model_override: str = None,
+        max_tokens: int = 1200,
+        timeout_s: float = 30.0,
+        cancel_event: threading.Event = None,
+    ) -> dict:
+        """Pure-text single-shot deliberation (`tools=[]`) with zero state/history mutation."""
+        t0 = time.monotonic()
+        eff_model = str(
+            model_override
+            or getattr(self, "current_thinker_model", None)
+            or (self.settings.get("core.gemini.model", "gemini-3.8-flash") if self.settings else "gemini-3.8-flash")
+        ).strip()
+        is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
+        snap_dict = SubstrateSnapshot(
+            provider_id=self.provider_id,
+            model_id=eff_model,
+            light_model_id=str(self.settings.get("core.gemini.light-model", "gemini-3.5-flash-lite") if self.settings else ""),
+            thinking_level="low",
+            low_token_mode=is_low_token,
+            light_fallback_active=False,
+            fallback_reason="",
+            modalities_supported=frozenset({"text"}),
+            context_limit_tokens=self._resolve_context_limit_tokens(),
+        ).to_dict()
+
+        def _make_res(text="", pt=0, ct=0, rt=0, tot=0, error=""):
+            return {
+                "text": text,
+                "tokens": int(tot),
+                "prompt_tokens": int(pt),
+                "completion_tokens": int(ct),
+                "reasoning_tokens": int(rt),
+                "provider": self.provider_id,
+                "model": eff_model,
+                "substrate_snapshot": snap_dict,
+                "elapsed_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                "error": error,
+            }
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _make_res(error="aborted")
+        if not getattr(self, "available", False) or self.client is None:
+            return _make_res(error=str(getattr(self, "last_error", "") or "GeminiWorker is not available."))
+
+        def _safe_int(v):
+            return max(0, int(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+        try:
+            eff_max_tokens = max(64, int(max_tokens or 1200))
+            thinking_cfg = None
+            if hasattr(types, "ThinkingConfig"):
+                eff_lower = eff_model.lower()
+                prefers_level = any(tag in eff_lower for tag in ("gemini-3", "gemini-4"))
+                if prefers_level and hasattr(types, "ThinkingLevel"):
+                    try:
+                        thinking_cfg = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+                    except Exception:
+                        thinking_cfg = None
+                if thinking_cfg is None:
+                    try:
+                        thinking_cfg = types.ThinkingConfig(thinking_budget=512)
+                    except Exception:
+                        thinking_cfg = None
+            cfg_kwargs = {
+                "system_instruction": str(system_prompt or ""),
+                # Gemini thinking models share max_output_tokens across thoughts and visible text;
+                # keep generous headroom so adversarial stances never starve before emitting output.
+                "max_output_tokens": max(4096, eff_max_tokens + 3072),
+            }
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
+            cfg = types.GenerateContentConfig(**cfg_kwargs)
+            try:
+                response = self.client.models.generate_content(
+                    model=eff_model,
+                    contents=str(user_prompt or ""),
+                    config=cfg,
+                )
+            except Exception as first_exc:
+                if thinking_cfg is not None and "thinking" in str(first_exc).lower():
+                    cfg_kwargs.pop("thinking_config", None)
+                    cfg_kwargs["max_output_tokens"] = max(8192, eff_max_tokens + 6144)
+                    cfg = types.GenerateContentConfig(**cfg_kwargs)
+                    response = self.client.models.generate_content(
+                        model=eff_model,
+                        contents=str(user_prompt or ""),
+                        config=cfg,
+                    )
+                else:
+                    raise
+
+            text = ""
+            finish_reason = ""
+            cands = getattr(response, "candidates", None) or []
+            if cands:
+                finish_reason = str(getattr(cands[0], "finish_reason", "") or "")
+                content_obj = getattr(cands[0], "content", None)
+                parts = getattr(content_obj, "parts", None) or []
+                visible_parts = []
+                for part in parts:
+                    if getattr(part, "thought", False):
+                        continue
+                    ptxt = getattr(part, "text", None)
+                    if isinstance(ptxt, str) and ptxt.strip():
+                        visible_parts.append(ptxt.strip())
+                if visible_parts:
+                    text = "\n".join(visible_parts).strip()
+            if not text:
+                try:
+                    text = str(getattr(response, "text", "") or "").strip()
+                except Exception:
+                    text = ""
+            um = getattr(response, "usage_metadata", None)
+            pt = _safe_int(getattr(um, "prompt_token_count", 0)) if um is not None else 0
+            ct = _safe_int(getattr(um, "candidates_token_count", 0)) if um is not None else 0
+            rt = _safe_int(getattr(um, "thoughts_token_count", 0)) if um is not None else 0
+            tot = (pt + ct + rt) or (_safe_int(getattr(um, "total_token_count", 0)) if um is not None else 0)
+            if tot <= 0:
+                tot = max(1, (len(str(system_prompt or "")) + len(str(user_prompt or "")) + len(text)) // 4)
+            if cancel_event is not None and cancel_event.is_set():
+                err = "aborted"
+            elif not text and "MAX_TOKENS" in finish_reason.upper():
+                err = (
+                    f"Output budget exhausted before visible text "
+                    f"(finish_reason={finish_reason}, reasoning_tokens={rt}, completion_tokens={ct})"
+                )
+            else:
+                err = ""
+            return _make_res(text=text, pt=pt, ct=ct, rt=rt, tot=tot, error=err)
+        except Exception as exc:
+            return _make_res(error=f"{type(exc).__name__}: {exc}")
 
     @classmethod
     def fetch_available_models(cls, api_key: str = None) -> list:

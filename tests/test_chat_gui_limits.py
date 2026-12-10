@@ -5,24 +5,12 @@ import shutil
 import pytest
 from unittest.mock import MagicMock
 
-# Add src to sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from core.chat_history_manager import ChatHistoryManager
 from core.chatroom_manager import ChatroomManager
 from core.backup_manager import EXCLUDED_FILE_NAMES
 from gui.agent_view import AgentView
 from gui.chatroom_view import ChatroomView
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture
@@ -107,45 +95,51 @@ def test_agent_view_history_load_and_pagination(qapp, temp_gui_env):
     view.close()
 
 
-def test_agent_view_max_gui_messages_limit(qapp, temp_gui_env):
+def test_agent_view_max_gui_messages_limit(qapp, temp_gui_env, monkeypatch):
     """Verify AgentView limits in-GUI loaded messages to MAX_GUI_MESSAGES for memory conservation."""
+    assert AgentView.MAX_GUI_MESSAGES == 150
+    monkeypatch.setattr(AgentView, "MAX_GUI_MESSAGES", 10)
+
     agent_id = "+OA-TEST-LIMIT"
     mock_orchestrator = create_mock_orchestrator(agent_id)
 
     view = AgentView(mock_orchestrator)
-    assert view.MAX_GUI_MESSAGES == 150
+    assert view.MAX_GUI_MESSAGES == 10
 
-    # Stream 200 messages in real-time
-    for i in range(1, 201):
+    # Stream 15 messages in real-time to exercise the sliding-window truncation loop
+    for i in range(1, 16):
         view.append_to_conversation("User", f"Streamed message {i}")
 
     # Loaded messages in GUI memory must be strictly capped at MAX_GUI_MESSAGES
-    assert len(view._loaded_messages) == 150
-    assert view._loaded_messages[0]["content"] == "Streamed message 51"
-    assert view._loaded_messages[-1]["content"] == "Streamed message 200"
+    assert len(view._loaded_messages) == 10
+    assert view._loaded_messages[0]["content"] == "Streamed message 6"
+    assert view._loaded_messages[-1]["content"] == "Streamed message 15"
     assert view._has_more_history is True
 
     view.cleanup()
     view.close()
 
 
-def test_chatroom_view_limits(qapp, temp_gui_env):
+def test_chatroom_view_limits(qapp, temp_gui_env, monkeypatch):
     """Verify ChatroomView console log and in-GUI loaded messages limits."""
+    assert ChatroomView.MAX_GUI_MESSAGES == 150
+    monkeypatch.setattr(ChatroomView, "MAX_GUI_MESSAGES", 10)
+
     mock_agent_manager = MagicMock()
     cm = ChatroomManager()
     cm.create_chatroom("General Room")
 
     view = ChatroomView(mock_agent_manager, chatroom_id=1)
     assert view.console_log.document().maximumBlockCount() == 1000
-    assert view.MAX_GUI_MESSAGES == 150
+    assert view.MAX_GUI_MESSAGES == 10
 
     # Append 1500 console lines
     for i in range(1500):
         view.append_to_console(f"Chatroom console line {i}")
     assert view.console_log.document().blockCount() <= 1000
 
-    # Simulate 200 incoming chatroom messages
-    for i in range(1, 201):
+    # Simulate 15 incoming chatroom messages to exercise truncation loop
+    for i in range(1, 16):
         event_dict = {
             "event": "new_message",
             "chatroom_id": 1,
@@ -161,10 +155,10 @@ def test_chatroom_view_limits(qapp, temp_gui_env):
         }
         view.on_chatroom_event(event_dict)
 
-    # In-GUI loaded messages must be capped at MAX_GUI_MESSAGES (150)
-    assert len(view._loaded_messages) == 150
-    assert view._loaded_messages[0]["content"] == "Chatroom msg 51"
-    assert view._loaded_messages[-1]["content"] == "Chatroom msg 200"
+    # In-GUI loaded messages must be capped at MAX_GUI_MESSAGES (10)
+    assert len(view._loaded_messages) == 10
+    assert view._loaded_messages[0]["content"] == "Chatroom msg 6"
+    assert view._loaded_messages[-1]["content"] == "Chatroom msg 15"
 
     view.close()
 

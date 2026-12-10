@@ -1,9 +1,16 @@
-from core.base_cognitive_worker import BaseCognitiveWorker, SubstrateSnapshot
+from core.base_cognitive_worker import (
+    BaseCognitiveWorker,
+    SubstrateSnapshot,
+    TurnUsage,
+    compute_effective_billed_tokens,
+    safe_nonneg_int,
+)
 from core.media_type import audio_format_for_mime, detect_mime_type
 from core.prompt_context import (
     fit_system_prompt,
     format_prompt_footprint,
     inject_static_worker_instructions,
+    split_system_prompt_for_caching,
 )
 import os
 import time
@@ -85,6 +92,42 @@ def _normalize_model_name(model_name: str) -> str:
     if low.startswith("mistral-"):
         return f"mistralai/{low}"
     return m
+
+
+def _is_anthropic_model(norm_model: str) -> bool:
+    """Returns True if the normalized OpenRouter model slug targets Anthropic Claude."""
+    if not isinstance(norm_model, str):
+        return False
+    low = norm_model.strip().lower()
+    return low.startswith("anthropic/") or low.startswith("~anthropic/")
+
+
+def _safe_nonneg_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def _measure_message_content_chars(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(len(str(p)) for p in content)
+    return len(str(content)) if content else 0
+
+
+def _measure_trailing_tool_input_chars(history: list) -> int:
+    """Measures appended tool-result (and trailing tool-media) chars since the last assistant turn."""
+    total = 0
+    for msg in reversed(history or ()):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            break
+        if role in ("tool", "user"):
+            total += _measure_message_content_chars(msg.get("content"))
+    return total
 
 
 _unsupported_audio_models = set()
@@ -399,6 +442,7 @@ class OpenRouterWorker(BaseCognitiveWorker):
     api_key_env_var = "OPENROUTER_API_KEY"
     normalize_model_name = staticmethod(_normalize_model_name)
     _normalize_model_name = staticmethod(_normalize_model_name)
+    _is_anthropic_model = staticmethod(_is_anthropic_model)
     model_supports_audio_input = staticmethod(_model_supports_audio_input)
     record_unsupported_audio_model = staticmethod(_record_unsupported_audio_model)
 
@@ -460,6 +504,8 @@ class OpenRouterWorker(BaseCognitiveWorker):
         self.multimodal_failed = False
         self.last_assistant_text = ""
         self.last_reasoning_text = ""
+        self._pending_tool_input_chars = 0
+        self._openrouter_session_id = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Audio STT setup
         from core.local_stt import LocalSTT
@@ -493,6 +539,10 @@ class OpenRouterWorker(BaseCognitiveWorker):
             self.multimodal_failed = False
             self.last_assistant_text = ""
             self.last_reasoning_text = ""
+            self._pending_tool_input_chars = 0
+            self._openrouter_session_id = f"openamity-{uuid.uuid4().hex[:16]}"
+        elif not getattr(self, "_openrouter_session_id", None):
+            self._openrouter_session_id = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Determine model
         is_low_token = self.settings.get("core.low-token-mode", False)
@@ -569,6 +619,8 @@ class OpenRouterWorker(BaseCognitiveWorker):
         self.history = []
         self.consumed_tool_call_ids = set()
         self.multimodal_failed = False
+        self._pending_tool_input_chars = 0
+        self._openrouter_session_id = f"openamity-{uuid.uuid4().hex[:16]}"
         self._clear_turn_effort_override()
         logging.info("OpenRouter session stopped.")
 
@@ -761,6 +813,7 @@ class OpenRouterWorker(BaseCognitiveWorker):
         # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
         culled_count = 0
         culled_types = []
+        culled_bytes = 0
         if len(self.history) > 4:
             for i in range(len(self.history) - 4):
                 msg = self.history[i]
@@ -771,6 +824,7 @@ class OpenRouterWorker(BaseCognitiveWorker):
                         if isinstance(part, dict) and part.get("type") in ("image_url", "file", "input_audio"):
                             ptype = part.get("type")
                             culled_types.append("image" if ptype == "image_url" else ("audio" if ptype == "input_audio" else "file"))
+                            culled_bytes += self._estimate_media_part_bytes(part)
                             culled_count += 1
                             new_content.append({
                                 "type": "text",
@@ -785,7 +839,7 @@ class OpenRouterWorker(BaseCognitiveWorker):
                         else:
                             msg["content"] = new_content
         if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types)
+            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
         return culled_count
 
     def _cull_media_from_history(self):
@@ -803,6 +857,7 @@ class OpenRouterWorker(BaseCognitiveWorker):
         self.is_processing = True
 
         attached_media = []
+        appended_tool_chars = 0
         for name, response in responses:
             clean_resp = dict(response) if isinstance(response, dict) else {"result": str(response)}
             if 'media' in clean_resp:
@@ -830,24 +885,30 @@ class OpenRouterWorker(BaseCognitiveWorker):
 
             self.consumed_tool_call_ids.add(tool_call_id)
 
+            serialized_resp = json.dumps(clean_resp)
+            appended_tool_chars += len(serialized_resp)
             self.history.append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": json.dumps(clean_resp)
+                "content": serialized_resp
             })
 
         # If any tool execution produced media attachments, append them in a follow-up user message
         if attached_media:
             is_low_token = self.settings.get("core.low-token-mode", False)
             if is_low_token:
+                skip_msg = "[Tool media attachments skipped: Low Token Mode is active]"
+                appended_tool_chars += len(skip_msg)
                 self.history.append({
                     "role": "user",
-                    "content": "[Tool media attachments skipped: Low Token Mode is active]"
+                    "content": skip_msg
                 })
             elif getattr(self, "multimodal_failed", False):
+                skip_mm = f"[Tool media attachments skipped: multimodal input is unsupported or failed on this model: {', '.join(os.path.basename(m) for m in attached_media)}]"
+                appended_tool_chars += len(skip_mm)
                 self.history.append({
                     "role": "user",
-                    "content": f"[Tool media attachments skipped: multimodal input is unsupported or failed on this model: {', '.join(os.path.basename(m) for m in attached_media)}]"
+                    "content": skip_mm
                 })
             else:
                 user_content_blocks = [
@@ -864,10 +925,13 @@ class OpenRouterWorker(BaseCognitiveWorker):
                             "type": "text",
                             "text": f"[Error attaching media {m_path}: {e}]"
                         })
+                appended_tool_chars += _measure_message_content_chars(user_content_blocks)
                 self.history.append({
                     "role": "user",
                     "content": user_content_blocks
                 })
+
+        self._pending_tool_input_chars = appended_tool_chars
 
         threading.Thread(target=self._process_thought, args=(
             None, None, False, None), daemon=True).start()
@@ -1117,6 +1181,14 @@ class OpenRouterWorker(BaseCognitiveWorker):
         self._reconcile_tool_calls()
         self._cull_media_from_history()
 
+        if prompt is not None and 'content_blocks' in locals() and content_blocks:
+            est_input_chars = sum(len(str(p)) for p in content_blocks)
+            self._pending_tool_input_chars = 0
+        else:
+            pending_chars = safe_nonneg_int(getattr(self, "_pending_tool_input_chars", 0))
+            self._pending_tool_input_chars = 0
+            est_input_chars = pending_chars if pending_chars > 0 else _measure_trailing_tool_input_chars(self.history)
+
         active_model = self.current_model
         multimodal_retried = False
 
@@ -1126,8 +1198,35 @@ class OpenRouterWorker(BaseCognitiveWorker):
                 logging.debug(
                     f"Calling OpenRouter with message length {len(self.history)} using model {norm_model} (configured: {active_model})...")
 
-                messages = [{"role": "system", "content": self.sys_instruct or ""}] + self.history
+                if not getattr(self, "_openrouter_session_id", None):
+                    self._openrouter_session_id = f"openamity-{uuid.uuid4().hex[:16]}"
 
+                is_anthropic = _is_anthropic_model(norm_model)
+                if is_anthropic:
+                    static_prefix, dynamic_block = split_system_prompt_for_caching(self.sys_instruct or "")
+                    system_blocks = []
+                    if static_prefix:
+                        system_blocks.append({
+                            "type": "text",
+                            "text": static_prefix,
+                            "cache_control": {"type": "ephemeral"},
+                        })
+                    if dynamic_block:
+                        system_blocks.append({
+                            "type": "text",
+                            "text": dynamic_block,
+                        })
+                    system_msg = (
+                        {"role": "system", "content": system_blocks}
+                        if system_blocks
+                        else {"role": "system", "content": ""}
+                    )
+                else:
+                    system_msg = {"role": "system", "content": self.sys_instruct or ""}
+
+                messages = [system_msg] + list(self.history)
+
+                effort_override_active = self.get_turn_effort_override() is not None
                 configured_level = str(self.settings.get("core.openrouter.thinking-level", "low")).lower()
                 if configured_level not in ["low", "medium", "high", "max"]:
                     configured_level = "low"
@@ -1135,16 +1234,21 @@ class OpenRouterWorker(BaseCognitiveWorker):
                 if thinking_level not in ["low", "medium", "high", "max"]:
                     thinking_level = "low"
 
+                extra_body = {
+                    "reasoning": {
+                        "effort": thinking_level
+                    },
+                    "session_id": self._openrouter_session_id,
+                }
+                if is_anthropic:
+                    extra_body["cache_control"] = {"type": "ephemeral"}
+
                 kwargs = {
                     "model": norm_model,
                     "messages": messages,
                     "stream": True,
                     "stream_options": {"include_usage": True},
-                    "extra_body": {
-                        "reasoning": {
-                            "effort": thinking_level
-                        }
-                    }
+                    "extra_body": extra_body,
                 }
                 if self.openai_tools:
                     kwargs["tools"] = self.openai_tools
@@ -1152,8 +1256,12 @@ class OpenRouterWorker(BaseCognitiveWorker):
                 full_text = ""
                 full_reasoning = ""
                 tool_calls_data = {}
+                prompt_tokens = 0
                 output_tokens = 0
+                reasoning_tokens = 0
                 total_usage_tokens = 0
+                cached_read_tokens = 0
+                cache_write_tokens = 0
 
                 stream = self.client.chat.completions.create(**kwargs)
                 for chunk in stream:
@@ -1163,12 +1271,38 @@ class OpenRouterWorker(BaseCognitiveWorker):
 
                     if getattr(chunk, 'usage', None):
                         u = chunk.usage
-                        ct = getattr(u, 'completion_tokens', None)
-                        tt = getattr(u, 'total_tokens', None)
-                        if isinstance(ct, (int, float)) and ct > 0:
+                        pt = _safe_nonneg_int(u.get('prompt_tokens') if isinstance(u, dict) else getattr(u, 'prompt_tokens', None))
+                        ct = _safe_nonneg_int(u.get('completion_tokens') if isinstance(u, dict) else getattr(u, 'completion_tokens', None))
+                        tt = _safe_nonneg_int(u.get('total_tokens') if isinstance(u, dict) else getattr(u, 'total_tokens', None))
+                        if pt > 0:
+                            prompt_tokens = pt
+                        if ct > 0:
                             output_tokens = ct
-                        if isinstance(tt, (int, float)) and tt > 0:
+                        if tt > 0:
                             total_usage_tokens = tt
+                        ptd = u.get('prompt_tokens_details') if isinstance(u, dict) else getattr(u, 'prompt_tokens_details', None)
+                        if ptd is not None:
+                            if isinstance(ptd, dict):
+                                cr = _safe_nonneg_int(ptd.get('cached_tokens'))
+                                cw = _safe_nonneg_int(ptd.get('cache_write_tokens'))
+                            else:
+                                cr = _safe_nonneg_int(getattr(ptd, 'cached_tokens', None))
+                                cw = _safe_nonneg_int(getattr(ptd, 'cache_write_tokens', None))
+                            if cr > 0:
+                                cached_read_tokens = cr
+                            if cw > 0:
+                                cache_write_tokens = cw
+                        direct_r = _safe_nonneg_int(u.get('reasoning_tokens') if isinstance(u, dict) else getattr(u, 'reasoning_tokens', None))
+                        ctd = u.get('completion_tokens_details') if isinstance(u, dict) else getattr(u, 'completion_tokens_details', None)
+                        if isinstance(ctd, dict):
+                            nested_r = _safe_nonneg_int(ctd.get('reasoning_tokens'))
+                        elif ctd is not None:
+                            nested_r = _safe_nonneg_int(getattr(ctd, 'reasoning_tokens', None))
+                        else:
+                            nested_r = 0
+                        rt = direct_r if direct_r > 0 else nested_r
+                        if rt > 0:
+                            reasoning_tokens = rt
 
                     if not chunk.choices:
                         continue
@@ -1214,6 +1348,11 @@ class OpenRouterWorker(BaseCognitiveWorker):
                                     if tc.function.arguments:
                                         tool_calls_data[idx]["arguments"] += tc.function.arguments
 
+                if cached_read_tokens > 0 or cache_write_tokens > 0:
+                    logging.debug(
+                        f"OpenRouter prompt cache [{norm_model}]: read={cached_read_tokens} write={cache_write_tokens} tokens"
+                    )
+
                 final_tool_calls = []
                 function_calls = []
 
@@ -1251,21 +1390,68 @@ class OpenRouterWorker(BaseCognitiveWorker):
                 self.history.append(assistant_msg)
                 self.current_model = active_model
 
-                # Token tracking (excluding static system instruction and tool declarations)
-                tokens = 0
-                if output_tokens > 0:
-                    est_input_chars = sum(len(str(p)) for p in content_blocks) if ('content_blocks' in locals() and content_blocks) else 0
-                    input_tokens = int(est_input_chars / 4)
-                    tokens = int(output_tokens) + input_tokens
-                elif total_usage_tokens > 0:
-                    tokens = int(total_usage_tokens)
+                # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
+                turn_input_est = int(est_input_chars / 4)
+                has_real_usage = (
+                    prompt_tokens > 0
+                    or output_tokens > 0
+                    or reasoning_tokens > 0
+                    or total_usage_tokens > 0
+                    or cached_read_tokens > 0
+                    or cache_write_tokens > 0
+                )
+                if has_real_usage:
+                    eff_prompt_tokens = max(prompt_tokens, cached_read_tokens + cache_write_tokens) if (cached_read_tokens > 0 or cache_write_tokens > 0) else prompt_tokens
+                    uncached_in = max(0, eff_prompt_tokens - cached_read_tokens - cache_write_tokens)
+                    out_for_total = output_tokens if output_tokens > 0 else reasoning_tokens
+                    total_api = total_usage_tokens or (eff_prompt_tokens + out_for_total)
+                    if eff_prompt_tokens > 0 or output_tokens > 0 or reasoning_tokens > 0 or cached_read_tokens > 0 or cache_write_tokens > 0:
+                        effective_billed = compute_effective_billed_tokens(
+                            uncached_input_tokens=uncached_in,
+                            cached_read_tokens=cached_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            output_tokens=output_tokens,
+                            additive_thoughts_tokens=(0 if output_tokens > 0 else reasoning_tokens),
+                        )
+                    else:
+                        effective_billed = total_usage_tokens
+                    if output_tokens > 0:
+                        fatigue_delta = output_tokens + turn_input_est
+                    elif reasoning_tokens > 0:
+                        fatigue_delta = reasoning_tokens + turn_input_est
+                    elif total_usage_tokens > 0:
+                        fatigue_delta = total_usage_tokens
+                    else:
+                        fatigue_delta = turn_input_est + int((len(full_reasoning) + len(full_text)) / 4)
+                    estimated = False
                 else:
-                    est_content_chars = sum(len(str(p)) for p in content_blocks) if ('content_blocks' in locals() and content_blocks) else 0
                     thought_len = len(full_reasoning) + len(full_text)
-                    tokens = int((est_content_chars + thought_len) / 4)
+                    fatigue_delta = int((est_input_chars + thought_len) / 4)
+                    eff_prompt_tokens = turn_input_est
+                    uncached_in = turn_input_est
+                    cached_read_tokens = 0
+                    cache_write_tokens = 0
+                    output_tokens = int(thought_len / 4)
+                    reasoning_tokens = 0
+                    total_api = fatigue_delta
+                    effective_billed = fatigue_delta
+                    estimated = True
 
-                if tokens > 0 and hasattr(self, 'tokens_consumed'):
-                    self.tokens_consumed.emit(tokens)
+                turn_usage = TurnUsage(
+                    provider_id=self.provider_id,
+                    model_id=str(norm_model or active_model or ""),
+                    prompt_tokens=eff_prompt_tokens,
+                    uncached_input_tokens=uncached_in,
+                    cached_read_tokens=cached_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    output_tokens=output_tokens,
+                    thoughts_tokens=reasoning_tokens,
+                    total_api_tokens=total_api,
+                    effective_billed_tokens=effective_billed,
+                    fatigue_delta_tokens=fatigue_delta,
+                    estimated=estimated,
+                )
+                self._emit_turn_usage(turn_usage, effort_override_active=effort_override_active)
 
                 # Determine combined thought output for the agent's monologue
                 emitted_thought = full_text
@@ -1320,6 +1506,166 @@ class OpenRouterWorker(BaseCognitiveWorker):
                 self.error_occurred.emit(f"OpenRouter API Error: {err_str}")
                 self.is_processing = False
                 return
+
+    def run_ephemeral_deliberation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model_override: str = None,
+        max_tokens: int = 1200,
+        timeout_s: float = 30.0,
+        cancel_event: threading.Event = None,
+    ) -> dict:
+        """Pure-text single-shot deliberation (`tools=[]`) with zero state/history mutation."""
+        t0 = time.monotonic()
+        raw_model = str(
+            model_override
+            or getattr(self, "current_model", None)
+            or getattr(self, "primary_model", None)
+            or (self.settings.get("core.openrouter.model", "MiMo-V2.6-Pro") if self.settings else "MiMo-V2.6-Pro")
+        ).strip()
+        norm_model = _normalize_model_name(raw_model) if raw_model else ""
+        is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
+        light_model = str(getattr(self, "light_model", "") or "")
+        snap_dict = SubstrateSnapshot(
+            provider_id=self.provider_id,
+            model_id=norm_model or raw_model,
+            light_model_id=light_model,
+            thinking_level="low",
+            low_token_mode=is_low_token,
+            light_fallback_active=False,
+            fallback_reason="",
+            modalities_supported=frozenset({"text"}),
+            context_limit_tokens=self._resolve_context_limit_tokens(),
+        ).to_dict()
+
+        def _make_result(
+            text: str = "",
+            prompt_tokens: int = 0,
+            completion_tokens: int = 0,
+            reasoning_tokens: int = 0,
+            total_tokens: int = 0,
+            error: str = "",
+        ) -> dict:
+            elapsed = max(0, int((time.monotonic() - t0) * 1000))
+            return {
+                "text": text,
+                "tokens": int(total_tokens),
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": int(completion_tokens),
+                "reasoning_tokens": int(reasoning_tokens),
+                "provider": self.provider_id,
+                "model": norm_model or raw_model,
+                "substrate_snapshot": snap_dict,
+                "elapsed_ms": elapsed,
+                "error": error,
+            }
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _make_result(error="aborted")
+
+        if not getattr(self, "available", False) or self.client is None:
+            return _make_result(error=str(getattr(self, "last_error", "") or "OpenRouterWorker is not available."))
+
+        try:
+            eff_max_tokens = max(64, int(max_tokens or 1200))
+            eff_timeout = max(0.1, float(timeout_s or 30.0))
+            req_kwargs = {
+                "model": norm_model,
+                "messages": [
+                    {"role": "system", "content": str(system_prompt or "")},
+                    {"role": "user", "content": str(user_prompt or "")},
+                ],
+                "max_tokens": max(1600, eff_max_tokens),
+                "timeout": eff_timeout,
+                "extra_body": {"reasoning": {"effort": "low"}},
+            }
+            try:
+                response = self.client.chat.completions.create(**req_kwargs)
+            except TypeError:
+                req_kwargs.pop("extra_body", None)
+                response = self.client.chat.completions.create(**req_kwargs)
+            except Exception as first_exc:
+                if "reasoning" in str(first_exc).lower() or "extra_body" in str(first_exc).lower():
+                    req_kwargs.pop("extra_body", None)
+                    response = self.client.chat.completions.create(**req_kwargs)
+                else:
+                    raise
+
+            text = ""
+            choices = getattr(response, "choices", None) or []
+            if choices:
+                msg = getattr(choices[0], "message", None)
+                if msg is not None:
+                    content = getattr(msg, "content", None)
+                    if isinstance(content, str) and content.strip():
+                        text = content.strip()
+                    else:
+                        for r_attr in ("reasoning", "reasoning_content"):
+                            rv = getattr(msg, r_attr, None)
+                            if isinstance(rv, str) and rv.strip():
+                                text = rv.strip()
+                                break
+
+            prompt_tokens = 0
+            completion_tokens = 0
+            reasoning_tokens = 0
+            reported_total = 0
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                if isinstance(usage, dict):
+                    prompt_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+                    completion_tokens = _safe_nonneg_int(usage.get("completion_tokens"))
+                    reported_total = _safe_nonneg_int(usage.get("total_tokens"))
+                    direct_r = _safe_nonneg_int(usage.get("reasoning_tokens"))
+                    ctd = usage.get("completion_tokens_details")
+                    nested_r = _safe_nonneg_int(ctd.get("reasoning_tokens")) if isinstance(ctd, dict) else 0
+                    reasoning_tokens = direct_r if direct_r > 0 else nested_r
+                else:
+                    prompt_tokens = _safe_nonneg_int(getattr(usage, "prompt_tokens", 0))
+                    completion_tokens = _safe_nonneg_int(getattr(usage, "completion_tokens", 0))
+                    reported_total = _safe_nonneg_int(getattr(usage, "total_tokens", 0))
+                    direct_r = _safe_nonneg_int(getattr(usage, "reasoning_tokens", 0))
+                    ctd = getattr(usage, "completion_tokens_details", None)
+                    if isinstance(ctd, dict):
+                        nested_r = _safe_nonneg_int(ctd.get("reasoning_tokens"))
+                    elif ctd is not None:
+                        nested_r = _safe_nonneg_int(getattr(ctd, "reasoning_tokens", 0))
+                    else:
+                        nested_r = 0
+                    reasoning_tokens = direct_r if direct_r > 0 else nested_r
+
+            # OpenRouter normalizes reasoning into completion_tokens; only add reasoning if completion_tokens == 0
+            out_tok = completion_tokens if completion_tokens > 0 else reasoning_tokens
+            summed = prompt_tokens + out_tok
+            if summed > 0:
+                total_tokens = summed
+            elif reported_total > 0:
+                total_tokens = reported_total
+            else:
+                total_tokens = max(1, (len(str(system_prompt or "")) + len(str(user_prompt or "")) + len(text)) // 4)
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _make_result(
+                    text=text,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    total_tokens=total_tokens,
+                    error="aborted",
+                )
+
+            return _make_result(
+                text=text,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+                total_tokens=total_tokens,
+                error="",
+            )
+        except Exception as exc:
+            return _make_result(error=f"{type(exc).__name__}: {exc}")
 
     def reformulate_query(self, user_prompt: str, history: list) -> str:
         if not self.api_key or not history or not self.client:

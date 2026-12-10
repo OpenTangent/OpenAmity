@@ -33,8 +33,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from config import paths
 from core.base_cognitive_worker import BaseCognitiveWorker, SubstrateSnapshot
@@ -820,3 +820,61 @@ def test_cross_agent_isolation_and_tier2_memory_lens_fault_quarantine(isolated_e
     assert "broken_lens" not in remaining_ids
     assert "perception_lens" in remaining_ids
     assert any("broken_lens" in n["message"] for n in orch_a._system_notifications)
+
+
+# ---------------------------------------------------------------------------
+# 7. FTS5 Logical-Drawer Count Parity & Multi-Chunk Drawer Regression (Bug 1)
+# ---------------------------------------------------------------------------
+def test_fts_index_health_logical_drawer_parity_and_real_lag(isolated_env):
+    """Multi-chunk Chroma drawers must compare logical drawer counts against FTS5."""
+    agent_id = "fts_parity_agent"
+    mp = MemPalaceManager(agent_id=agent_id)
+    assert mp.fts_index is not None and mp.fts_index.available
+
+    base_logical, base_chunks = mp.get_logical_drawer_count()
+
+    # Store a long drawer (>1000 chars) so Chroma splits it into >=2 physical chunks
+    long_content = (
+        "Long multi-chunk architectural record about Open Amity logical drawers. " * 30
+    )
+    add_res = mp.add_memory(long_content, wing="default", room="general", source_file="parity_test")
+    assert add_res.get("success") is True
+    drawer_id = add_res["drawer_id"]
+
+    # Logical drawer count increments by 1, raw chunk count increments by >= 2
+    logical_count, chunk_count = mp.get_logical_drawer_count()
+    assert logical_count == base_logical + 1
+    assert chunk_count >= base_chunks + 2
+
+    # Second call uses cache cleanly and returns identical tuple
+    assert mp.get_logical_drawer_count() == (logical_count, chunk_count)
+
+    # FTS health reports logical count parity -> status == "synced", fts_lag == 0
+    health = mp.get_fts_index_health()
+    assert health["fts_available"] is True
+    assert health["fts_count"] == logical_count
+    assert health["chroma_count"] == logical_count
+    assert health["chroma_chunk_count"] == chunk_count
+
+    gt = build_channel_ground_truth({}, fts_status=health)
+    assert gt["index_health"]["status"] == "synced"
+    assert gt["index_health"]["fts_lag"] == 0
+
+    # Simulate real FTS lag by removing the FTS row while keeping Chroma chunks intact
+    mp.fts_index.delete_drawer(drawer_id)
+    lagged_health = mp.get_fts_index_health()
+    assert lagged_health["fts_count"] == logical_count - 1
+    assert lagged_health["chroma_count"] == logical_count
+    assert lagged_health["chroma_chunk_count"] == chunk_count
+
+    lagged_gt = build_channel_ground_truth({}, fts_status=lagged_health)
+    assert lagged_gt["index_health"]["status"] == "index_lagged"
+    assert lagged_gt["index_health"]["fts_lag"] == 1
+
+    # Minimal mock lacking col.get() falls back safely to (raw_chunk_count, raw_chunk_count)
+    class _MinimalCol:
+        def count(self):
+            return 7
+
+    assert mp.get_logical_drawer_count(col=_MinimalCol()) == (7, 7)
+

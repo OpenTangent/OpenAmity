@@ -59,7 +59,7 @@ def _is_chroma_onnx_ready(base_dir: str) -> bool:
 _chroma_onnx_lock = threading.Lock()
 
 
-def _ensure_chroma_onnx_model(status_callback=None) -> bool:
+def _ensure_chroma_onnx_model(status_callback=None, *, allow_in_tests: bool = False) -> bool:
     """Ensures the ChromaDB all-MiniLM-L6-v2 ONNX model is present and extracted in
     ~/.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx, downloading it on first run
     with progress feedback and SHA-256 verification."""
@@ -86,7 +86,7 @@ def _ensure_chroma_onnx_model(status_callback=None) -> bool:
             pass
 
     # Avoid live network downloads inside unit tests unless explicitly invoked/mocked
-    if "pytest" in sys.modules:
+    if "pytest" in sys.modules and not allow_in_tests:
         return False
 
     import hashlib

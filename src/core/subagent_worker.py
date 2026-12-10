@@ -3,6 +3,11 @@ import logging
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
+from .base_cognitive_worker import (
+    TurnUsage,
+    compute_effective_billed_tokens,
+    safe_nonneg_int,
+)
 from .events import Signal
 from .settings_manager import SettingsManager
 from .subagent_file_tools import SubagentFilePolicy, SubagentFileToolset
@@ -27,6 +32,7 @@ class SubagentWorker:
         self.settings = SettingsManager(agent_id=self.agent_id)
         self.api_key = self.settings.get_env("GEMINI_API_KEY")
         self.thought_received = Signal()  # text, function_calls
+        self.usage_reported = Signal()  # TurnUsage
         self.error_occurred = Signal()  # str
         self.is_processing = False
         self.available = False
@@ -250,6 +256,54 @@ class SubagentWorker:
 
         return content
 
+    def _report_usage(self, usage: TurnUsage) -> None:
+        """Emits `usage_reported` and reports real API spend to parent `telemetry_store` (fail-soft)."""
+        if usage is None:
+            return
+        try:
+            sig = getattr(self, "usage_reported", None)
+            if sig is not None:
+                sig.emit(usage)
+        except Exception as exc:
+            self.logger.debug(
+                f"[Subagent {self.subagent_id}] usage_reported emit skipped: {exc}"
+            )
+
+        try:
+            orch = getattr(self, "orchestrator", None)
+            ts = getattr(orch, "telemetry_store", None) if orch is not None else None
+            if ts is None or not callable(getattr(ts, "record_token_consumption", None)):
+                return
+            if (
+                usage.fatigue_delta_tokens <= 0
+                and usage.total_api_tokens <= 0
+                and usage.effective_billed_tokens <= 0
+            ):
+                return
+            low_token = False
+            try:
+                low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
+            except Exception:
+                low_token = False
+            ts.record_token_consumption(
+                tokens=usage.fatigue_delta_tokens or usage.effective_billed_tokens or usage.total_api_tokens,
+                turn_kind="subagent",
+                provider_id=usage.provider_id,
+                low_token_mode=low_token,
+                prompt_tokens=usage.prompt_tokens,
+                cached_read_tokens=usage.cached_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                output_tokens=usage.output_tokens,
+                thoughts_tokens=usage.thoughts_tokens,
+                total_api_tokens=usage.total_api_tokens,
+                effective_billed_tokens=usage.effective_billed_tokens,
+                model_id=usage.model_id,
+            )
+        except Exception as exc:
+            self.logger.debug(
+                f"[Subagent {self.subagent_id}] Parent telemetry_store report skipped: {exc}"
+            )
+
     def _process_thought(self, content):
         with self._process_lock:
             self._process_thought_locked(content)
@@ -268,11 +322,16 @@ class SubagentWorker:
                 message=content)
             full_text = ""
             function_calls = []
+            last_usage_metadata = None
 
             for chunk in response_stream:
                 if self._abort_flag:
                     self.is_processing = False
                     return
+
+                um = getattr(chunk, 'usage_metadata', None)
+                if um is not None:
+                    last_usage_metadata = um
 
                 if getattr(chunk, 'parts', None):
                     for part in chunk.parts:
@@ -280,6 +339,71 @@ class SubagentWorker:
                             full_text += part.text
                 if chunk.function_calls:
                     function_calls.extend(chunk.function_calls)
+
+            est_input_chars = sum(len(str(p)) for p in content) if content else 0
+            turn_input_est = int(est_input_chars / 4)
+            if last_usage_metadata is not None:
+                prompt_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'prompt_token_count', 0))
+                cached_read = safe_nonneg_int(getattr(last_usage_metadata, 'cached_content_token_count', 0))
+                if prompt_tokens > 0 and cached_read > prompt_tokens:
+                    cached_read = prompt_tokens
+                uncached_in = max(0, prompt_tokens - cached_read)
+                output_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'candidates_token_count', 0))
+                thoughts_tokens = safe_nonneg_int(getattr(last_usage_metadata, 'thoughts_token_count', 0))
+                reported_total = safe_nonneg_int(getattr(last_usage_metadata, 'total_token_count', 0))
+                has_real_usage = (
+                    prompt_tokens > 0
+                    or output_tokens > 0
+                    or thoughts_tokens > 0
+                    or reported_total > 0
+                )
+            else:
+                prompt_tokens = 0
+                cached_read = 0
+                uncached_in = 0
+                output_tokens = 0
+                thoughts_tokens = 0
+                reported_total = 0
+                has_real_usage = False
+
+            if has_real_usage:
+                total_api = max(reported_total, prompt_tokens + output_tokens + thoughts_tokens)
+                effective_billed = compute_effective_billed_tokens(
+                    uncached_input_tokens=uncached_in,
+                    cached_read_tokens=cached_read,
+                    cache_write_tokens=0,
+                    output_tokens=output_tokens,
+                    additive_thoughts_tokens=thoughts_tokens,
+                )
+                fatigue_delta = output_tokens + thoughts_tokens + turn_input_est
+                estimated = False
+            else:
+                est_out = int(len(full_text) / 4)
+                fatigue_delta = int((est_input_chars + len(full_text)) / 4)
+                prompt_tokens = turn_input_est
+                uncached_in = turn_input_est
+                cached_read = 0
+                output_tokens = est_out
+                thoughts_tokens = 0
+                total_api = fatigue_delta
+                effective_billed = fatigue_delta
+                estimated = True
+
+            turn_usage = TurnUsage(
+                provider_id="gemini",
+                model_id=str(getattr(self, "current_model", "") or ""),
+                prompt_tokens=prompt_tokens,
+                uncached_input_tokens=uncached_in,
+                cached_read_tokens=cached_read,
+                cache_write_tokens=0,
+                output_tokens=output_tokens,
+                thoughts_tokens=thoughts_tokens,
+                total_api_tokens=total_api,
+                effective_billed_tokens=effective_billed,
+                fatigue_delta_tokens=fatigue_delta,
+                estimated=estimated,
+            )
+            self._report_usage(turn_usage)
 
             if full_text:
                 self.logger.info(

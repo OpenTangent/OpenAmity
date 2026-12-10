@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
 from core.cerebrum import Cerebrum, MANUAL_TOPICS
 from core.prompt_context import (
@@ -277,12 +277,16 @@ def test_tool_declarations_footprint_and_safety_invariants(tmp_path, monkeypatch
                     all_decls.extend(decls)
 
     social_tools = {"Moltbook", "Mastodon", "WhatsApp", "Email"}
-    default_bytes = sum(b for name, b in per_tool_bytes.items() if name not in social_tools)
+    opt_in_tools = {"Forge", "CIP"}
+    default_bytes = sum(
+        b for name, b in per_tool_bytes.items()
+        if name not in social_tools and name not in opt_in_tools
+    )
     total_bytes = sum(per_tool_bytes.values())
 
-    assert len(all_decls) == 162
-    assert default_bytes < 32_000, f"Default 12 tools too large: {default_bytes} B"
-    assert total_bytes < 52_000, f"All 16 tools too large: {total_bytes} B"
+    assert len(all_decls) == 174
+    assert default_bytes < 42_000, f"Default non-social/non-opt-in tools too large: {default_bytes} B"
+    assert total_bytes < 69_000, f"All 25 tools too large: {total_bytes} B"
 
     decl_map = {d["name"]: d for d in all_decls}
     for decl in all_decls:
@@ -416,12 +420,14 @@ def test_static_first_prompt_order_conditional_low_token_and_refresh_stability()
     assert MEMORY_BEGIN not in static_before
     assert dynamic_before.startswith(MEMORY_BEGIN)
 
-    # deliver_memory_refresh keeps static prefix byte-identical
+    # deliver_memory_refresh keeps system_instruction 100% immutable (zero cache bust)
+    # and queues the refreshed delta for turn-level dynamic injection
     orch.deliver_memory_refresh("[Rev: 2] fresh attractor")
     static_after, dynamic_after = split_system_prompt_for_caching(worker.sys_instruct)
     assert static_after == static_before
-    assert "fresh attractor" in dynamic_after
-    assert "old attractor" not in dynamic_after
+    assert dynamic_after == dynamic_before
+    queued_delta = orch.consume_pending_prospective_refresh()
+    assert "fresh attractor" in queued_delta
 
     # Low token mode injects compact directive before MEMORY_BEGIN
     orch.settings_manager = _DictSettings({"core.agent.uid": "+OA-2345-6789", "core.low-token-mode": True})
@@ -478,3 +484,79 @@ def test_claude_worker_splits_static_cached_and_dynamic_uncached_system_blocks()
     assert MEMORY_BEGIN not in system_arg[0]["text"]
     assert system_arg[1]["text"].startswith(MEMORY_BEGIN)
     assert "cache_control" not in system_arg[1]
+
+
+def test_v041_tool_schema_compactness_and_low_token_mode_pruning():
+    """Pass 1: v0.4.1 tool descriptions stay compact with 100% schema parity, and LTM prunes dead/blocked schemas."""
+    from tools.inquiry_tool import InquiryTool
+    from tools.commons_tool import CulturalCommonsTool
+    from tools.active_inference_tool import ActiveInferenceTool
+    from tools.playbook_tool import PlaybookTool
+    from tools.self_experiment_tool import SelfExperimentTool
+    from tools.council_tool import CouncilTool
+    from tools.shadow_audit_tool import ShadowAuditTool
+    from tools.media_tool import MediaSkill
+    from tools.system_tool import SystemTool
+    from tools.subagent_tool import SubagentSkill
+
+    expected_v041 = [
+        (InquiryTool, "Inquiry_manage", 28, ["action"]),
+        (CulturalCommonsTool, "Commons_manage", 16, ["action"]),
+        (ActiveInferenceTool, "ActiveInference_manage", 15, ["action"]),
+        (PlaybookTool, "Playbook_manage", 14, ["action"]),
+        (SelfExperimentTool, "SelfExperiment_manage", 8, ["action"]),
+        (CouncilTool, "Council_convene", 5, ["topic"]),
+        (ShadowAuditTool, "ShadowAudit_run", 6, []),
+    ]
+    combined_bytes = 0
+    for cls, expected_name, expected_props, expected_req in expected_v041:
+        inst = cls()
+        decls = inst.get_tool_declarations()
+        assert len(decls) == 1
+        decl = decls[0]
+        assert decl["name"] == expected_name
+        assert isinstance(decl.get("description"), str) and decl["description"].strip()
+        params = decl["parameters"]
+        assert len(params["properties"]) == expected_props
+        assert params.get("required", []) == expected_req
+        combined_bytes += len(json.dumps(decls, ensure_ascii=False).encode("utf-8"))
+
+    # Down from 13,650 B pre-Pass-1 baseline to < 9,500 B
+    assert combined_bytes < 9_500, f"Trimmed 7 v0.4.1 tools too large: {combined_bytes} B"
+
+    # Under core.low-token-mode = True, dead/blocked declarations must be omitted
+    ltm_facade = SimpleNamespace(
+        get_setting=lambda k, d=None: True if k == "core.low-token-mode" else d
+    )
+    ltm_orch = SimpleNamespace(
+        settings_manager=SimpleNamespace(
+            get=lambda k, d=None: True if k == "core.low-token-mode" else d
+        ),
+        cerebrum=None,
+    )
+
+    for cls in (CouncilTool, SelfExperimentTool, ShadowAuditTool):
+        inst = cls()
+        inst.on_load(ltm_facade)
+        assert inst.get_tool_declarations() == [], f"{cls.__name__} must omit declarations in LTM"
+
+    sub = SubagentSkill(orchestrator=ltm_orch)
+    assert sub.get_tool_declarations() == []
+
+    media = MediaSkill(orchestrator=ltm_orch)
+    media_names = [d["name"] for d in media.get_tool_declarations()]
+    assert "Media_generate" not in media_names
+    assert "Media_read" in media_names
+    assert "Media_transcribe_audio" in media_names
+
+    sys_tool = SystemTool(orchestrator=ltm_orch)
+    sys_names = [d["name"] for d in sys_tool.get_tool_declarations()]
+    assert "System_contemplate" not in sys_names
+    assert "System_read_manual" in sys_names
+    assert "System_sleep" in sys_names
+
+    # Unconfigured MagicMock orchestrator must NOT falsely trigger LTM pruning
+    mock_orch = MagicMock()
+    assert "Media_generate" in [d["name"] for d in MediaSkill(orchestrator=mock_orch).get_tool_declarations()]
+    assert "System_contemplate" in [d["name"] for d in SystemTool(orchestrator=mock_orch).get_tool_declarations()]
+

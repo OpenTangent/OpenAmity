@@ -1,5 +1,5 @@
 const express = require('express');
-const puppeteer = require('puppeteer');
+const puppeteer = (require.main === module) ? require('puppeteer') : null;
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
@@ -17,11 +17,13 @@ const sessionDir = path.join(dataDir, '.wpp_session');
 const uploadDir = path.join(dataDir, 'uploads');
 const customWaJsPath = path.join(dataDir, 'wppconnect-wa.js');
 
-if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-}
-if (!fs.existsSync(sessionDir)) {
-    fs.mkdirSync(sessionDir, { recursive: true });
+if (require.main === module) {
+    if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    if (!fs.existsSync(sessionDir)) {
+        fs.mkdirSync(sessionDir, { recursive: true });
+    }
 }
 
 const upload = multer({ dest: uploadDir });
@@ -35,29 +37,32 @@ let isInitializing = false;
 let lastInitError = null;
 let checkInterval = null;
 let retryTimeout = null;
+let server = null;
 
-process.on('uncaughtException', (err) => {
-    const errStr = err ? err.toString() : '';
-    if (isShuttingDown) {
-        console.log('Ignored uncaught error during shutdown:', err.message);
-    } else if (errStr.includes('Execution context was destroyed') || errStr.includes('Target closed') || errStr.includes('Session closed')) {
-        console.log('Ignored benign Puppeteer exception:', errStr);
-    } else {
-        console.error('Uncaught Exception:', err);
-        process.exit(1);
-    }
-});
+if (require.main === module) {
+    process.on('uncaughtException', (err) => {
+        const errStr = err ? err.toString() : '';
+        if (isShuttingDown) {
+            console.log('Ignored uncaught error during shutdown:', err.message);
+        } else if (errStr.includes('Execution context was destroyed') || errStr.includes('Target closed') || errStr.includes('Session closed')) {
+            console.log('Ignored benign Puppeteer exception:', errStr);
+        } else {
+            console.error('Uncaught Exception:', err);
+            process.exit(1);
+        }
+    });
 
-process.on('unhandledRejection', (reason, promise) => {
-    const reasonStr = reason ? reason.toString() : '';
-    if (isShuttingDown) {
-        console.log('Ignored unhandled rejection during shutdown');
-    } else if (reasonStr.includes('Execution context was destroyed') || reasonStr.includes('Target closed') || reasonStr.includes('Session closed')) {
-        console.log('Ignored benign Puppeteer rejection:', reasonStr);
-    } else {
-        console.error('Unhandled Rejection at:', promise, 'reason:', reason);
-    }
-});
+    process.on('unhandledRejection', (reason, promise) => {
+        const reasonStr = reason ? reason.toString() : '';
+        if (isShuttingDown) {
+            console.log('Ignored unhandled rejection during shutdown');
+        } else if (reasonStr.includes('Execution context was destroyed') || reasonStr.includes('Target closed') || reasonStr.includes('Session closed')) {
+            console.log('Ignored benign Puppeteer rejection:', reasonStr);
+        } else {
+            console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+        }
+    });
+}
 
 function getWaJsSource() {
     if (fs.existsSync(customWaJsPath)) {
@@ -1328,7 +1333,9 @@ function scheduleClientRetry(delayMs = 5000) {
     retryTimeout = setTimeout(() => {
         retryTimeout = null;
         if (!isShuttingDown) {
-            startClient();
+            if (require.main === module) {
+    startClient();
+}
         }
     }, delayMs);
 }
@@ -1394,7 +1401,8 @@ async function startClient() {
     }
 
     try {
-        const launchedBrowser = await puppeteer.launch({
+        const _puppeteer = puppeteer || require('puppeteer');
+        const launchedBrowser = await _puppeteer.launch({
             executablePath: exe || undefined,
             headless: true,
             userDataDir: sessionDir,
@@ -1590,7 +1598,9 @@ async function startClient() {
     }
 }
 
-startClient();
+if (require.main === module) {
+    startClient();
+}
 
 // --- Helper Functions in Node ---
 
@@ -2229,13 +2239,20 @@ app.get('/unread', async (req, res) => {
     }
 });
 
+function sanitizeVisibleUnreadFilterPayload(rawBody) {
+    const body = (rawBody && typeof rawBody === 'object') ? rawBody : {};
+    const toStringList = (val) => (Array.isArray(val) ? val.filter((v) => v != null && String(v).trim() !== '').map((v) => String(v).trim()) : []);
+    return {
+        chatIds: toStringList(body.chatIds),
+        msgIds: toStringList(body.msgIds),
+        stanzaIds: toStringList(body.stanzaIds),
+        hasUntracked: Boolean(body.hasUntracked)
+    };
+}
+
 async function handleVisibleUnreadCount(req, res) {
     if (!isReady || !page) return res.status(503).json({ error: 'Client not ready' });
-    const body = (req && req.body && typeof req.body === 'object') ? req.body : {};
-    const chatIds = Array.isArray(body.chatIds) ? body.chatIds : [];
-    const msgIds = Array.isArray(body.msgIds) ? body.msgIds : [];
-    const stanzaIds = Array.isArray(body.stanzaIds) ? body.stanzaIds : [];
-    const hasUntracked = Boolean(body.hasUntracked);
+    const { chatIds, msgIds, stanzaIds, hasUntracked } = sanitizeVisibleUnreadFilterPayload(req && req.body);
 
     try {
         const counts = await page.evaluate(async (visibilityHelper, filters) => {
@@ -2871,6 +2888,26 @@ app.post('/vote_poll', async (req, res) => {
 });
 
 
+function parseBase64DataUrl(base64Data) {
+    const input = typeof base64Data === 'string' ? base64Data : '';
+    let mimeType = 'application/octet-stream';
+    let rawBase64 = input;
+
+    const commaIdx = input.indexOf(',');
+    if (input.startsWith('data:') && commaIdx !== -1) {
+        const meta = input.slice(5, commaIdx);
+        mimeType = meta.split(';')[0].trim() || 'application/octet-stream';
+        rawBase64 = input.slice(commaIdx + 1).trim();
+    } else {
+        const matches = input.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/s);
+        if (matches) {
+            mimeType = matches[1].trim();
+            rawBase64 = matches[2].trim();
+        }
+    }
+    return { mimeType, rawBase64 };
+}
+
 app.get('/media/:msgId', async (req, res) => {
     if (!isReady || !page) return res.status(503).json({ error: 'Client not ready' });
     try {
@@ -2884,21 +2921,7 @@ app.get('/media/:msgId', async (req, res) => {
             return res.status(404).json({ error: 'No media found or download failed' });
         }
 
-        let mimeType = 'application/octet-stream';
-        let rawBase64 = base64Data;
-
-        const commaIdx = base64Data.indexOf(',');
-        if (base64Data.startsWith('data:') && commaIdx !== -1) {
-            const meta = base64Data.slice(5, commaIdx);
-            mimeType = meta.split(';')[0].trim() || 'application/octet-stream';
-            rawBase64 = base64Data.slice(commaIdx + 1).trim();
-        } else {
-            const matches = base64Data.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/s);
-            if (matches) {
-                mimeType = matches[1].trim();
-                rawBase64 = matches[2].trim();
-            }
-        }
+        const { mimeType, rawBase64 } = parseBase64DataUrl(base64Data);
         const buffer = Buffer.from(rawBase64, 'base64');
         const detected = detectMediaFromBuffer(buffer, mimeType, '');
 
@@ -2909,11 +2932,23 @@ app.get('/media/:msgId', async (req, res) => {
     }
 });
 
-const server = app.listen(port, () => {
-    console.log(`WhatsApp WA-JS Bridge running on port ${port}`);
-});
+if (require.main === module) {
+    server = app.listen(port, () => {
+        console.log(`WhatsApp WA-JS Bridge running on port ${port}`);
+    });
 
-process.on('SIGTERM', () => {
-    console.log('SIGTERM signal received');
-    forceShutdown();
-});
+    process.on('SIGTERM', () => {
+        console.log('SIGTERM signal received');
+        forceShutdown();
+    });
+}
+
+module.exports = {
+    browserMentionHelper,
+    browserMessageVisibilityHelper,
+    browserResolveTarget,
+    browserSerializeMessage,
+    sanitizeVisibleUnreadFilterPayload,
+    parseBase64DataUrl,
+    detectMediaFromBuffer
+};

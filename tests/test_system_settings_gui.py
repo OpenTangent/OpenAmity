@@ -5,21 +5,10 @@ import tempfile
 import pytest
 from unittest.mock import MagicMock
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from gui.settings_panel import SettingsPanelWidget
 from core.config_manager import ConfigManager
 from core.settings_manager import SettingsManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 @pytest.fixture
@@ -47,7 +36,7 @@ def temp_env(monkeypatch):
     shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def test_settings_panel_populates_system_config_on_init(qapp, temp_env):
+def test_settings_panel_populates_system_config_on_init(settings_panel, temp_env):
     # Pre-write custom config to disk
     with open(temp_env["config_file"], "w") as f:
         json.dump({
@@ -60,8 +49,8 @@ def test_settings_panel_populates_system_config_on_init(qapp, temp_env):
     # Initialize ConfigManager with custom path
     cm = ConfigManager(config_file=temp_env["config_file"])
 
-    # Instantiate SettingsPanelWidget and attach our config
-    panel = SettingsPanelWidget()
+    # Attach our config to SettingsPanelWidget
+    panel = settings_panel
     panel.config = cm
     panel.load_system_config()
 
@@ -72,9 +61,9 @@ def test_settings_panel_populates_system_config_on_init(qapp, temp_env):
     assert panel.ui_backup_location.text() == "/custom/backup/path"
 
 
-def test_settings_panel_save_system_config(qapp, temp_env):
+def test_settings_panel_save_system_config(settings_panel, temp_env):
     cm = ConfigManager(config_file=temp_env["config_file"])
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_system_config()
 
@@ -94,7 +83,7 @@ def test_settings_panel_save_system_config(qapp, temp_env):
     assert cm2.get("backup-location") == "/new/backup/dir"
 
 
-def test_agent_settings_save_preserves_system_config(qapp, temp_env, monkeypatch):
+def test_agent_settings_save_preserves_system_config(settings_panel, temp_env, monkeypatch):
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: temp_env["agent_dir"])
 
     # Pre-write custom config
@@ -109,7 +98,7 @@ def test_agent_settings_save_preserves_system_config(qapp, temp_env, monkeypatch
     cm = ConfigManager(config_file=temp_env["config_file"])
     sm = SettingsManager(agent_id="test_agent")
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -128,13 +117,13 @@ def test_agent_settings_save_preserves_system_config(qapp, temp_env, monkeypatch
     assert cm_check.get("backup-location") == "/protected/backups"
 
 
-def test_load_settings_none_guard(qapp, temp_env):
+def test_load_settings_none_guard(settings_panel, temp_env):
     # Ensure load_settings(None) does not crash and still loads system config
     cm = ConfigManager(config_file=temp_env["config_file"])
     cm.set("user-full-name", "Admin Guard Test")
     cm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=None)
 

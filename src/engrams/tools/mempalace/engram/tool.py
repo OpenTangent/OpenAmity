@@ -130,7 +130,33 @@ class MemPalaceTool(Tool):
             return str(res)
 
         elif command == "status":
-            return str(self.manager.stack.status() if self.manager.stack else {"status": "degraded"})
+            if not self.manager.stack:
+                return str({"status": "degraded"})
+            raw_status = self.manager.stack.status()
+            if isinstance(raw_status, dict):
+                st = dict(raw_status)
+                try:
+                    col = (
+                        self.manager._get_collection(create=False)
+                        if hasattr(self.manager, "_get_collection")
+                        else None
+                    )
+                    if col is not None and hasattr(self.manager, "get_logical_drawer_count"):
+                        counts = self.manager.get_logical_drawer_count(col)
+                        if (
+                            isinstance(counts, tuple)
+                            and len(counts) == 2
+                            and isinstance(counts[0], int)
+                            and isinstance(counts[1], int)
+                        ):
+                            st["total_drawers"] = counts[0]
+                            st["total_chunks"] = counts[1]
+                    elif "total_chunks" not in st and "total_drawers" in st:
+                        st["total_chunks"] = st["total_drawers"]
+                except Exception:
+                    pass
+                return str(st)
+            return str(raw_status)
 
         elif command == "add_short_term":
             content = kwargs.get("content") or (args[0] if args else "")
@@ -225,7 +251,11 @@ class MemPalaceTool(Tool):
                 s_lvl = entry.get("sphere_level", "")
                 e_type = entry.get("entity_type", "")
                 meta_str = f" [S{s_lvl} | {e_type}]" if s_lvl and e_type else ""
-                return f"Successfully updated mirror for perspective '{perspective}'{meta_str}."
+                msg = f"Successfully updated mirror for perspective '{perspective}'{meta_str}."
+                advisory = res.get("calibration_advisory", "") if isinstance(res, dict) else ""
+                if advisory:
+                    msg += f"\nWARNING: {advisory}"
+                return msg
             except Exception as e:
                 logger.error(f"Error updating mirror: {e}")
                 return f"Error updating mirror: {e}"

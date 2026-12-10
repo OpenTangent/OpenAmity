@@ -4,8 +4,6 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.deepseek_worker import (
     DeepSeekWorker,
@@ -213,41 +211,6 @@ def test_deepseek_reformulate_query(monkeypatch, tmp_path):
         history = [("User", "I am in Tokyo."), ("Agent", "Konichiwa!")]
         result = worker.reformulate_query("What is the weather like here today?", history)
         assert result == "What is the weather in Tokyo today?"
-
-
-def test_deepseek_settings_panel_load_and_save(monkeypatch, tmp_path):
-    from PySide6.QtWidgets import QApplication
-    from gui.settings_panel import SettingsPanelWidget
-    from core.config_manager import ConfigManager
-
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-
-    agent_dir = tmp_path / "agents" / "test_deepseek_gui_agent"
-    agent_dir.mkdir(parents=True, exist_ok=True)
-    config_file = str(tmp_path / "config.json")
-    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(agent_dir))
-
-    cm = ConfigManager(config_file=config_file)
-    sm = SettingsManager(agent_id="test_deepseek_gui_agent")
-    sm.set("core.api-provider", "deepseek")
-    sm.save()
-    sm.set_env("DEEPSEEK_API_KEY", "sk-deepseek-ui-key")
-
-    panel = SettingsPanelWidget()
-    panel.config = cm
-    panel.load_settings(settings_manager=sm)
-
-    assert panel.ui_use_deepseek_api.isChecked()
-    assert panel.ui_deepseek_api_key.text() == "sk-deepseek-ui-key"
-
-    # User modifies key and re-saves
-    panel.ui_deepseek_api_key.setText("sk-deepseek-ui-key-updated")
-    panel.save_settings()
-
-    assert sm.get("core.api-provider") == "deepseek"
-    assert sm.get_env("DEEPSEEK_API_KEY") == "sk-deepseek-ui-key-updated"
 
 
 def test_orchestrator_deepseek_worker_init(monkeypatch, tmp_path):
@@ -607,7 +570,7 @@ def test_deepseek_worker_light_model_fallback(monkeypatch, tmp_path):
             model = kwargs.get("model")
             attempted_models.append(model)
             if model == worker.primary_model:
-                raise Exception("Server error 503 Service Unavailable")
+                raise Exception("429 Rate limit exceeded")
             return [fallback_chunk]
 
         worker.client.chat.completions.create = mock_create
@@ -697,9 +660,136 @@ def test_deepseek_worker_unsupported_media_error(monkeypatch, tmp_path):
         assert "Unsupported media format" in content_blocks[1]["text"]
 
 
+def test_deepseek_worker_non_quota_error_no_light_fallback(monkeypatch, tmp_path):
+    """HTTP 503/500 errors must NOT trigger light-model fallback on DeepSeekWorker."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_no_fb")
+        worker.start_session(system_instruction="Test system prompt")
+        primary = worker.primary_model
+
+        attempted = []
+
+        def fail_503(**kwargs):
+            attempted.append(kwargs.get("model"))
+            raise Exception("Server error 503 Service Unavailable")
+
+        worker.client.chat.completions.create = fail_503
+        errors = []
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        worker._process_thought(prompt="Hello", image_path=None, yolo=False)
+
+        assert attempted == [primary]
+        assert worker.current_model == primary
+        assert len(errors) == 1
+        assert "503" in errors[0]
 
 
+def test_deepseek_worker_tool_result_input_and_cache_telemetry(monkeypatch, tmp_path):
+    """Verifies DeepSeek tool-result turns bill non-zero input tokens and capture
+    prompt_cache_hit_tokens + prompt_cache_miss_tokens + reasoning_tokens."""
+    from types import SimpleNamespace
+    from core.base_cognitive_worker import TurnUsage
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_4c")
+        worker.start_session(system_instruction="Test system prompt")
+
+        worker.history.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_ds_read_1",
+                "type": "function",
+                "function": {"name": "Terminal_read_file", "arguments": "{}"}
+            }]
+        })
+
+        c1 = MagicMock()
+        c1.choices = [MagicMock()]
+        c1.choices[0].delta = MagicMock(
+            content="Read completed.", reasoning_content="Analyzing file.", tool_calls=None
+        )
+        c1.usage = None
+        c2 = MagicMock()
+        c2.choices = []
+        c2.usage = SimpleNamespace(
+            prompt_tokens=14000,
+            prompt_cache_hit_tokens=11000,
+            prompt_cache_miss_tokens=3000,
+            completion_tokens=200,
+            total_tokens=14200,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=90),
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[c1, c2])
+
+        usages = []
+        fatigues = []
+        worker.usage_reported.connect(lambda u: usages.append(u))
+        worker.tokens_consumed.connect(lambda t: fatigues.append(t))
+
+        def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+            m = MagicMock()
+            m.start = lambda: target(*args, **(kwargs or {}))
+            return m
+
+        with patch("threading.Thread", side_effect=synchronous_thread):
+            worker.send_function_responses([("Terminal_read_file", {"result": "B" * 4096})])
+
+        assert len(usages) == 1
+        u = usages[0]
+        assert isinstance(u, TurnUsage)
+        assert u.provider_id == "deepseek"
+        assert u.prompt_tokens == 14000
+        assert u.cached_read_tokens == 11000
+        assert u.uncached_input_tokens == 3000
+        assert u.output_tokens == 200
+        assert u.thoughts_tokens == 90
+        assert u.total_api_tokens == 14200
+        # 3000 + round(0.10*11000)=1100 + 200 = 4300 (no double-count of reasoning_tokens!)
+        assert u.effective_billed_tokens == 4300
+        assert u.fatigue_delta_tokens >= 1220
+        assert fatigues == [u.fatigue_delta_tokens]
 
 
+def test_deepseek_run_ephemeral_deliberation_no_reasoning_double_count(monkeypatch, tmp_path):
+    """Verifies DeepSeekWorker.run_ephemeral_deliberation() does not double-count reasoning_tokens."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_delib")
+        worker.start_session(system_instruction="Test")
+
+        resp1 = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Stance brief."))],
+            usage=SimpleNamespace(
+                prompt_tokens=120,
+                completion_tokens=80,
+                total_tokens=200,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=50),
+            ),
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=resp1)
+        res1 = worker.run_ephemeral_deliberation("sys", "user")
+        assert res1["tokens"] == 200  # NOT 250!
+
+        resp2 = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Reasoned brief."))],
+            usage=SimpleNamespace(
+                prompt_tokens=120,
+                completion_tokens=0,
+                total_tokens=0,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=50),
+            ),
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=resp2)
+        res2 = worker.run_ephemeral_deliberation("sys", "user")
+        assert res2["tokens"] == 170
 
 

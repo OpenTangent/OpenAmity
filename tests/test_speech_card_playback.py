@@ -14,11 +14,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
 from config import paths
 from core.audio_output import (
@@ -35,15 +31,6 @@ from core.chat_history_manager import ChatHistoryManager
 from core.events import Signal as CoreSignal
 from core.orchestrator import AmityOrchestrator
 from core.settings_manager import SettingsManager
-from gui.agent_view import AgentView
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture
@@ -609,6 +596,10 @@ def test_paused_agent_allows_replay_with_visualizer_without_resuming(speech_env)
 # ---------------------------------------------------------------------------
 
 def test_agent_view_speech_buttons_eligibility_global_sync_and_actions(qapp, speech_env):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from gui.agent_view import AgentView
+
     orch_a = _make_orchestrator("+OA-GUI-A", settings_overrides={"core.agent.name": "AmityA"})
     orch_b = _make_orchestrator("+OA-GUI-B", settings_overrides={"core.agent.name": "AmityB"})
 
@@ -729,6 +720,8 @@ def test_agent_view_speech_buttons_eligibility_global_sync_and_actions(qapp, spe
 
 
 def test_agent_view_replay_visualizer_and_scroll_preservation(qapp, speech_env):
+    from gui.agent_view import AgentView
+
     orch = _make_orchestrator("+OA-VIS-01")
     for i in range(1, 35):
         orch.chat_history_manager.add_message("User", f"Question {i}")
@@ -904,6 +897,8 @@ def test_overlapping_multi_agent_speech_handoff_and_error_clears_stop_state(spee
 
 def test_agent_view_cleanup_disconnects_global_controller_on_earlier_error(qapp, speech_env):
     """Regression: an exception disconnecting an orchestrator signal must not leak SpeechPlaybackController slot."""
+    from gui.agent_view import AgentView
+
     orch = _make_orchestrator("+OA-CLEANUP-ERR")
     view = AgentView(orch)
     ctrl = SpeechPlaybackController.instance()

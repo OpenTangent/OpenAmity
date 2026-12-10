@@ -1,4 +1,9 @@
-from core.base_cognitive_worker import BaseCognitiveWorker, SubstrateSnapshot
+from core.base_cognitive_worker import (
+    BaseCognitiveWorker,
+    SubstrateSnapshot,
+    TurnUsage,
+    compute_effective_billed_tokens,
+)
 from core.media_type import detect_mime_type
 from core.prompt_context import (
     fit_system_prompt,
@@ -50,6 +55,144 @@ def _convert_to_anthropic_tool(genai_tool):
     }
 
 
+def _safe_nonneg_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def _is_fallback_eligible_error(err: Exception) -> bool:
+    """Returns True strictly for HTTP 429/rate-limit/quota or 529/overloaded errors."""
+    if err is None:
+        return False
+    status_code = getattr(err, "status_code", None)
+    if status_code is None and hasattr(err, "response") and err.response is not None:
+        status_code = getattr(err.response, "status_code", None)
+    if status_code in (429, 529):
+        return True
+    err_str = str(err).lower()
+    indicators = (
+        "429",
+        "529",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "overloaded",
+        "overloaded_error",
+        "quota",
+        "insufficient_quota",
+    )
+    return any(ind in err_str for ind in indicators)
+
+
+def _block_to_cacheable_dict(block):
+    """Converts a cacheable dict or Anthropic SDK content block to a new dict copy.
+
+    Returns None for non-cacheable blocks (thinking, redacted_thinking, empty text,
+    or unrecognized objects) without mutating the input block.
+    """
+    if isinstance(block, dict):
+        b_type = block.get("type")
+        if b_type in ("thinking", "redacted_thinking", None):
+            return None
+        if b_type == "text" and not block.get("text"):
+            return None
+        return dict(block)
+
+    b_type = getattr(block, "type", None)
+    if b_type in ("thinking", "redacted_thinking", None):
+        return None
+
+    if hasattr(block, "model_dump") and callable(block.model_dump):
+        try:
+            dumped = block.model_dump(exclude_none=True)
+            if isinstance(dumped, dict) and dumped.get("type") not in ("thinking", "redacted_thinking", None):
+                if dumped.get("type") == "text" and not dumped.get("text"):
+                    return None
+                return dict(dumped)
+        except Exception:
+            pass
+
+    if b_type == "text":
+        txt = getattr(block, "text", None)
+        if isinstance(txt, str) and txt:
+            return {"type": "text", "text": txt}
+        return None
+
+    if b_type == "tool_use":
+        tid = getattr(block, "id", None)
+        tname = getattr(block, "name", None)
+        tinput = getattr(block, "input", None)
+        if isinstance(tid, str) and isinstance(tname, str):
+            return {
+                "type": "tool_use",
+                "id": tid,
+                "name": tname,
+                "input": dict(tinput) if isinstance(tinput, dict) else {},
+            }
+        return None
+
+    if b_type == "tool_result":
+        tid = getattr(block, "tool_use_id", None)
+        if isinstance(tid, str):
+            return {
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": getattr(block, "content", ""),
+            }
+        return None
+
+    return None
+
+
+def _build_cached_messages_payload(history: list) -> list:
+    """Returns a non-mutating messages payload with a rolling cache breakpoint on `history[-2]`.
+
+    Attaches `cache_control: {"type": "ephemeral"}` to the last cacheable content block
+    of the penultimate message (`history[-2]`, if `len(history) >= 2`), skipping
+    `thinking` and `redacted_thinking` blocks which Anthropic rejects cache_control on.
+    Never mutates `history` or any nested dicts/lists/block objects in place.
+    """
+    payload = list(history)
+    if len(payload) < 2:
+        return payload
+
+    target_idx = len(payload) - 2
+    target_msg = payload[target_idx]
+    if not isinstance(target_msg, dict):
+        return payload
+
+    content = target_msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return payload
+        new_msg = dict(target_msg)
+        new_msg["content"] = [
+            {
+                "type": "text",
+                "text": content,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        payload[target_idx] = new_msg
+        return payload
+
+    if isinstance(content, list) and content:
+        for block_idx in range(len(content) - 1, -1, -1):
+            block_dict = _block_to_cacheable_dict(content[block_idx])
+            if block_dict is not None:
+                block_dict["cache_control"] = {"type": "ephemeral"}
+                new_blocks = list(content)
+                new_blocks[block_idx] = block_dict
+                new_msg = dict(target_msg)
+                new_msg["content"] = new_blocks
+                payload[target_idx] = new_msg
+                return payload
+
+    return payload
+
+
 class FunctionCallObject:
     def __init__(self, name, args):
         self.name = name
@@ -60,6 +203,7 @@ class ClaudeWorker(BaseCognitiveWorker):
     provider_id = "claude"
     provider_aliases = ()
     api_key_env_var = "CLAUDE_API_KEY"
+    _build_cached_messages_payload = staticmethod(_build_cached_messages_payload)
 
     def __init__(self, agent_id=None):
         super().__init__()
@@ -393,6 +537,7 @@ class ClaudeWorker(BaseCognitiveWorker):
         # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
         culled_count = 0
         culled_types = []
+        culled_bytes = 0
         if len(self.history) > 4:
             for i in range(len(self.history) - 4):
                 msg = self.history[i]
@@ -402,6 +547,7 @@ class ClaudeWorker(BaseCognitiveWorker):
                     for part in msg["content"]:
                         if isinstance(part, dict) and part.get("type") in ("image", "document"):
                             culled_types.append("image" if part.get("type") == "image" else "pdf")
+                            culled_bytes += self._estimate_media_part_bytes(part)
                             culled_count += 1
                             new_content.append({
                                 "type": "text",
@@ -413,7 +559,7 @@ class ClaudeWorker(BaseCognitiveWorker):
                     if modified:
                         msg["content"] = new_content
         if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types)
+            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
         return culled_count
 
     def _cull_media_from_history(self):
@@ -693,6 +839,7 @@ class ClaudeWorker(BaseCognitiveWorker):
                     })
 
                 # Configure adaptive thinking effort level (honoring single-turn override)
+                effort_override_active = self.get_turn_effort_override() is not None
                 effort = self.settings.get("core.claude.thinking-level", "")
                 if not effort:
                     effort = self.settings.get("core.claude.thinking-effort", "low")
@@ -705,10 +852,13 @@ class ClaudeWorker(BaseCognitiveWorker):
                     self._light_fallback_active = False
                     self._fallback_reason = ""
 
+                with self._history_lock:
+                    messages_payload = _build_cached_messages_payload(self.history)
+
                 kwargs = {
                     "model": model_name,
                     "system": system_payload,
-                    "messages": self.history,
+                    "messages": messages_payload,
                     "max_tokens": 16384
                 }
                 if effort in ["low", "medium", "high", "max"]:
@@ -769,21 +919,61 @@ class ClaudeWorker(BaseCognitiveWorker):
 
                 self.current_model = model_name
 
-                # Token tracking (excluding static system instruction, tool declarations, and prior history)
-                tokens = 0
-                if hasattr(message, 'usage') and message.usage:
-                    output_tokens = getattr(message.usage, 'output_tokens', 0) or 0
-                    est_input_chars = sum(len(str(p)) for p in content_blocks) if content_blocks else 0
-                    input_tokens = int(est_input_chars / 4)
-                    tokens = output_tokens + input_tokens
+                # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
+                est_input_chars = sum(len(str(p)) for p in content_blocks) if content_blocks else 0
+                turn_input_est = int(est_input_chars / 4)
+                u = getattr(message, 'usage', None)
+                uncached_in = _safe_nonneg_int(getattr(u, 'input_tokens', 0)) if u is not None else 0
+                cache_read = _safe_nonneg_int(getattr(u, 'cache_read_input_tokens', 0)) if u is not None else 0
+                cache_create = _safe_nonneg_int(getattr(u, 'cache_creation_input_tokens', 0)) if u is not None else 0
+                output_tokens = _safe_nonneg_int(getattr(u, 'output_tokens', 0)) if u is not None else 0
+                thoughts_tokens = _safe_nonneg_int(getattr(u, 'thinking_tokens', 0)) if u is not None else 0
+
+                if u is not None and (uncached_in > 0 or cache_read > 0 or cache_create > 0 or output_tokens > 0):
+                    if cache_read > 0 or cache_create > 0:
+                        logging.debug(
+                            f"Claude prompt cache [{model_name}]: read={cache_read} write={cache_create} tokens"
+                        )
+                    prompt_tokens = uncached_in + cache_read + cache_create
+                    total_api = prompt_tokens + output_tokens
+                    effective_billed = compute_effective_billed_tokens(
+                        uncached_input_tokens=uncached_in,
+                        cached_read_tokens=cache_read,
+                        cache_write_tokens=cache_create,
+                        output_tokens=output_tokens,
+                        additive_thoughts_tokens=0,
+                    )
+                    fatigue_delta = output_tokens + turn_input_est
+                    estimated = False
                 else:
                     # Fallback character-based estimation (unlikely with current SDK)
-                    est_content_chars = sum(len(str(p)) for p in content_blocks) if content_blocks else 0
                     thought_len = len(full_thinking) + len(full_text)
-                    tokens = int((est_content_chars + thought_len) / 4)
+                    fatigue_delta = int((est_input_chars + thought_len) / 4)
+                    prompt_tokens = turn_input_est
+                    uncached_in = turn_input_est
+                    cache_read = 0
+                    cache_create = 0
+                    output_tokens = int(thought_len / 4)
+                    thoughts_tokens = 0
+                    total_api = fatigue_delta
+                    effective_billed = fatigue_delta
+                    estimated = True
 
-                if tokens > 0 and hasattr(self, 'tokens_consumed'):
-                    self.tokens_consumed.emit(tokens)
+                turn_usage = TurnUsage(
+                    provider_id=self.provider_id,
+                    model_id=str(model_name or ""),
+                    prompt_tokens=prompt_tokens,
+                    uncached_input_tokens=uncached_in,
+                    cached_read_tokens=cache_read,
+                    cache_write_tokens=cache_create,
+                    output_tokens=output_tokens,
+                    thoughts_tokens=thoughts_tokens,
+                    total_api_tokens=total_api,
+                    effective_billed_tokens=effective_billed,
+                    fatigue_delta_tokens=fatigue_delta,
+                    estimated=estimated,
+                )
+                self._emit_turn_usage(turn_usage, effort_override_active=effort_override_active)
 
                 # Determine combined thought output for the agent's internal monologue
                 emitted_thought = full_text
@@ -801,9 +991,14 @@ class ClaudeWorker(BaseCognitiveWorker):
             except Exception as e:
                 is_last_attempt = (attempt_idx == len(models_to_attempt) - 1)
                 err_str = str(e)
-                if not is_last_attempt:
+                if not is_last_attempt and _is_fallback_eligible_error(e):
+                    self._fallback_reason = (
+                        "http_529_overloaded"
+                        if ("529" in err_str or "overloaded" in err_str.lower())
+                        else "http_429_quota"
+                    )
                     logging.warning(
-                        f"Claude model {model_name} failed: {err_str}. Falling back to light model {self.light_model}...")
+                        f"Claude model {model_name} hit rate-limit/overload: {err_str}. Falling back to light model {self.light_model}...")
                     continue
 
                 # Roll back the unpaired user message to keep history valid
@@ -814,6 +1009,79 @@ class ClaudeWorker(BaseCognitiveWorker):
                 self.error_occurred.emit(f"Claude API Error: {err_str}")
                 self.is_processing = False
                 return
+
+    def run_ephemeral_deliberation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model_override: str = None,
+        max_tokens: int = 1200,
+        timeout_s: float = 30.0,
+        cancel_event: threading.Event = None,
+    ) -> dict:
+        """Pure-text single-shot deliberation (`tools=[]`) with zero state/history mutation."""
+        t0 = time.monotonic()
+        eff_model = str(
+            model_override
+            or getattr(self, "current_model", None)
+            or (self.settings.get("core.claude.model", "claude-fable-5-1") if self.settings else "claude-fable-5-1")
+        ).strip()
+        is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
+        snap_dict = SubstrateSnapshot(
+            provider_id=self.provider_id,
+            model_id=eff_model,
+            light_model_id=str(getattr(self, "light_model", "") or ""),
+            thinking_level="low",
+            low_token_mode=is_low_token,
+            light_fallback_active=False,
+            fallback_reason="",
+            modalities_supported=frozenset({"text"}),
+            context_limit_tokens=self._resolve_context_limit_tokens(),
+        ).to_dict()
+
+        def _make_res(text="", pt=0, ct=0, rt=0, tot=0, error=""):
+            return {
+                "text": text,
+                "tokens": int(tot),
+                "prompt_tokens": int(pt),
+                "completion_tokens": int(ct),
+                "reasoning_tokens": int(rt),
+                "provider": self.provider_id,
+                "model": eff_model,
+                "substrate_snapshot": snap_dict,
+                "elapsed_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                "error": error,
+            }
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _make_res(error="aborted")
+        if not getattr(self, "available", False) or self.client is None:
+            return _make_res(error=str(getattr(self, "last_error", "") or "ClaudeWorker is not available."))
+
+        try:
+            response = self.client.messages.create(
+                model=eff_model,
+                system=str(system_prompt or ""),
+                messages=[{"role": "user", "content": str(user_prompt or "")}],
+                max_tokens=max(64, int(max_tokens or 1200)),
+                timeout=max(0.1, float(timeout_s or 30.0)),
+            )
+            text_parts = []
+            for block in getattr(response, "content", None) or []:
+                b_txt = getattr(block, "text", None)
+                if isinstance(b_txt, str) and b_txt.strip():
+                    text_parts.append(b_txt.strip())
+            text = "\n".join(text_parts).strip()
+            u = getattr(response, "usage", None)
+            pt = _safe_nonneg_int(getattr(u, "input_tokens", 0)) if u is not None else 0
+            ct = _safe_nonneg_int(getattr(u, "output_tokens", 0)) if u is not None else 0
+            rt = _safe_nonneg_int(getattr(u, "thinking_tokens", 0)) if u is not None else 0
+            tot = (pt + ct + rt) or max(1, (len(str(system_prompt or "")) + len(str(user_prompt or "")) + len(text)) // 4)
+            err = "aborted" if (cancel_event is not None and cancel_event.is_set()) else ""
+            return _make_res(text=text, pt=pt, ct=ct, rt=rt, tot=tot, error=err)
+        except Exception as exc:
+            return _make_res(error=f"{type(exc).__name__}: {exc}")
 
     def reformulate_query(self, user_prompt: str, history: list) -> str:
         if not self.api_key or not history:

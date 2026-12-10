@@ -10,9 +10,9 @@ import shutil
 import tempfile
 import sqlite3
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from unittest.mock import MagicMock
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.morphological_layer import MorphologicalMemoryLayer
 from core.mempalace_manager import MemPalaceManager
@@ -215,7 +215,7 @@ def test_targets_excluded_from_readout(temp_agent_environment):
     assert "discovered_neighbor" in returned_ids
 
 
-def test_backfill_registers_existing_drawers(temp_agent_environment):
+def test_backfill_registers_existing_drawers(temp_agent_environment, monkeypatch):
     """
     7. test_backfill_registers_existing_drawers:
     A palace with N pre-existing drawers yields N morpho_nodes after first init.
@@ -224,7 +224,7 @@ def test_backfill_registers_existing_drawers(temp_agent_environment):
     from config import paths
     palace_path = paths.get_mempalace_dir(agent_id)
     os.makedirs(palace_path, exist_ok=True)
-    os.environ["MEMPALACE_PALACE_PATH"] = palace_path
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", palace_path)
 
     from mempalace.palace import set_palace_embedder_identity
     set_palace_embedder_identity(palace_path, model="minilm")

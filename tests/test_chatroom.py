@@ -3,8 +3,6 @@ import os
 import tempfile
 import pytest
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.chatroom_manager import ChatroomManager
 from tools.chatroom_tool import ChatroomSkill
@@ -210,12 +208,9 @@ def test_get_message_by_id(temp_chatroom):
     assert mgr.get_message_by_id(99999) is None
 
 
-def test_chatroom_view_anchor_click():
-    from PySide6.QtWidgets import QApplication
+def test_chatroom_view_anchor_click(qapp):
     from PySide6.QtCore import QUrl
     from gui.chatroom_view import ChatroomView
-
-    app = QApplication.instance() or QApplication([])
 
     class MockAgentManager:
         def get_agent_id_by_uid(self, uid):
@@ -262,12 +257,9 @@ def test_user_full_name_in_chatroom_tool(temp_chatroom):
     assert "[TYPE: USER] Jane Doe (USER): Good morning everyone!" in recent_name
 
 
-def test_chatroom_view_send_user_message_uses_config(temp_chatroom, monkeypatch, tmp_path):
-    from PySide6.QtWidgets import QApplication
+def test_chatroom_view_send_user_message_uses_config(qapp, temp_chatroom, monkeypatch, tmp_path):
     from gui.chatroom_view import ChatroomView
     import json
-
-    app = QApplication.instance() or QApplication([])
 
     # Setup temporary config with custom user full name
     cfg_file = str(tmp_path / "config.json")
@@ -325,11 +317,8 @@ def test_pagination_with_before_id(temp_chatroom):
     assert len(batch3) == 0
 
 
-def test_chatroom_view_pagination(temp_chatroom):
-    from PySide6.QtWidgets import QApplication
+def test_chatroom_view_pagination(qapp, temp_chatroom):
     from gui.chatroom_view import ChatroomView
-
-    app = QApplication.instance() or QApplication([])
 
     for i in range(1, 80):
         temp_chatroom.post_message(

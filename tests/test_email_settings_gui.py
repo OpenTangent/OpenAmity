@@ -5,10 +5,7 @@ import shutil
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtCore import QPointF, Qt
 from gui.settings_panel import (
@@ -18,14 +15,6 @@ from gui.settings_panel import (
     SettingsPanelWidget
 )
 from core.settings_manager import SettingsManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 def test_detect_provider_from_email():
@@ -60,8 +49,8 @@ def test_email_presets_structure():
         assert "smtp_sec" in cfg
 
 
-def test_settings_panel_email_widget_initialization(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_email_widget_initialization(settings_panel):
+    panel = settings_panel
     assert hasattr(panel, "ui_use_email")
     assert hasattr(panel, "ui_email_provider")
     assert hasattr(panel, "ui_email_address")
@@ -95,8 +84,8 @@ def test_settings_panel_email_widget_initialization(qapp):
     assert panel.ui_email_auth_password_radio.text() == "Password"
 
 
-def test_social_cards_toggle_all_and_no_html_tags(qapp):
-    panel = SettingsPanelWidget()
+def test_social_cards_toggle_all_and_no_html_tags(settings_panel):
+    panel = settings_panel
     # Check that all 4 social cards have integrated toggle checkboxes without <b> tags
     for cb_name in ["ui_use_email", "ui_use_whatsapp", "ui_use_moltbook", "ui_use_mastodon"]:
         cb = getattr(panel, cb_name)
@@ -109,10 +98,10 @@ def test_social_cards_toggle_all_and_no_html_tags(qapp):
         assert not cb.isChecked()
 
 
-def test_no_scroll_wheel_on_input_controls(qapp):
+def test_no_scroll_wheel_on_input_controls(settings_panel):
     from PySide6.QtWidgets import QComboBox, QSpinBox, QSlider
     from PySide6.QtCore import QPoint
-    panel = SettingsPanelWidget()
+    panel = settings_panel
 
     # Find combo boxes and spin boxes
     combos = panel.findChildren(QComboBox)
@@ -129,8 +118,8 @@ def test_no_scroll_wheel_on_input_controls(qapp):
         assert cb.currentIndex() == initial_idx
 
 
-def test_settings_panel_preset_selection(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_preset_selection(settings_panel):
+    panel = settings_panel
     panel._is_loading = False
 
     # Switch to Outlook first
@@ -161,8 +150,8 @@ def test_settings_panel_preset_selection(qapp):
     assert panel.ui_email_delete_from_server.isChecked() is True
 
 
-def test_settings_panel_email_address_auto_detect(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_email_address_auto_detect(settings_panel):
+    panel = settings_panel
     panel._is_loading = False
 
     # Setting email address triggers auto-detect
@@ -172,8 +161,8 @@ def test_settings_panel_email_address_auto_detect(qapp):
     assert panel.ui_email_imap_host.text() == "imap.mail.yahoo.com"
 
 
-def test_settings_panel_advanced_accordion_toggle(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_advanced_accordion_toggle(settings_panel):
+    panel = settings_panel
     assert panel.ui_email_adv_container.isHidden()
     assert "▶" in panel.ui_email_adv_toggle_btn.text()
 
@@ -186,9 +175,9 @@ def test_settings_panel_advanced_accordion_toggle(qapp):
     assert "▶" in panel.ui_email_adv_toggle_btn.text()
 
 
-def test_settings_panel_password_reveal_toggle(qapp):
+def test_settings_panel_password_reveal_toggle(settings_panel):
     from PySide6.QtWidgets import QLineEdit
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     assert panel.ui_email_password.echoMode() == QLineEdit.Password
 
     panel._toggle_email_password_visibility()
@@ -200,8 +189,8 @@ def test_settings_panel_password_reveal_toggle(qapp):
     assert panel.ui_email_pass_toggle_btn.text() == "👁"
 
 
-def test_settings_panel_auth_type_radio_switch(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_auth_type_radio_switch(settings_panel):
+    panel = settings_panel
     panel.ui_email_auth_oauth_radio.setChecked(True)
     assert not panel.ui_email_oauth_container.isHidden()
     assert panel.ui_email_password_container.isHidden()
@@ -211,7 +200,7 @@ def test_settings_panel_auth_type_radio_switch(qapp):
     assert not panel.ui_email_password_container.isHidden()
 
 
-def test_settings_load_and_save_email_roundtrip(qapp):
+def test_settings_load_and_save_email_roundtrip(settings_panel):
     mock_settings = MagicMock()
     stored_env = {
         "EMAIL_ADDRESS": "amy@fastmail.com",
@@ -240,7 +229,7 @@ def test_settings_load_and_save_email_roundtrip(qapp):
     mock_settings.set_env.side_effect = fake_set_env
     mock_settings.get.side_effect = lambda key, default=None: default
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(mock_settings)
 
     assert panel.ui_email_address.text() == "amy@fastmail.com"
@@ -266,8 +255,8 @@ def test_settings_load_and_save_email_roundtrip(qapp):
     mock_settings.set.assert_any_call("core.auto-pulse.email.buffer-seconds", 30)
 
 
-def test_settings_panel_archive_and_purge_toggle(qapp):
-    panel = SettingsPanelWidget()
+def test_settings_panel_archive_and_purge_toggle(settings_panel):
+    panel = settings_panel
     panel._is_loading = False
 
     # Default state (initial preset is Gmail)

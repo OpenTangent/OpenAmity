@@ -2,8 +2,6 @@ import os
 import sys
 import pytest
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from PySide6.QtWidgets import QApplication, QTextBrowser
 from PySide6.QtCore import Qt
@@ -18,15 +16,6 @@ from gui.chat_formatter import (
     setup_chat_browser,
 )
 from gui.theme import CHAT_DOCUMENT_CSS, CHAT_FONT_FAMILY
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 def test_html_tag_balancer():

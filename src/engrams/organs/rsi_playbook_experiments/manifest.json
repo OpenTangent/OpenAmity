@@ -1,0 +1,51 @@
+{
+  "manifest_version": 1,
+  "engram_id": "rsi_playbook_experiments",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "RSI Layer 0.5 Playbook & Parameter Experiments",
+  "description": "Per-agent byte-capped Layer 0.5 Cognitive Playbook with Active Epistemic Blind Spots and cost-neutral Offline-Replay Parameter Experiments (Pillar 7 CognitivePlaybookProvider + Pillar 2 Playbook_manage and SelfExperiment_manage)",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.rsi.playbook_enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.rsi.playbook_max_bytes": {
+      "type": "integer",
+      "default": 2048
+    },
+    "core.rsi.experiments_enabled": {
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:PlaybookTool",
+      "engram.tool:SelfExperimentTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:DefaultPlaybookOrgan"
+    ]
+  },
+  "loading": "deferred",
+  "hot_commands": [
+    "Playbook_manage"
+  ],
+  "directory_summary": "offline-replay parameter trials"
+}

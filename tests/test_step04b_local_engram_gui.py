@@ -25,11 +25,11 @@ import tempfile
 from unittest.mock import patch
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.agent_manager import AgentManager
 from core.engram_manager import EngramCapabilityError, EngramManager
@@ -157,7 +157,58 @@ def isolated_env(monkeypatch):
 # ---------------------------------------------------------------------------
 # 1. Per-Agent Isolation in MainWindow + ChatroomSidebar + EngramManagerPanel
 # ---------------------------------------------------------------------------
-def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env):
+def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env, monkeypatch):
+    from PySide6.QtCore import Signal as QtSignal
+    from PySide6.QtWidgets import QWidget
+    from core.chat_history_manager import ChatHistoryManager
+    from core.events import Signal as CoreSignal
+    from core.settings_manager import SettingsManager
+
+    class _LightOrch:
+        def __init__(self, agent_id):
+            self.agent_id = agent_id
+            self.settings_manager = SettingsManager(agent_id=agent_id)
+            self.chat_history_manager = ChatHistoryManager(agent_id=agent_id)
+            self.is_paused = False
+            self.is_busy = False
+            self.is_thinking = False
+            self.pulse_engine = None
+            for sig in (
+                "on_message_appended", "on_message_record_appended", "on_thought_card_updated",
+                "on_busy_state_changed", "on_amplitude_emitted", "on_waveform_emitted",
+                "on_paused_state_changed", "on_pause_pending", "on_tool_started",
+                "on_tool_finished", "on_listening_state_changed", "on_somatic_state_changed",
+                "on_shutdown_complete",
+            ):
+                setattr(self, sig, CoreSignal())
+        def compute_sleep_pressure(self):
+            return {"is_drowsy": False, "tooltip": "Fatigue: 0%", "sleep_pressure": 0.0}
+        def reload_settings(self, *args, **kwargs): pass
+        def reload_engrams(self, *args, **kwargs): pass
+        def shutdown(self, force_sleep=False):
+            self.on_shutdown_complete.emit()
+
+    class _LightSettings(QWidget):
+        close_requested = QtSignal()
+        wizard_finished = QtSignal()
+        settings_saved = QtSignal(object)
+        agent_restored = QtSignal(str)
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.agent_manager = None
+            self.wizard_mode = False
+            self.settings = None
+        def set_wizard_mode(self, enabled): self.wizard_mode = bool(enabled)
+        def set_section(self, idx): pass
+        def load_settings(self, sm): self.settings = sm
+        def load_system_config(self): pass
+        def save_settings(self): pass
+
+    monkeypatch.setattr(AgentManager, "start_hook_server", lambda self: None)
+    _fast_orch = lambda self, aid: self.orchestrators.setdefault(aid, _LightOrch(aid))
+    monkeypatch.setattr(AgentManager, "get_orchestrator", _fast_orch)
+    monkeypatch.setattr(AgentManager, "start_agent", _fast_orch)
+
     agent_manager = AgentManager()
     aid_a = agent_manager.create_new_agent()
     aid_b = agent_manager.create_new_agent()
@@ -176,7 +227,7 @@ def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env
     pack_oap_archive(src_dir, oap_path)
     mgr.install_oap(oap_path, tier=EngramTier.AGENT_PRIVATE, agent_id=aid_a, actor="human")
 
-    with patch("gui.main_window.SpellCheckHighlighter"):
+    with patch("gui.main_window.SpellCheckHighlighter"), patch("gui.settings_panel.SettingsPanelWidget", _LightSettings):
         window = MainWindow(agent_manager)
 
     try:

@@ -201,6 +201,8 @@ def compute_epistemic_tension_dimension(
     *,
     mirrors: Optional[Mapping[str, Any]] = None,
     open_graph_contradictions: int = 0,
+    inquiry_falsifier_hits: int = 0,
+    active_inference_metrics: Optional[Mapping[str, Any]] = None,
     now_utc: Optional[datetime] = None,
     pred_error_max_age_days: float = DEFAULT_PRED_ERROR_MAX_AGE_DAYS,
 ) -> Dict[str, Any]:
@@ -297,9 +299,62 @@ def compute_epistemic_tension_dimension(
     if graph_contradictions > 0:
         culprits.append(f"graph_contradicts:{graph_contradictions} open edge(s)")
 
+    inq_falsifier_hits = max(0, int(inquiry_falsifier_hits or 0))
+    if inq_falsifier_hits > 0:
+        culprits.append(f"inquiry_falsifiers:{inq_falsifier_hits} hit(s)")
+
+    ai_contradicted = 0
+    ai_overconf_spheres: List[int] = []
+    ai_overconf_bias = 0.0
+    if isinstance(active_inference_metrics, Mapping):
+        try:
+            ai_contradicted = max(0, int(active_inference_metrics.get("recent_contradicted_count", 0) or 0))
+        except (TypeError, ValueError):
+            ai_contradicted = 0
+        raw_spheres = active_inference_metrics.get("inferred_overconfidence_spheres") or []
+        if isinstance(raw_spheres, (list, tuple)):
+            for sp in raw_spheres:
+                if not isinstance(sp, bool):
+                    try:
+                        sp_i = int(sp)
+                        if 1 <= sp_i <= 10 and sp_i not in ai_overconf_spheres:
+                            ai_overconf_spheres.append(sp_i)
+                    except (TypeError, ValueError):
+                        pass
+        try:
+            raw_bias = float(active_inference_metrics.get("max_inferred_overconfidence_bias", 0.0) or 0.0)
+            if math.isfinite(raw_bias) and raw_bias > 0.0:
+                ai_overconf_bias = raw_bias
+        except (TypeError, ValueError):
+            ai_overconf_bias = 0.0
+
+    ai_overconf_count = len(ai_overconf_spheres) if ai_overconf_spheres else (1 if ai_overconf_bias > 0.0 else 0)
+    if ai_contradicted > 0:
+        culprits.append(f"ai_contradicted:{ai_contradicted} recent prediction(s)")
+    if ai_overconf_count > 0:
+        sp_lbl = ",".join(f"S{s}" for s in sorted(ai_overconf_spheres)[:3]) or "inferred"
+        culprits.append(f"ai_overconfidence:{sp_lbl} (bias=+{ai_overconf_bias:.2f})")
+
     total_contradictions = mirror_contradictions + graph_contradictions
-    tension_count = total_contradictions + pred_errors + low_conf_inner
-    raw_score = (0.25 * total_contradictions) + (0.18 * pred_errors) + (0.12 * low_conf_inner)
+    tension_count = (
+        total_contradictions
+        + pred_errors
+        + low_conf_inner
+        + inq_falsifier_hits
+        + ai_contradicted
+        + ai_overconf_count
+    )
+    ai_overconf_score = (
+        min(0.35, 0.18 + (0.25 * ai_overconf_bias)) if ai_overconf_count > 0 else 0.0
+    )
+    raw_score = (
+        (0.25 * total_contradictions)
+        + (0.18 * pred_errors)
+        + (0.12 * low_conf_inner)
+        + (0.15 * inq_falsifier_hits)
+        + (0.14 * ai_contradicted)
+        + ai_overconf_score
+    )
     score = round(min(1.0, max(0.0, raw_score)), 4)
 
     if tension_count == 0:
@@ -317,8 +372,12 @@ def compute_epistemic_tension_dimension(
         "tension_count": tension_count,
         "contradictions": total_contradictions,
         "graph_contradictions": graph_contradictions,
+        "inquiry_falsifier_hits": inq_falsifier_hits,
         "pred_errors": pred_errors,
         "low_conf_inner": low_conf_inner,
+        "ai_contradicted": ai_contradicted,
+        "ai_overconfidence_spheres": sorted(ai_overconf_spheres),
+        "ai_overconfidence_bias": round(ai_overconf_bias, 4),
         "culprits": culprits[:6],
     }
 
@@ -366,7 +425,18 @@ def compute_decay_delta_dimension(
         score = 0.0
         band = "none"
     else:
-        raw_score = (pruned * 0.08) + (weakened * 0.01) + (weight_lost * 0.05)
+        denom_edges = max(
+            1,
+            int(decay_delta.get("total_decayable_edges") or (weakened + pruned)),
+        )
+        pre_w = float(decay_delta.get("pre_decay_weight", 0.0) or 0.0)
+        loss_frac = (
+            min(1.0, weight_lost / pre_w)
+            if pre_w > 0.0
+            else min(1.0, (weight_lost / max(1, weakened + pruned)) / 0.50)
+        )
+        pruned_frac = min(1.0, pruned / max(10.0, denom_edges * 0.20))
+        raw_score = (0.65 * pruned_frac) + (0.85 * loss_frac)
         score = round(min(1.0, max(0.0, raw_score)), 4)
         if score < 0.15:
             band = "mild"
@@ -402,6 +472,7 @@ def compute_stagnation_dimension(
     trajectory_data: Optional[Mapping[str, Any]] = None,
     short_term_memories: Optional[Sequence[Mapping[str, Any]]] = None,
     stale_stm_hours: float = DEFAULT_STALE_STM_HOURS,
+    stalled_inquiries: int = 0,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Dimension 4: Cognitive stagnation / loop pressure."""
@@ -474,7 +545,17 @@ def compute_stagnation_dimension(
                 preview = str(item.get("content", "") or "").strip().replace("\n", " ")[:55]
                 culprits.append(f"stale_stm:{age_hours:.0f}h ({preview})")
 
-    raw_score = (0.25 * dup_cmds) + (0.15 * deferred_tasks) + (0.10 * orphaned_goals) + (0.12 * stale_stm)
+    stalled_inq = max(0, int(stalled_inquiries or 0))
+    if stalled_inq > 0:
+        culprits.append(f"stalled_inquiries:{stalled_inq} untouched inquiry/inquiries")
+
+    raw_score = (
+        (0.25 * dup_cmds)
+        + (0.15 * deferred_tasks)
+        + (0.10 * orphaned_goals)
+        + (0.12 * stale_stm)
+        + (0.08 * stalled_inq)
+    )
     score = round(min(1.0, max(0.0, raw_score)), 4)
 
     if score == 0.0:
@@ -492,6 +573,7 @@ def compute_stagnation_dimension(
         "deferred_tasks": deferred_tasks,
         "orphaned_goals": orphaned_goals,
         "stale_stm": stale_stm,
+        "stalled_inquiries": stalled_inq,
         "dup_cmds": dup_cmds,
         "stale_stm_hours": stale_hours,
         "culprits": culprits[:6],
@@ -611,9 +693,8 @@ def is_decay_anomalous(decay_dim: Mapping[str, Any]) -> bool:
     if bool(decay_dim.get("observed_at_wake", False)):
         return False
     pruned = int(decay_dim.get("pruned_edges", 0) or 0)
-    weight_lost = float(decay_dim.get("total_weight_lost", 0.0) or 0.0)
     score = float(decay_dim.get("score", 0.0) or 0.0)
-    return bool(pruned > 0 or weight_lost >= 0.50 or score >= 0.15)
+    return bool(pruned > 0 or score >= 0.15)
 
 
 def collect_anomalies(dimensions: Mapping[str, Any]) -> List[str]:
@@ -736,10 +817,16 @@ def render_anomaly_wake_summary(
         c_cnt = int(et.get("contradictions", 0) or 0)
         p_cnt = int(et.get("pred_errors", 0) or 0)
         l_cnt = int(et.get("low_conf_inner", 0) or 0)
+        ai_c = int(et.get("ai_contradicted", 0) or 0)
+        ai_oc = et.get("ai_overconfidence_spheres") or []
         if c_cnt:
             parts.append(f"{c_cnt} dialectic" + ("s" if c_cnt != 1 else ""))
         if p_cnt:
             parts.append(f"{p_cnt} pred err")
+        if ai_c:
+            parts.append(f"{ai_c} pred miss")
+        if ai_oc:
+            parts.append("inferred overconf")
         if l_cnt:
             parts.append(f"{l_cnt} low-conf")
         detail = f" ({', '.join(parts)})" if (parts and not compact) else ""

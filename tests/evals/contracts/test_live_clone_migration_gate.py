@@ -34,8 +34,8 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "src")))
 
 from config import paths
 from core.backup_manager import (

@@ -1,0 +1,36 @@
+{
+  "manifest_version": 1,
+  "engram_id": "core_proposals",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Core Improvement Proposals (CIP)",
+  "description": "Source-only opt-in RSI Loop 4 Core Improvement Proposal drafting, isolated temp-copy verification, and human-review queue management (hard-excluded in Flatpak)",
+  "required_capabilities": [
+    "memory_read",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.tools.core_proposals": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:CoreProposalTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": []
+  },
+  "loading": "deferred",
+  "directory_summary": "Source-only CIP: draft, verify_prototype, submit, list"
+}

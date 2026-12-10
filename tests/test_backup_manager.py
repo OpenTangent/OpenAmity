@@ -5,9 +5,8 @@ import shutil
 import tempfile
 import zipfile
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.backup_manager import (
     get_default_backup_location,
@@ -322,7 +321,6 @@ def test_system_tool_create_backup(temp_backup_env):
     assert "Backup process started in background with ID:" in result_async
 
 
-
 def test_config_manager_backup_location(temp_backup_env):
     from core.config_manager import ConfigManager
     config_file = os.path.join(temp_backup_env["app_data_dir"], "config.json")
@@ -572,3 +570,150 @@ def test_backup_manager_c1_zip_slip_rejection(temp_backup_env):
     success, msg, details = restore_agent_backup(backup_path, agent_manager=am)
     assert success is False
     assert not os.path.exists(os.path.join(temp_backup_env["app_data_dir"], "agents", "evil.txt"))
+
+
+@pytest.fixture
+def snapshot_coherence_state(tmp_path, monkeypatch):
+    from core.mempalace_manager import MemPalaceManager
+    from core.uid_generator import generate_agent_uid
+
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    monkeypatch.setattr("config.paths.get_agent_data_dir", lambda *a: str(agent))
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda *a: str(agent))
+    monkeypatch.setattr("config.paths.get_mempalace_dir", lambda *a: str(agent / "mempalace"))
+    SettingsManager.clear_instances()
+    sm = SettingsManager(agent_id="fixture")
+    sm.set("core.agent.uid", generate_agent_uid())
+    sm.save()
+    manager = MemPalaceManager(agent_id="fixture", palace_path=str(agent / "mempalace"))
+    return agent, manager, tmp_path / "backups"
+
+
+def _rewrite_oaa_archive(source, target, omit=None, extra=None, edit_manifest=None):
+    with zipfile.ZipFile(source) as src, zipfile.ZipFile(target, "w") as dst:
+        for info in src.infolist():
+            if info.filename == omit:
+                continue
+            content = src.read(info.filename)
+            if info.filename == "_snapshot_manifest.json" and edit_manifest:
+                manifest = json.loads(content)
+                edit_manifest(manifest)
+                content = json.dumps(manifest).encode()
+            dst.writestr(info, content)
+        if extra:
+            dst.writestr(*extra)
+
+
+def test_snapshot_is_coherent_under_memory_writer(snapshot_coherence_state):
+    import sqlite3
+    import threading
+    from core.backup_manager import verify_snapshot_restore
+    from core.file_utils import atomic_json_write
+    from core.state_barrier import state_barrier
+
+    agent, manager, dest = snapshot_coherence_state
+    done = threading.Event()
+    errors = []
+
+    def writer():
+        try:
+            for i in range(12):
+                with state_barrier(str(agent)):
+                    result = manager.add_memory(f"coherent drawer {i}")
+                    if "Failed" in str(result):
+                        raise RuntimeError(result)
+                    atomic_json_write(str(agent / "logical_state.json"), {"iteration": i})
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    backup = create_agent_backup("fixture", str(dest))
+    thread.join(timeout=10)
+    assert not thread.is_alive() and not errors
+    canary = dest / "canary"
+    res = verify_snapshot_restore(backup, str(canary))
+    assert res["valid"], res
+    manifest = json.loads((canary / "_snapshot_manifest.json").read_text())
+    assert manifest["manifest_version"] == 4
+    assert "mempalace/short_term_mem.json" in manifest["required_inventory"]
+    assert json.loads((canary / "_state_capture.json").read_text())["barrier"] == "cooperative-state-v1"
+    if (canary / "logical_state.json").exists():
+        iteration = json.loads((canary / "logical_state.json").read_text())["iteration"]
+        with sqlite3.connect(canary / "mempalace/chroma.sqlite3") as conn:
+            count = conn.execute("SELECT count(*) FROM embeddings").fetchone()[0]
+        assert count >= iteration + 1
+
+
+def test_each_required_member_missing_fails_closed(snapshot_coherence_state):
+    from core.backup_manager import verify_snapshot_restore
+
+    agent, manager, dest = snapshot_coherence_state
+    backup = create_agent_backup("fixture", str(dest))
+    with zipfile.ZipFile(backup) as archive:
+        manifest = json.loads(archive.read("_snapshot_manifest.json"))
+    for i, name in enumerate(manifest["required_inventory"]):
+        broken = dest / f"missing_{i}.oaa"
+        _rewrite_oaa_archive(backup, broken, omit=name)
+        assert not verify_snapshot_restore(str(broken))["valid"]
+    assert (agent / "settings.json").exists()
+
+
+def test_unlisted_and_zip_slip_members_rejected(snapshot_coherence_state):
+    from core.backup_manager import verify_snapshot_restore
+
+    agent, manager, dest = snapshot_coherence_state
+    backup = create_agent_backup("fixture", str(dest))
+    for i, name in enumerate(["unlisted.txt", "../outside.txt"]):
+        broken = dest / f"extra_{i}.oaa"
+        _rewrite_oaa_archive(backup, broken, extra=(name, "payload"))
+        assert not verify_snapshot_restore(str(broken))["valid"]
+    assert not (dest / "outside.txt").exists()
+
+
+def test_manifest_cannot_omit_settings_requirement(snapshot_coherence_state):
+    from core.backup_manager import verify_snapshot_restore
+
+    agent, manager, dest = snapshot_coherence_state
+    backup = create_agent_backup("fixture", str(dest))
+    broken = dest / "omit_settings.oaa"
+
+    def edit(m):
+        m["required_inventory"] = []
+        m["file_hashes"].pop("settings.json")
+
+    _rewrite_oaa_archive(backup, broken, omit="settings.json", edit_manifest=edit)
+    assert not verify_snapshot_restore(str(broken))["valid"]
+
+
+def test_compression_runs_outside_state_barrier(snapshot_coherence_state, monkeypatch):
+    import threading
+    import core.backup_manager as backup_manager
+    from core.backup_manager import verify_snapshot_restore
+    from core.state_barrier import state_barrier
+
+    agent, manager, dest = snapshot_coherence_state
+    original = backup_manager._stream_file_to_zip
+    checked = []
+
+    def check(*args, **kwargs):
+        if not checked:
+            event = threading.Event()
+
+            def writer():
+                with state_barrier(str(agent)):
+                    event.set()
+
+            thread = threading.Thread(target=writer)
+            thread.start()
+            thread.join(timeout=2)
+            assert event.is_set(), "compression incorrectly holds live write barrier"
+            checked.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backup_manager, "_stream_file_to_zip", check)
+    assert verify_snapshot_restore(create_agent_backup("fixture", str(dest)))["valid"]
+    assert checked

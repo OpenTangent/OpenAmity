@@ -30,7 +30,7 @@ from core.orchestrator import AmityOrchestrator
 from core.runtime_governance import EngramTier
 from core.settings_manager import SettingsManager
 
-pytestmark = pytest.mark.core
+pytestmark = [pytest.mark.core, pytest.mark.usefixtures("fast_mempalace_embedder")]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

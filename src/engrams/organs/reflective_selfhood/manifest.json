@@ -1,0 +1,54 @@
+{
+  "manifest_version": 1,
+  "engram_id": "reflective_selfhood",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Reflective Selfhood & Shadow Mirror Audit",
+  "description": "Falsifier-grounded Shadow Mirror value-action audit (Pillar 7 DeliberationProtocol and Pillar 2 sleep-exempt ShadowAudit_run tool)",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.shadow_audit.enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.shadow_audit.chat_window": {
+      "type": "integer",
+      "default": 30
+    },
+    "core.shadow_audit.chatroom_window": {
+      "type": "integer",
+      "default": 20
+    },
+    "core.shadow_audit.archive_window": {
+      "type": "integer",
+      "default": 10
+    },
+    "core.shadow_audit.fatigue_cutoff": {
+      "type": "number",
+      "default": 0.7
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:ShadowAuditTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:ShadowMirrorAuditOrgan"
+    ]
+  },
+  "loading": "eager"
+}

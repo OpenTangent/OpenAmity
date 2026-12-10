@@ -2,21 +2,10 @@ import os
 import sys
 import pytest
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from gui.main_window import PromptTextEdit
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 def test_prompt_text_edit_height_constants():

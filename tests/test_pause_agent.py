@@ -1,31 +1,15 @@
 import os
-import sys
 import tempfile
 import shutil
 import time
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
-
-from PySide6.QtGui import QColor, QFontMetrics
-from PySide6.QtWidgets import QApplication
 from core.settings_manager import SettingsManager
 from core.orchestrator import AmityOrchestrator
 from core.pulse_engine import PulseEngine
 from core.agent_manager import AgentManager
-from gui.main_window import MainWindow, AgentTabButton
-from gui.agent_view import AgentView
-from gui.chatroom_view import ChatroomView
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture
@@ -186,6 +170,8 @@ def test_pulse_engine_suspended_when_paused(temp_agent_dir):
 
 
 def test_gui_pause_button_and_layout(qapp, temp_agent_dir):
+    from gui.agent_view import AgentView
+
     orch = MagicMock()
     orch.agent_id = "test_agent"
     orch.is_paused = False
@@ -252,6 +238,8 @@ def test_gui_pause_button_and_layout(qapp, temp_agent_dir):
 
 
 def test_chatroom_view_does_not_have_pause_button(qapp, temp_agent_dir):
+    from gui.chatroom_view import ChatroomView
+
     agent_manager = AgentManager()
     with patch("gui.main_window.SpellCheckHighlighter"):
         chatroom = ChatroomView(agent_manager)
@@ -265,6 +253,8 @@ def test_chatroom_view_does_not_have_pause_button(qapp, temp_agent_dir):
 
 
 def test_agent_tab_button_paused_indicator(qapp):
+    from gui.main_window import AgentTabButton
+
     btn = AgentTabButton("agent_1", "Nova")
     assert btn.is_paused is False
     assert "⏸" not in btn.sizeHint().width().__str__()
@@ -282,6 +272,9 @@ def test_agent_tab_button_paused_indicator(qapp):
 
 
 def test_agent_tab_button_paused_layout_and_neutral_colors(qapp):
+    from PySide6.QtGui import QColor, QFontMetrics
+    from gui.main_window import AgentTabButton
+
     # 1. Main tab: idle unpaused vs paused
     main_btn = AgentTabButton("agent_1", "Nova")
     main_btn.setFixedWidth(180)

@@ -31,8 +31,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from config import paths
 from core.backup_manager import EXCLUDED_FILE_NAMES
@@ -1039,5 +1039,106 @@ def test_update_mirror_clears_prediction_error_note_and_contradicted_by(isolated
     assert tension["pred_errors"] == 0
     assert tension["contradictions"] == 0
     assert tension["tension_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 11. Graph-Size-Invariant Temporal Decay Delta Normalization (Bug 2)
+# ---------------------------------------------------------------------------
+def test_temporal_decay_delta_large_graph_1m_silent_vs_8h_anomalous(isolated_env, tmp_path):
+    """772-edge graph losing 0.504 weight in 1m must stay mild/silent; 8h overnight must be significant/anomalous."""
+    from core.interoception import compute_decay_delta_dimension, is_decay_anomalous
+
+    # 1. 772-edge graph, 1m decay with new total_decayable_edges & pre_decay_weight fields
+    dim_1m, _ = compute_decay_delta_dimension({
+        "elapsed_minutes": 1.0,
+        "weakened_edges": 772,
+        "pruned_edges": 0,
+        "total_weight_lost": 0.504,
+        "total_decayable_edges": 772,
+        "pre_decay_weight": 393.67,
+        "observed_at_wake": False,
+    })
+    assert dim_1m["score"] < 0.02
+    assert dim_1m["band"] == "mild"
+    assert is_decay_anomalous(dim_1m) is False
+
+    # 2. Legacy persisted payload (without total_decayable_edges / pre_decay_weight) still stays mild/silent at 1m
+    dim_1m_legacy, _ = compute_decay_delta_dimension({
+        "elapsed_minutes": 1.0,
+        "weakened_edges": 772,
+        "pruned_edges": 0,
+        "total_weight_lost": 0.504,
+        "observed_at_wake": False,
+    })
+    assert dim_1m_legacy["score"] < 0.02
+    assert dim_1m_legacy["band"] == "mild"
+    assert is_decay_anomalous(dim_1m_legacy) is False
+
+    # 3. 772-edge graph, 8h overnight decay (40 pruned, 165.0 weight lost) -> significant & anomalous
+    dim_8h, _ = compute_decay_delta_dimension({
+        "elapsed_minutes": 480.0,
+        "weakened_edges": 732,
+        "pruned_edges": 40,
+        "total_weight_lost": 165.0,
+        "total_decayable_edges": 772,
+        "pre_decay_weight": 393.67,
+        "observed_at_wake": False,
+    })
+    assert dim_8h["score"] >= 0.45
+    assert dim_8h["band"] == "significant"
+    assert is_decay_anomalous(dim_8h) is True
+
+    # 4. Small legacy graph (pruned=1, weakened=2, weight_lost=0.45) stays noticeable & anomalous
+    dim_small, _ = compute_decay_delta_dimension({
+        "elapsed_minutes": 720.0,
+        "weakened_edges": 2,
+        "pruned_edges": 1,
+        "total_weight_lost": 0.45,
+        "observed_at_wake": False,
+    })
+    assert dim_small["band"] == "noticeable"
+    assert is_decay_anomalous(dim_small) is True
+
+    # 5. DecayDeltaSummary.from_dict() backward compatibility & apply_decay() populates new fields + clobber guard
+    legacy_summary = DecayDeltaSummary.from_dict({
+        "elapsed_minutes": 10.0,
+        "weakened_edges": 5,
+        "pruned_edges": 0,
+        "total_weight_lost": 0.05,
+        "observed_at_wake": False,
+    })
+    assert legacy_summary is not None
+    assert legacy_summary.total_decayable_edges == 0
+    assert legacy_summary.pre_decay_weight == 0.0
+
+    palace_dir = str(tmp_path / "palace_decay_norm")
+    layer = MorphologicalMemoryLayer(palace_path=palace_dir, decay_rate=0.002)
+    # Seed 50 associative edges (~50.0 pre-decay weight) so sub-minute fractional loss < 0.01
+    # even though raw weight_lost > 0.01 (50 * 0.002 * 0.5 = 0.05 > 0.01)
+    for i in range(51):
+        layer.register_drawer(f"d_{i}", wing="default", room="general")
+    for i in range(50):
+        layer.record_coactivation([f"d_{i}", f"d_{i+1}"])
+
+    # Run a significant 12h decay first (unobserved)
+    big_summary = layer.apply_decay(elapsed_minutes=720.0)
+    assert big_summary.total_decayable_edges == 100  # 50 bidirectional pairs
+    assert big_summary.pre_decay_weight > 0.0
+
+    # Set last_decay_utc to 30 seconds ago and invoke wall-clock apply_decay() (elapsed_minutes=None)
+    # Fractional loss is ~0.001 < 0.01, so the unobserved 12h decay summary must NOT be clobbered!
+    thirty_sec_ago = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with layer._get_conn() as conn:
+        conn.execute(
+            "INSERT INTO morpho_meta (key, value) VALUES ('last_decay_utc', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = ?",
+            (thirty_sec_ago, thirty_sec_ago),
+        )
+    submin_summary = layer.apply_decay()
+    assert submin_summary.elapsed_minutes < 1.0
+    assert submin_summary.total_decayable_edges == 100
+    persisted = layer.get_last_decay_delta()
+    assert persisted is not None
+    assert persisted.elapsed_minutes == pytest.approx(720.0, rel=1e-3)
 
 

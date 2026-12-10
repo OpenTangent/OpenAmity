@@ -139,6 +139,7 @@ class RemoteBridgeRecombinationBeat(ConsolidationBeat):
             "   - MemPalace_add_memory(wing='sanctuary', room='synthesis', content='...') for a durable insight.",
             "   - MemPalace_add_short_term(content='...', tag='waking_intuition') for at most 1 protected waking carryover intuition.",
             "   - MemPalace_link_dialectic(...) to connect or reframe a dialectical tension.",
+            "   - Inquiry_manage(action='open', question='...', domain='self|ethics|existence|perception|epistemology|custom', sphere_level=1..10, status='germinating', summary='...') to seed a genuine long-horizon question sparked by these bridges.",
             "Do NOT rehash Beat 1 facts, do NOT start new tasks, and NEVER invoke Speaker_* or any non-sleep-exempt tool.",
         ])
         return "\n".join(lines)

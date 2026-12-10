@@ -5,7 +5,6 @@ import pytest
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.pulse_engine import PulseEngine
 from tools.pulse_tool import PulseTool

@@ -12,7 +12,6 @@ import urllib.error
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timedelta
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'src')))
 
 from core.hook_server import HookServer
 from core.api_key_manager import ApiKeyManager
@@ -73,11 +72,15 @@ def mock_amity_env():
     free_port = find_free_port()
 
     with patch("config.paths.get_base_dir_for", return_value=agent_dir),          patch("config.paths.get_agent_data_dir", return_value=agent_dir):
-        server = HookServer(agent_manager=agent_manager, host="127.0.0.1", port=free_port)
+        server = HookServer(
+            agent_manager=agent_manager,
+            host="127.0.0.1",
+            port=free_port,
+            poll_interval=0.01,
+        )
         started = server.start()
         assert started is True
-        # Give server thread a moment to start
-        time.sleep(0.05)
+        assert server._ready_event.wait(timeout=2.0)
 
         yield {
             "server": server,

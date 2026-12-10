@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import json
@@ -70,11 +71,16 @@ class EmailArchive:
         self._lock = threading.RLock()
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """Creates a SQLite connection configured with Row factory and busy timeout."""
+    @contextlib.contextmanager
+    def _get_connection(self):
+        """Creates a SQLite connection configured with Row factory and busy timeout, closing on exit."""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self):
         """Initializes SQLite tables and indexes for the email archive."""

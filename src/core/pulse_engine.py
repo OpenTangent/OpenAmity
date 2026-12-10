@@ -6,6 +6,7 @@ import os
 import re
 import calendar
 import email.utils
+import weakref
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 from .events import Signal
@@ -30,7 +31,10 @@ from config import paths
 
 
 class PulseEngine:
+    _live_instances: "weakref.WeakSet[PulseEngine]" = weakref.WeakSet()
+
     def __init__(self, orchestrator):
+        PulseEngine._live_instances.add(self)
         self.trigger_pulse = Signal()
         self.orchestrator = orchestrator
         self.agent_id = getattr(orchestrator, 'agent_id', None)
@@ -175,6 +179,7 @@ class PulseEngine:
     def stop(self):
         self.is_running = False
         self._wakeup_event.set()
+        PulseEngine._live_instances.discard(self)
         with self._wa_lock:
             if self.whatsapp_timer:
                 self.whatsapp_timer.cancel()
@@ -189,11 +194,12 @@ class PulseEngine:
     def _schedule_loop(self):
         from core.logger_config import agent_id_var
         agent_id_var.set(self.agent_id)
-        # Do an immediate check on boot (with a slight delay to let UI load)
-        for _ in range(5):
-            time.sleep(1)
-            if not self.is_running:
-                return
+        # Do an immediate check on boot (with a slight delay to let UI load),
+        # using _wakeup_event so stop() exits immediately without sleeping 1s.
+        if self._wakeup_event.wait(timeout=5.0):
+            self._wakeup_event.clear()
+        if not self.is_running:
+            return
         try:
             self.check_pulses()
         except Exception as e:
@@ -632,7 +638,11 @@ class PulseEngine:
             conn.close()
 
     def fire_pulse(self, title, context, pulse_type=None):
-        if pulse_type == "sleep_cycle" or "Sleep Cycle" in (title or ""):
+        is_sleep_cycle = (
+            pulse_type == "sleep_cycle"
+            or (title or "").strip() == "Sleep Cycle (Memory Consolidation)"
+        )
+        if is_sleep_cycle:
             purpose = "Memory consolidation cycle"
         elif pulse_type == "whatsapp" or "WhatsApp Message" in (title or ""):
             purpose = "WhatsApp message received"
@@ -647,7 +657,7 @@ class PulseEngine:
         else:
             purpose = "Scheduled routine"
 
-        if pulse_type == "sleep_cycle" or "Sleep Cycle" in title:
+        if is_sleep_cycle:
             prompt = (
                 f"[CHANNEL: SYSTEM_CONTEMPLATION]\n"
                 f"[AGENT_PULSE] Event: {title}\n"

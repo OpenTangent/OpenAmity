@@ -2,12 +2,16 @@ import os
 import shutil
 import uuid
 import logging
+import weakref
 from datetime import datetime
 from config import paths
 
 
 class AgentManager:
+    _live_instances: "weakref.WeakSet[AgentManager]" = weakref.WeakSet()
+
     def __init__(self):
+        AgentManager._live_instances.add(self)
         self.agents_dir = os.path.join(paths.get_app_data_dir(), "agents")
         self.orchestrators = {}
         os.makedirs(self.agents_dir, exist_ok=True)

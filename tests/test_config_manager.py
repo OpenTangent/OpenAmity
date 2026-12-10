@@ -4,8 +4,6 @@ import json
 import tempfile
 import pytest
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.config_manager import ConfigManager
 

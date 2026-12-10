@@ -16,9 +16,9 @@ import shutil
 import sqlite3
 import tempfile
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from unittest.mock import patch, MagicMock
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.mempalace_manager import MemPalaceManager
 from core.morphological_layer import MorphologicalMemoryLayer

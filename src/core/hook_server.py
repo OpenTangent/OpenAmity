@@ -349,13 +349,21 @@ class HookServer:
     Lightweight, thread-safe HTTP gateway for external integrations and pulse hooks.
     """
 
-    def __init__(self, agent_manager, host: str = "127.0.0.1", port: int = 7965):
+    def __init__(
+        self,
+        agent_manager,
+        host: str = "127.0.0.1",
+        port: int = 7965,
+        poll_interval: float = 0.05,
+    ):
         self.agent_manager = agent_manager
         self.host = host
         self.port = int(port)
+        self.poll_interval = float(poll_interval)
         self.httpd: Optional[ThreadingHTTPServer] = None
         self.server_thread: Optional[threading.Thread] = None
         self.is_running = False
+        self._ready_event = threading.Event()
         self.rate_limit_lock = threading.Lock()
         self.last_injections: Dict[str, float] = {}
 
@@ -364,14 +372,23 @@ class HookServer:
             return True
 
         try:
+            self._ready_event.clear()
             self.httpd = ThreadingHTTPServer((self.host, self.port), HookRequestHandler)
             self.httpd.agent_manager = self.agent_manager
             self.httpd.rate_limit_lock = self.rate_limit_lock
             self.httpd.last_injections = self.last_injections
 
             self.is_running = True
-            self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+            httpd_ref = self.httpd
+            poll_interval = self.poll_interval
+
+            def _serve():
+                self._ready_event.set()
+                httpd_ref.serve_forever(poll_interval=poll_interval)
+
+            self.server_thread = threading.Thread(target=_serve, daemon=True)
             self.server_thread.start()
+            self._ready_event.wait(timeout=2.0)
             logger.info(f"HookServer: Started listening on http://{self.host}:{self.port}")
             return True
         except Exception as e:

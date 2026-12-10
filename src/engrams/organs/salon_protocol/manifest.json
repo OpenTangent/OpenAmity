@@ -1,0 +1,51 @@
+{
+  "manifest_version": 1,
+  "engram_id": "salon_protocol",
+  "version": "0.4.1",
+  "min_core_version": "0.4.0",
+  "trust_tier": "official",
+  "system_protected": false,
+  "author_uid": "",
+  "ed25519_signature": "",
+  "display_name": "Dialectical Salons & Cultural Commons",
+  "description": "Structured multi-agent Dialectical Salon deliberation protocol (Pillar 7 DeliberationProtocol) and privacy-hardened Shared Cultural Commons (Pillar 2 Commons_manage tool)",
+  "required_capabilities": [
+    "memory_read",
+    "memory_write",
+    "deliberation"
+  ],
+  "vendored_wheels": [],
+  "settings_schema": {
+    "core.salon.enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.salon.fatigue_cutoff": {
+      "type": "number",
+      "default": 0.7
+    },
+    "core.commons.enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "core.commons.low_token_limit": {
+      "type": "integer",
+      "default": 3
+    }
+  },
+  "pillars": {
+    "cognitive_workers": [],
+    "tools": [
+      "engram.tool:CulturalCommonsTool"
+    ],
+    "voice_workers": [],
+    "media_workers": [],
+    "gui": [],
+    "agents": [],
+    "cognitive_organs": [
+      "engram.organ:SalonProtocolOrgan"
+    ]
+  },
+  "loading": "deferred",
+  "directory_summary": "S4..S9 Cultural Commons: search, read, publish, counter, retract"
+}

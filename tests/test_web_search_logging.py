@@ -5,7 +5,6 @@ import pytest
 import requests
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.web_search_tool import WebSearchSkill
 from core.logger_config import (

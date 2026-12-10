@@ -18,11 +18,17 @@ import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.mempalace_manager import MemPalaceManager
 from core.morphological_layer import MorphologicalMemoryLayer
 from tools.mempalace_tool import MemPalaceTool
+
+
+@pytest.fixture(autouse=True)
+def _use_fast_embedder_for_non_semantic(request):
+    # Preserve real ONNX semantic-similarity matching for goal-anchor recall test.
+    if request.node.name != "test_anchor_caching_and_corpus_invalidation":
+        request.getfixturevalue("fast_mempalace_embedder")
 
 
 @pytest.fixture

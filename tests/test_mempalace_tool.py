@@ -4,10 +4,9 @@ import shutil
 import tempfile
 import sqlite3
 import pytest
+pytestmark = pytest.mark.usefixtures("fast_mempalace_embedder")
 from unittest.mock import MagicMock
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.mempalace_tool import MemPalaceTool
 
@@ -113,5 +112,33 @@ def test_mempalace_tool_recall_offset(temp_agent_environment):
     res = tool.execute("recall", room="tasks", wing="core", n_results=5, offset=10)
     tool.manager.recall.assert_called_once_with(wing="core", room="tasks", n_results=5, offset=10)
     assert "Drawer #10" in res
+
+
+def test_mempalace_status_and_wake_report_logical_drawer_count(temp_agent_environment):
+    """Multi-chunk drawers must report logical drawer count in wake_up and MemPalace_status."""
+    import ast
+
+    mock_orchestrator = MagicMock()
+    mock_orchestrator.agent_id = "test-agent-logical-count"
+    tool = MemPalaceTool(orchestrator=mock_orchestrator)
+
+    base_logical, base_chunks = tool.manager.get_logical_drawer_count()
+
+    long_content = "Multi-chunk logical drawer parity verification sentence. " * 35
+    add_res = tool.manager.add_memory(long_content, wing="default", room="general", source_file="status_test")
+    assert add_res.get("success") is True
+
+    logical_count, chunk_count = tool.manager.get_logical_drawer_count()
+    assert logical_count == base_logical + 1
+    assert chunk_count >= base_chunks + 2
+
+    wake_dyn = tool.manager._wake_up_dynamic_raw()
+    assert f"Palace ({logical_count} drawers)" in wake_dyn
+    assert f"Palace ({chunk_count} drawers)" not in wake_dyn
+
+    status_str = tool.execute("status")
+    parsed = ast.literal_eval(status_str)
+    assert parsed["total_drawers"] == logical_count
+    assert parsed["total_chunks"] == chunk_count
 
 

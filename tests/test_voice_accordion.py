@@ -3,23 +3,14 @@ import sys
 import pytest
 from PySide6.QtWidgets import QApplication
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from core.config_manager import ConfigManager
 from core.settings_manager import SettingsManager
 from gui.settings_panel import SettingsPanelWidget, AccordionCard, VoiceAccordionCard
 
 
-@pytest.fixture
-def qapp():
-    app = QApplication.instance()
-    if not app:
-        app = QApplication([])
-    return app
-
-
-def test_voice_accordion_initial_state(qapp):
-    panel = SettingsPanelWidget()
+def test_voice_accordion_initial_state(settings_panel):
+    panel = settings_panel
     assert hasattr(panel, "voice_cards")
     expected_voices = ["piper", "gemini"]
     for vid in expected_voices:
@@ -40,11 +31,9 @@ def test_voice_accordion_initial_state(qapp):
     assert card_gemini.body_widget.isHidden()
     assert panel.ui_use_gemini_tts.isChecked() is False
 
-    panel.deleteLater()
 
-
-def test_voice_accordion_click_to_select(qapp):
-    panel = SettingsPanelWidget()
+def test_voice_accordion_click_to_select(settings_panel):
+    panel = settings_panel
 
     # Click on Gemini card
     panel.voice_cards["gemini"].clicked.emit()
@@ -74,10 +63,8 @@ def test_voice_accordion_click_to_select(qapp):
     assert panel.voice_cards["gemini"].body_widget.isHidden()
     assert panel.ui_use_gemini_tts.isChecked() is False
 
-    panel.deleteLater()
 
-
-def test_voice_accordion_load_settings_synchronization(qapp, tmp_path, monkeypatch):
+def test_voice_accordion_load_settings_synchronization(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_voice_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     config_file = str(tmp_path / "config.json")
@@ -89,7 +76,7 @@ def test_voice_accordion_load_settings_synchronization(qapp, tmp_path, monkeypat
     sm.set("core.tts.piper.prefer-piper", False)
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -116,11 +103,9 @@ def test_voice_accordion_load_settings_synchronization(qapp, tmp_path, monkeypat
     assert panel.voice_cards["gemini"].header_widget.badge.isHidden()
     assert panel.ui_use_gemini_tts.isChecked() is False
 
-    panel.deleteLater()
 
-
-def test_voice_accordion_radio_toggled(qapp):
-    panel = SettingsPanelWidget()
+def test_voice_accordion_radio_toggled(settings_panel):
+    panel = settings_panel
 
     # Programmatically checking radio button should synchronize accordion state
     panel.ui_use_gemini_tts.setChecked(True)
@@ -135,10 +120,8 @@ def test_voice_accordion_radio_toggled(qapp):
     assert panel.voice_cards["gemini"].is_expanded is False
     assert panel.voice_cards["gemini"].header_widget.badge.isHidden()
 
-    panel.deleteLater()
 
-
-def test_voice_accordion_save_settings(qapp, tmp_path, monkeypatch):
+def test_voice_accordion_save_settings(settings_panel, tmp_path, monkeypatch):
     agent_dir = tmp_path / "test_voice_save_agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     config_file = str(tmp_path / "config.json")
@@ -147,7 +130,7 @@ def test_voice_accordion_save_settings(qapp, tmp_path, monkeypatch):
     cm = ConfigManager(config_file=config_file)
     sm = SettingsManager(agent_id="test_voice_save_agent")
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.config = cm
     panel.load_settings(settings_manager=sm)
 
@@ -167,4 +150,3 @@ def test_voice_accordion_save_settings(qapp, tmp_path, monkeypatch):
     assert sm.get("core.tts.provider") == "piper"
     assert sm.get("core.tts.piper.prefer-piper") is True
 
-    panel.deleteLater()

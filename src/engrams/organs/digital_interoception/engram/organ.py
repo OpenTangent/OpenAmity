@@ -67,6 +67,44 @@ class DigitalInteroceptionOrgan(InteroceptionProvider):
             fatigue_ratio_override=fatigue_override,
         )
 
+        # Optional soft read of non-PII Aporetic Inquiry Ledger telemetry (zero crash if disabled/absent)
+        inquiry_telemetry: Dict[str, int] = {
+            "active_count": 0,
+            "germinating_count": 0,
+            "ethics_open_count": 0,
+            "stalled_count": 0,
+            "falsifier_hit_count": 0,
+        }
+        try:
+            if hasattr(rt, "get_inquiry_telemetry_summary"):
+                raw_inq_tel = rt.get_inquiry_telemetry_summary()
+                if isinstance(raw_inq_tel, dict):
+                    for k in inquiry_telemetry:
+                        inquiry_telemetry[k] = max(0, int(raw_inq_tel.get(k, 0) or 0))
+        except Exception:
+            pass
+
+        # Optional soft read of non-PII Empathic Active Inference telemetry (zero crash if disabled/absent)
+        active_inference_telemetry: Dict[str, Any] = {
+            "pending_count": 0,
+            "calibrated_count": 0,
+            "expired_count": 0,
+            "expired_ratio": 0.0,
+            "mean_brier": 0.0,
+            "inferred_overconfidence_spheres": [],
+            "max_inferred_overconfidence_bias": 0.0,
+            "recent_contradicted_count": 0,
+        }
+        try:
+            if hasattr(rt, "get_active_inference_telemetry_summary"):
+                raw_ai_tel = rt.get_active_inference_telemetry_summary()
+                if isinstance(raw_ai_tel, dict):
+                    active_inference_telemetry.update(
+                        {k: raw_ai_tel[k] for k in active_inference_telemetry if k in raw_ai_tel}
+                    )
+        except Exception:
+            pass
+
         # 2. Epistemic Tension
         mirrors = rt.get_mirrors()
         open_contradictions = rt.get_open_contradictions_count()
@@ -80,6 +118,8 @@ class DigitalInteroceptionOrgan(InteroceptionProvider):
         dim_tension = compute_epistemic_tension_dimension(
             mirrors=mirrors if isinstance(mirrors, dict) else {},
             open_graph_contradictions=open_contradictions,
+            inquiry_falsifier_hits=inquiry_telemetry["falsifier_hit_count"],
+            active_inference_metrics=active_inference_telemetry,
             pred_error_max_age_days=pred_error_max_age_days,
         )
 
@@ -96,6 +136,7 @@ class DigitalInteroceptionOrgan(InteroceptionProvider):
             trajectory_data=traj_data if isinstance(traj_data, dict) else {},
             short_term_memories=stm_items if isinstance(stm_items, list) else [],
             stale_stm_hours=float(stale_stm_hours or DEFAULT_STALE_STM_HOURS),
+            stalled_inquiries=inquiry_telemetry["stalled_count"],
         )
 
         # 5. Instrument & Channel Health
@@ -150,6 +191,8 @@ class DigitalInteroceptionOrgan(InteroceptionProvider):
             },
             "last_decay_delta": last_decay_block,
             "sleep_cycle": sleep_sync,
+            "inquiry_telemetry": inquiry_telemetry,
+            "active_inference_telemetry": active_inference_telemetry,
         }
 
     def render_wake_summary(self, signals: Dict[str, Any], compact: bool) -> str:

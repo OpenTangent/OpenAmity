@@ -227,6 +227,51 @@
       "trace_buffer_size": 5,
       "near_miss_limit": 3
     },
+    "inquiry": {
+      "enabled": true,
+      "max_active": 6,
+      "setpoint_weight_cap": 0.30,
+      "pulse_anchor_enabled": true
+    },
+    "shadow_audit": {
+      "enabled": true,
+      "chat_window": 30,
+      "chatroom_window": 20,
+      "archive_window": 10,
+      "fatigue_cutoff": 0.70
+    },
+    "deliberation": {
+      "contemplate_max_depth": "max",
+      "council_enabled": true,
+      "council_max_stances": 3,
+      "council_max_tokens_per_stance": 1200,
+      "council_allow_heterogeneous_substrates": false,
+      "council_heterogeneous_models": [],
+      "council_fatigue_cutoff": 0.70
+    },
+    "empathy": {
+      "active_inference_enabled": true,
+      "max_pending_per_entity": 3,
+      "default_ttl_days": 14,
+      "overconfidence_threshold": 0.25
+    },
+    "rsi": {
+      "playbook_enabled": true,
+      "playbook_max_bytes": 2048,
+      "experiments_enabled": true
+    },
+    "forge": {
+      "fault_quarantine_threshold": 3,
+      "test_timeout_sec": 45
+    },
+    "salon": {
+      "enabled": true,
+      "fatigue_cutoff": 0.70
+    },
+    "commons": {
+      "enabled": true,
+      "low_token_limit": 3
+    },
     "budget": {
       "rolling_daily_token_cap": 0,
       "rolling_weekly_token_cap": 0
@@ -264,6 +309,7 @@
       "max-accessibility-nodes": 150
     },
     "tools": {
+      "deferred_loading": true,
       "contacts": true,
       "chatroom": true,
       "email": false,
@@ -272,6 +318,15 @@
       "pulsetool": true,
       "speaker": true,
       "trajectory": true,
+      "inquiry": true,
+      "shadow_audit": true,
+      "active_inference": true,
+      "council": true,
+      "playbook": true,
+      "self_experiment": true,
+      "commons": true,
+      "forge": false,
+      "core_proposals": false,
       "terminal": true,
       "whatsapp": false,
       "moltbook": false,

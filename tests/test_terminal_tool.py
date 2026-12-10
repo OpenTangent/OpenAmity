@@ -6,7 +6,6 @@ import tempfile
 import zipfile
 import pytest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from tools.terminal_tool import TerminalSkill
 from core.agent_manager import AgentManager
@@ -676,7 +675,5 @@ def test_terminal_kill_task_and_shutdown_emit_tool_finished(test_env):
     assert "Task started in background with ID: 2" in res2
     tool.shutdown()
     orch.on_tool_finished.emit.assert_any_call("term-shut-2")
-
-
 
 

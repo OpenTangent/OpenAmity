@@ -5,22 +5,10 @@ import shutil
 import pytest
 from unittest.mock import MagicMock, patch
 
-# Add src to path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from PySide6.QtWidgets import QApplication
 from config.presets import AGENT_PRESETS, get_preset, list_presets
 from gui.settings_panel import SettingsPanelWidget
 from core.settings_manager import SettingsManager
-
-
-@pytest.fixture(scope="session")
-def qapp():
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication(["-platform", "offscreen"])
-    return app
 
 
 @pytest.fixture
@@ -93,9 +81,9 @@ def test_get_preset_and_list_presets():
     assert get_preset("unknown_preset")["name"] == "Amy"
 
 
-def test_preset_selection_prepopulates_ui(qapp):
+def test_preset_selection_prepopulates_ui(settings_panel):
     """Verify that selecting presets in SettingsPanelWidget pre-populates all subsequent panels."""
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     assert len(panel.preset_cards) == 9
 
     # 1. Select Nova (Research Partner)
@@ -186,12 +174,10 @@ def test_preset_selection_prepopulates_ui(qapp):
     assert panel.ui_tts_style.currentText() == "Warm & Empathetic"
     assert panel.ui_voice.text() == "Sulafat"
 
-    panel.deleteLater()
 
-
-def test_wizard_navigation_and_back_buttons(qapp):
+def test_wizard_navigation_and_back_buttons(settings_panel):
     """Verify forward (Next/Finish) and backward (Back) traversal through wizard steps."""
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.show()
     panel.set_wizard_mode(True)
 
@@ -250,10 +236,8 @@ def test_wizard_navigation_and_back_buttons(qapp):
     panel.on_save_clicked()
     assert len(wizard_finished_emitted) == 1
 
-    panel.deleteLater()
 
-
-def test_existing_agent_load_settings_preserves_customizations(qapp, temp_environment):
+def test_existing_agent_load_settings_preserves_customizations(settings_panel, temp_environment):
     """Verify that loading an existing agent's settings preserves custom values and highlights preset."""
     agent_id = "test_agent_custom"
     sm = SettingsManager(agent_id=agent_id)
@@ -263,7 +247,7 @@ def test_existing_agent_load_settings_preserves_customizations(qapp, temp_enviro
     sm.set("core.first-run", False)
     sm.save()
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.load_settings(sm)
 
     # Nova card should be highlighted because archetype matches
@@ -274,12 +258,10 @@ def test_existing_agent_load_settings_preserves_customizations(qapp, temp_enviro
     assert panel.ui_agent_name.text() == "CustomBot"
     assert panel.ui_base_personality.toPlainText() == "Custom unique personality."
 
-    panel.deleteLater()
 
-
-def test_preset_cards_selected_style_and_visibility(qapp):
+def test_preset_cards_selected_style_and_visibility(qapp, settings_panel):
     """Verify that selected preset card has green border and Selected badge, while all cards remain visible."""
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.set_wizard_mode(True)
     panel.set_section(0)
     panel.show()
@@ -324,12 +306,10 @@ def test_preset_cards_selected_style_and_visibility(qapp):
     for pid, card in panel.preset_cards.items():
         assert not card.isHidden()
 
-    panel.deleteLater()
 
-
-def test_preset_cards_static_geometry(qapp):
+def test_preset_cards_static_geometry(qapp, settings_panel):
     """Verify that selecting presets causes ZERO size shifts or layout jitter across all cards."""
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.set_wizard_mode(True)
     panel.set_section(0)
     panel.resize(1000, 700)
@@ -350,15 +330,13 @@ def test_preset_cards_static_geometry(qapp):
         assert current_size_hints == initial_size_hints, f"SizeHints shifted when selecting {target_pid}"
         assert current_geoms == initial_geoms, f"Geometries shifted when selecting {target_pid}"
 
-    panel.deleteLater()
 
-
-def test_preset_cards_no_horizontal_scroll_and_full_width(qapp):
+def test_preset_cards_no_horizontal_scroll_and_full_width(qapp, settings_panel):
     """Verify that preset cards fill available width, stack vertically, and require no horizontal scrollbar."""
     from PySide6.QtWidgets import QScrollArea
     from PySide6.QtCore import Qt
 
-    panel = SettingsPanelWidget()
+    panel = settings_panel
     panel.set_wizard_mode(True)
     panel.set_section(0)
     panel.resize(1000, 600)
@@ -388,4 +366,3 @@ def test_preset_cards_no_horizontal_scroll_and_full_width(qapp):
         for pid, card in panel.preset_cards.items():
             assert card.width() == expected_width
 
-    panel.deleteLater()
