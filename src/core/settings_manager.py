@@ -15,6 +15,50 @@ except ImportError:
 from core.file_utils import atomic_json_write
 
 
+_PROTECTED_DIRS = frozenset({"/", "/tmp"})
+
+
+def _ensure_private_dir(path: str) -> None:
+    """Create directory with 0o700 and tighten permissions unless it is a shared root."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        norm = os.path.realpath(path)
+        home = os.path.realpath(os.path.expanduser("~"))
+        if norm not in _PROTECTED_DIRS and norm != home:
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _ensure_private_file(path: str, initial_bytes: bytes | None = None) -> None:
+    """Atomically create a secret file with 0o600 permissions or tighten an existing one."""
+    dir_path = os.path.dirname(path)
+    if dir_path:
+        _ensure_private_dir(dir_path)
+    if not os.path.exists(path):
+        tmp_path = f"{path}.tmp.{uuid.uuid4().hex}"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                if initial_bytes:
+                    f.write(initial_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 class SettingsManager:
     _instances = {}
     _class_lock = threading.RLock()
@@ -28,6 +72,7 @@ class SettingsManager:
             if key not in cls._instances:
                 instance = super().__new__(cls)
                 instance._initialized = False
+                instance._lock = threading.RLock()
                 cls._instances[key] = instance
             return cls._instances[key]
 
@@ -46,18 +91,21 @@ class SettingsManager:
             cls._instances.clear()
 
     def __init__(self, agent_id=None, settings_file="settings.json"):
-        with self._class_lock:
+        # Never acquire state_barrier or perform I/O while holding _class_lock (prevents ABBA deadlock).
+        # Global lock order is strictly: state_barrier(config_dir) -> self._lock.
+        from config import paths
+        from core.state_barrier import state_barrier
+        config_dir = paths.get_base_dir_for(agent_id)
+        _ensure_private_dir(config_dir)
+
+        with state_barrier(config_dir), self._lock:
             if getattr(self, '_initialized', False):
-                self._check_and_refresh()
+                self._check_and_refresh_locked()
                 return
 
             self.agent_id = agent_id
-            # Ensure XDG Config Directory exists
-            from config import paths
-            self.config_dir = paths.get_base_dir_for(agent_id)
-            os.makedirs(self.config_dir, exist_ok=True)
+            self.config_dir = config_dir
 
-            self._lock = threading.RLock()
             self._settings_file = os.path.join(self.config_dir, settings_file)
             self._last_mtime = 0.0
             self.default_file = os.path.join(os.path.dirname(
@@ -67,27 +115,29 @@ class SettingsManager:
             self.default_env_file = os.path.join(os.path.dirname(
                 os.path.dirname(__file__)), 'config', '.env.example')
 
-            # Ensure .env exists
-            if not os.path.exists(self.env_file):
-                if os.path.exists(self.default_env_file):
-                    shutil.copyfile(self.default_env_file, self.env_file)
-                else:
-                    with open(self.env_file, 'w') as f:
-                        pass
+            # Ensure .env exists with strict 0o600 permissions (and tighten existing files)
+            initial_env_bytes = None
+            if not os.path.exists(self.env_file) and os.path.exists(self.default_env_file):
+                with open(self.default_env_file, 'rb') as src:
+                    initial_env_bytes = src.read()
+            _ensure_private_file(self.env_file, initial_bytes=initial_env_bytes)
 
             self.settings = self.load_settings()
             self._initialized = True
 
+    def _check_and_refresh_locked(self):
+        if os.path.exists(self.settings_file):
+            try:
+                mtime = os.path.getmtime(self.settings_file)
+                if mtime > getattr(self, '_last_mtime', 0.0):
+                    self.settings = self.load_settings()
+            except Exception:
+                pass
+
     def _check_and_refresh(self):
         from core.state_barrier import state_barrier
         with state_barrier(self.config_dir), self._lock:
-            if os.path.exists(self.settings_file):
-                try:
-                    mtime = os.path.getmtime(self.settings_file)
-                    if mtime > getattr(self, '_last_mtime', 0.0):
-                        self.settings = self.load_settings()
-                except Exception:
-                    pass
+            self._check_and_refresh_locked()
 
     @property
     def settings_file(self):
@@ -190,6 +240,12 @@ class SettingsManager:
                     val[k] = {}
                 val = val[k]
             val[keys[-1]] = value
+        if key == "core.agent.name" and getattr(self, "agent_id", None):
+            try:
+                from core.logger_config import invalidate_agent_name
+                invalidate_agent_name(self.agent_id)
+            except Exception:
+                pass
 
     def save(self):
         from core.state_barrier import state_barrier
@@ -202,6 +258,12 @@ class SettingsManager:
                 logging.error(
                     f"Error saving settings.json: {e}", exc_info=True)
                 raise RuntimeError(f"Error saving settings.json: {e}") from e
+        if getattr(self, "agent_id", None):
+            try:
+                from core.logger_config import invalidate_agent_name
+                invalidate_agent_name(self.agent_id)
+            except Exception:
+                pass
 
     def get_perception_settings(self):
         """Returns validated `core.perception.*` transparency settings (honoring `low-token-mode`)."""
@@ -260,18 +322,27 @@ class SettingsManager:
         if get_key is None:
             return default
 
-        # Suppress dotenv warning about missing keys to handle them gracefully
-        dotenv_logger = logging.getLogger("dotenv.main")
-        original_level = dotenv_logger.level
-        dotenv_logger.setLevel(logging.ERROR)
+        with self._lock:
+            # Suppress dotenv warning about missing keys to handle them gracefully
+            dotenv_logger = logging.getLogger("dotenv.main")
+            original_level = dotenv_logger.level
+            dotenv_logger.setLevel(logging.ERROR)
 
-        val = get_key(self.env_file, key)
-
-        dotenv_logger.setLevel(original_level)
+            try:
+                val = get_key(self.env_file, key)
+            finally:
+                dotenv_logger.setLevel(original_level)
         if val is not None:
             return val
         return default
 
     def set_env(self, key, value):
         if set_key is not None:
-            set_key(self.env_file, key, str(value) if value is not None else "")
+            from core.state_barrier import state_barrier
+            with state_barrier(self.config_dir), self._lock:
+                _ensure_private_file(self.env_file)
+                set_key(self.env_file, key, str(value) if value is not None else "")
+                try:
+                    os.chmod(self.env_file, 0o600)
+                except OSError:
+                    pass

@@ -23,3 +23,6 @@ Always isolate files under `<YourName>` (never generic `Agent`):
 * **Downloads:** `~/Downloads/<YourName>/`
 
 Create subdirectories as needed and tidy clutter. Offload lengthy reports, specs, or large code dumps to `~/Documents/<YourName>/...` and open via `Terminal_run("xdg-open ...")` rather than flooding chat.
+
+## Host / `sudo` Delegation
+When host/`sudo` steps exceed Flatpak limits, bundle them into **one** `.sh` in `~/Documents/<YourName>/scripts/` that logs stdout+stderr to `~/Documents/<YourName>/logs/`, ask the user to run it, then read the log via `Terminal_read_file`—never ask them to copy-paste output.

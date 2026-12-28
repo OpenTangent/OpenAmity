@@ -23,7 +23,7 @@ class PulseTool(Tool):
         return [
             {
                 "name": "PulseTool_add_pulse",
-                "description": "Schedule a future Autonomy Pulse (reminder, task, or recurring routine).",
+                "description": "Schedule an Autonomy Pulse.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -33,15 +33,23 @@ class PulseTool(Tool):
                         },
                         "context": {
                             "type": "STRING",
-                            "description": "Instructions delivered when triggered."
+                            "description": "Trigger instructions."
                         },
                         "scheduled_time": {
                             "type": "STRING",
-                            "description": "ISO trigger time (e.g. '2026-06-23T15:00:00')."
+                            "description": "ISO time (e.g. '2026-06-23T15:00:00')."
                         },
                         "recurrence": {
                             "type": "STRING",
-                            "description": "'none', 'daily', 'weekly', or 'monthly'."
+                            "description": "'none'|'daily'|'weekly'|'monthly'."
+                        },
+                        "goal_id": {
+                            "type": "STRING",
+                            "description": "Linked goal ID."
+                        },
+                        "task_id": {
+                            "type": "STRING",
+                            "description": "Linked task ID."
                         }
                     },
                     "required": ["title", "context", "scheduled_time", "recurrence"]
@@ -49,7 +57,7 @@ class PulseTool(Tool):
             },
             {
                 "name": "PulseTool_update_pulse",
-                "description": "Complete, cancel, snooze, or delete a scheduled pulse.",
+                "description": "Update, link, or acknowledge a pulse.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -59,11 +67,19 @@ class PulseTool(Tool):
                         },
                         "action": {
                             "type": "STRING",
-                            "description": "'complete', 'cancel', 'snooze', or 'delete'."
+                            "description": "'complete'|'cancel'|'snooze'|'delete'|'link'|'acknowledge_missed'."
                         },
                         "new_time": {
                             "type": "STRING",
-                            "description": "New ISO time (for 'snooze')."
+                            "description": "ISO time ('snooze')."
+                        },
+                        "goal_id": {
+                            "type": "STRING",
+                            "description": "Goal ID ('link'; '' clears)."
+                        },
+                        "task_id": {
+                            "type": "STRING",
+                            "description": "Task ID ('link'; '' clears)."
                         }
                     },
                     "required": ["pulse_id", "action"]
@@ -101,9 +117,25 @@ class PulseTool(Tool):
                 status TEXT,
                 has_run BOOLEAN DEFAULT 0,
                 created_at TEXT,
-                pulse_type TEXT DEFAULT 'standard'
+                pulse_type TEXT DEFAULT 'standard',
+                goal_id TEXT DEFAULT '',
+                task_id TEXT DEFAULT '',
+                missed_acknowledged BOOLEAN DEFAULT 0
             )
         ''')
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(pulses)").fetchall()
+        }
+        for col, col_def in (
+            ("goal_id", "TEXT DEFAULT ''"),
+            ("task_id", "TEXT DEFAULT ''"),
+            ("missed_acknowledged", "BOOLEAN DEFAULT 0"),
+        ):
+            if col not in existing_cols:
+                try:
+                    conn.execute(f"ALTER TABLE pulses ADD COLUMN {col} {col_def}")
+                except Exception:
+                    pass
         return conn
 
     def execute(self, command: str, *args, **kwargs) -> str:
@@ -116,7 +148,16 @@ class PulseTool(Tool):
             return self._view_agenda(**clean_kwargs)
         return f"Unknown command: {command}"
 
-    def _add_pulse(self, title: str, context: str, scheduled_time: str, recurrence: str, **kwargs) -> str:
+    def _add_pulse(
+        self,
+        title: str,
+        context: str,
+        scheduled_time: str,
+        recurrence: str,
+        goal_id: str = "",
+        task_id: str = "",
+        **kwargs,
+    ) -> str:
         try:
             parsed_dt = datetime.fromisoformat(scheduled_time)
             if parsed_dt.tzinfo is not None:
@@ -127,13 +168,16 @@ class PulseTool(Tool):
         if recurrence not in ['none', 'daily', 'weekly', 'monthly']:
             return "Error: recurrence must be one of 'none', 'daily', 'weekly', 'monthly'."
 
+        goal_id_clean = str(goal_id or "").strip()
+        task_id_clean = str(task_id or "").strip()
+
         conn = self._get_db()
         try:
             c = conn.cursor()
             c.execute('''
-                INSERT INTO pulses (title, context, scheduled_time, recurrence, status, has_run, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            ''', (title, context, scheduled_time, recurrence, "pending", 0, datetime.now().isoformat()))
+                INSERT INTO pulses (title, context, scheduled_time, recurrence, status, has_run, created_at, goal_id, task_id, missed_acknowledged)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ''', (title, context, scheduled_time, recurrence, "pending", 0, datetime.now().isoformat(), goal_id_clean, task_id_clean))
             conn.commit()
             pulse_id = c.lastrowid
         finally:
@@ -141,28 +185,40 @@ class PulseTool(Tool):
 
         return f"Success: Pulse '{title}' scheduled with ID {pulse_id}."
 
-    def _update_pulse(self, pulse_id: int, action: str, new_time: str = None) -> str:
-        if action not in ['complete', 'cancel', 'snooze', 'delete']:
-            return "Error: action must be 'complete', 'cancel', 'snooze', or 'delete'."
+    def _update_pulse(
+        self,
+        pulse_id: int,
+        action: str,
+        new_time: str = None,
+        goal_id: str = None,
+        task_id: str = None,
+    ) -> str:
+        if action not in ['complete', 'cancel', 'snooze', 'delete', 'link', 'acknowledge_missed']:
+            return "Error: action must be 'complete', 'cancel', 'snooze', 'delete', 'link', or 'acknowledge_missed'."
 
         if action == 'snooze' and not new_time:
             return "Error: new_time is required when snoozing."
 
+        if action == 'link' and goal_id is None and task_id is None:
+            return "Error: Provide at least one of goal_id or task_id when linking."
+
+        linked_goal_id = ""
+        linked_task_id = ""
         conn = self._get_db()
         try:
             c = conn.cursor()
 
-            c.execute('SELECT recurrence FROM pulses WHERE id = ?', (pulse_id,))
+            c.execute("SELECT recurrence, COALESCE(goal_id, ''), COALESCE(task_id, '') FROM pulses WHERE id = ?", (pulse_id,))
             row = c.fetchone()
             if not row:
                 return f"Error: Pulse ID {pulse_id} not found."
 
-            recurrence = row[0]
+            recurrence, linked_goal_id, linked_task_id = row[0], str(row[1] or "").strip(), str(row[2] or "").strip()
 
             if action == 'delete':
                 if recurrence == 'none':
                     c.execute(
-                        'UPDATE pulses SET status="deleted" WHERE id=?', (pulse_id,))
+                        'UPDATE pulses SET status="deleted", missed_acknowledged=1 WHERE id=?', (pulse_id,))
                     cutoff = (datetime.now() - timedelta(days=30)).isoformat()
                     c.execute(
                         'DELETE FROM pulses WHERE status="deleted" AND scheduled_time < ?', (cutoff,))
@@ -178,22 +234,51 @@ class PulseTool(Tool):
                 except ValueError:
                     return "Error: new_time must be a valid ISO format string."
                 c.execute(
-                    'UPDATE pulses SET scheduled_time=?, status="pending", has_run=0 WHERE id=?', (new_time, pulse_id))
+                    'UPDATE pulses SET scheduled_time=?, status="pending", has_run=0, missed_acknowledged=0 WHERE id=?',
+                    (new_time, pulse_id),
+                )
                 msg = f"Success: Pulse ID {pulse_id} snoozed to {new_time}."
+            elif action == 'link':
+                new_goal_id = linked_goal_id if goal_id is None else str(goal_id).strip()
+                new_task_id = linked_task_id if task_id is None else str(task_id).strip()
+                c.execute(
+                    'UPDATE pulses SET goal_id=?, task_id=? WHERE id=?',
+                    (new_goal_id, new_task_id, pulse_id),
+                )
+                link_suffix = self._format_link_suffix(new_goal_id, new_task_id).strip()
+                if link_suffix:
+                    msg = f"Success: Pulse ID {pulse_id} linked to {link_suffix}."
+                else:
+                    msg = f"Success: Pulse ID {pulse_id} unlinked from Trajectory goals/tasks."
+            elif action == 'acknowledge_missed':
+                c.execute('UPDATE pulses SET missed_acknowledged=1 WHERE id=?', (pulse_id,))
+                msg = f"Success: Missed Pulse ID {pulse_id} acknowledged."
             elif action in ['cancel', 'cancelled']:
-                c.execute('UPDATE pulses SET status="cancelled" WHERE id=?',
+                c.execute('UPDATE pulses SET status="cancelled", missed_acknowledged=1 WHERE id=?',
                           (pulse_id,))
                 msg = f"Success: Pulse ID {pulse_id} marked as cancelled."
             else:
                 # complete
-                c.execute('UPDATE pulses SET status=? WHERE id=?',
+                c.execute('UPDATE pulses SET status=?, missed_acknowledged=1 WHERE id=?',
                           (action, pulse_id))
                 msg = f"Success: Pulse ID {pulse_id} marked as {action}."
 
             conn.commit()
-            return msg
         finally:
             conn.close()
+
+        if action == 'snooze' and (linked_goal_id or linked_task_id):
+            try:
+                from core.trajectory_manager import TrajectoryManager
+                agent_id = self.orchestrator.agent_id if self.orchestrator else None
+                TrajectoryManager(agent_id=agent_id).increment_deferral_for_link(
+                    goal_id=linked_goal_id,
+                    task_id=linked_task_id,
+                )
+            except Exception:
+                pass
+
+        return msg
 
     _manage_pulse = _update_pulse
 
@@ -212,7 +297,16 @@ class PulseTool(Tool):
         else:
             return dt + timedelta(days=1)
 
-    def _view_agenda(self, days_ahead: int = 7, **kwargs) -> str:
+    @staticmethod
+    def _format_link_suffix(goal_id: str, task_id: str) -> str:
+        parts = []
+        if goal_id:
+            parts.append(f"[goal:{goal_id}]")
+        if task_id:
+            parts.append(f"[task:{task_id}]")
+        return (" " + " ".join(parts)) if parts else ""
+
+    def _view_agenda(self, days_ahead: int = 7, include_missed: bool = False, **kwargs) -> str:
         try:
             days_ahead = int(days_ahead)
         except (ValueError, TypeError):
@@ -220,23 +314,35 @@ class PulseTool(Tool):
 
         now = datetime.now()
         end_date = now + timedelta(days=days_ahead)
+        missed_cutoff = now - timedelta(hours=72)
 
         conn = self._get_db()
         try:
             c = conn.cursor()
             c.execute('''
-                SELECT id, title, scheduled_time, recurrence, status
+                SELECT id, title, scheduled_time, recurrence, status,
+                       COALESCE(goal_id, ''), COALESCE(task_id, '')
                 FROM pulses 
                 WHERE status NOT IN ('deleted', 'missed', 'cancel', 'cancelled') AND scheduled_time <= ?
                 ORDER BY scheduled_time ASC
             ''', (end_date.isoformat(),))
             rows = c.fetchall()
+
+            c.execute('''
+                SELECT id, title, scheduled_time, COALESCE(goal_id, ''), COALESCE(task_id, '')
+                FROM pulses
+                WHERE status = 'missed' AND COALESCE(missed_acknowledged, 0) = 0
+                ORDER BY scheduled_time DESC
+            ''')
+            missed_rows = c.fetchall()
         finally:
             conn.close()
 
         items = []
         for row in rows:
-            p_id, title, sched, rec, status = row
+            p_id, title, sched, rec, status, goal_id, task_id = row
+            goal_id = str(goal_id or "").strip()
+            task_id = str(task_id or "").strip()
             try:
                 dt = datetime.fromisoformat(sched)
                 if dt.tzinfo is not None:
@@ -246,7 +352,7 @@ class PulseTool(Tool):
 
             if rec == 'none':
                 if (status == 'pending' and dt <= end_date) or (status in ('completed', 'complete') and now - timedelta(minutes=15) <= dt <= end_date):
-                    items.append((dt, p_id, title, status, rec))
+                    items.append((dt, p_id, title, status, rec, goal_id, task_id))
             else:
                 if status != 'pending':
                     continue
@@ -265,24 +371,54 @@ class PulseTool(Tool):
                 counter = 0
                 while curr <= end_date and counter < 1000:
                     if curr >= now - timedelta(minutes=15) or curr == dt:
-                        items.append((curr, p_id, title, status, rec))
+                        items.append((curr, p_id, title, status, rec, goal_id, task_id))
                     next_curr = self._next_recurrence_dt(curr, rec, target_day)
                     if next_curr <= curr:
                         break
                     curr = next_curr
                     counter += 1
 
+        missed_items = []
+        for m_row in missed_rows:
+            m_id, m_title, m_sched, m_goal_id, m_task_id = m_row
+            m_goal_id = str(m_goal_id or "").strip()
+            m_task_id = str(m_task_id or "").strip()
+            # Keep unlinked missed pulses out of default agenda to preserve existing clean-agenda
+            # contract (e.g. test_view_agenda_filters_cancelled_and_missed_pulses); surface all
+            # goal/task-linked unacknowledged missed pulses automatically, or all when include_missed=True.
+            if not include_missed and not (m_goal_id or m_task_id):
+                continue
+            try:
+                m_dt = datetime.fromisoformat(m_sched)
+                if m_dt.tzinfo is not None:
+                    m_dt = m_dt.astimezone().replace(tzinfo=None)
+            except Exception:
+                continue
+            if m_dt >= missed_cutoff:
+                missed_items.append((m_dt, m_id, m_title, m_goal_id, m_task_id))
+
+        missed_items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
         if not items:
-            return f"Your agenda is clear for the next {days_ahead} days."
+            agenda = [f"Your agenda is clear for the next {days_ahead} days."]
+        else:
+            # Chronological sort: by occurrence datetime, then pulse ID
+            items.sort(key=lambda x: (x[0], x[1]))
 
-        # Chronological sort: by occurrence datetime, then pulse ID
-        items.sort(key=lambda x: (x[0], x[1]))
+            agenda = [f"Upcoming Agenda (Next {days_ahead} days):"]
+            for dt, p_id, title, status, rec, goal_id, task_id in items:
+                sched_display = dt.strftime("%Y-%m-%d %H:%M")
+                rec_str = f" (Repeats: {rec})" if rec != 'none' else ""
+                link_str = self._format_link_suffix(goal_id, task_id)
+                agenda.append(
+                    f"[{p_id}] {sched_display} | {title} | Status: {status}{rec_str}{link_str}")
 
-        agenda = [f"Upcoming Agenda (Next {days_ahead} days):"]
-        for dt, p_id, title, status, rec in items:
-            sched_display = dt.strftime("%Y-%m-%d %H:%M")
-            rec_str = f" (Repeats: {rec})" if rec != 'none' else ""
-            agenda.append(
-                f"[{p_id}] {sched_display} | {title} | Status: {status}{rec_str}")
+        if missed_items:
+            agenda.append("")
+            agenda.append("Unacknowledged Missed Pulses (last 72h):")
+            for m_dt, m_id, m_title, m_goal_id, m_task_id in missed_items:
+                sched_display = m_dt.strftime("%Y-%m-%d %H:%M")
+                link_str = self._format_link_suffix(m_goal_id, m_task_id)
+                agenda.append(f"[{m_id}] {sched_display} | {m_title} | Status: missed{link_str}")
 
         return "\n".join(agenda)

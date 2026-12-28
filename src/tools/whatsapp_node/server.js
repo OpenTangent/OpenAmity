@@ -1,6 +1,7 @@
 const express = require('express');
 const puppeteer = (require.main === module) ? require('puppeteer') : null;
 const qrcode = require('qrcode-terminal');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
@@ -8,7 +9,121 @@ const { detectMediaFromBuffer } = require('./media_detect');
 
 const app = express();
 const port = parseInt(process.env.WHATSAPP_PORT || process.env.PORT, 10) || 3000;
+const bridgeAuthToken = (process.env.WA_BRIDGE_AUTH_TOKEN || '').trim();
+const expectedWaJsSha256 = (process.env.WA_JS_EXPECTED_SHA256 || '').trim().toLowerCase();
 
+function isAllowedLoopbackHost(hostHeader, listenPort) {
+    if (typeof hostHeader !== 'string') return false;
+    const trimmed = hostHeader.trim().toLowerCase();
+    if (!trimmed) return false;
+
+    let hostname = '';
+    let hostPort = null;
+    if (trimmed.startsWith('[')) {
+        const closeIdx = trimmed.indexOf(']');
+        if (closeIdx === -1) return false;
+        hostname = trimmed.slice(0, closeIdx + 1);
+        const rest = trimmed.slice(closeIdx + 1);
+        if (rest) {
+            if (!rest.startsWith(':')) return false;
+            hostPort = rest.slice(1);
+        }
+    } else {
+        const parts = trimmed.split(':');
+        if (parts.length > 2) return false;
+        hostname = parts[0];
+        if (parts.length === 2) {
+            hostPort = parts[1];
+        }
+    }
+
+    if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '[::1]') {
+        return false;
+    }
+
+    if (hostPort !== null) {
+        if (!/^\d+$/.test(hostPort)) return false;
+        const parsedPort = parseInt(hostPort, 10);
+        if (parsedPort < 1 || parsedPort > 65535) return false;
+        if (typeof listenPort === 'number' && listenPort > 0 && parsedPort !== listenPort) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function isAllowedLoopbackOrigin(originHeader) {
+    if (originHeader === undefined || originHeader === null || originHeader === '') {
+        return true;
+    }
+    if (typeof originHeader !== 'string') return false;
+    try {
+        const parsed = new URL(originHeader.trim());
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return false;
+        }
+        const host = parsed.hostname.toLowerCase();
+        return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch (e) {
+        return false;
+    }
+}
+
+function verifyBearerToken(authHeader, expectedToken) {
+    if (typeof authHeader !== 'string' || typeof expectedToken !== 'string' || !expectedToken) {
+        return false;
+    }
+    const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+    if (!match) return false;
+    const provided = match[1];
+    // Constant-time comparison via SHA-256 digests avoids leaking token length
+    const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
+    return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+function createAuthMiddleware(getExpectedToken, listenPort) {
+    return function bridgeAuthMiddleware(req, res, next) {
+        const hostHeader = req.headers ? req.headers.host : '';
+        if (!isAllowedLoopbackHost(hostHeader, listenPort)) {
+            return res.status(403).json({ error: 'Forbidden: invalid Host header' });
+        }
+        const originHeader = req.headers ? req.headers.origin : undefined;
+        if (!isAllowedLoopbackOrigin(originHeader)) {
+            return res.status(403).json({ error: 'Forbidden: cross-origin requests are not allowed' });
+        }
+        const expected = typeof getExpectedToken === 'function' ? getExpectedToken() : getExpectedToken;
+        if (!expected) {
+            return res.status(503).json({ error: 'Bridge authentication token not configured' });
+        }
+        const authHeader = req.headers ? req.headers.authorization : '';
+        if (!verifyBearerToken(authHeader, expected)) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+        return next();
+    };
+}
+
+function canUseChromiumSandbox() {
+    if (process.platform !== 'linux') return true;
+    if (process.env.FLATPAK_ID) return false;
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return false;
+    try {
+        if (fs.existsSync('/proc/sys/kernel/unprivileged_userns_clone')) {
+            const val = fs.readFileSync('/proc/sys/kernel/unprivileged_userns_clone', 'utf8').trim();
+            if (val === '0') return false;
+        }
+    } catch (e) {}
+    try {
+        if (fs.existsSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')) {
+            const val = fs.readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim();
+            if (val === '1') return false;
+        }
+    } catch (e) {}
+    return true;
+}
+
+app.use(createAuthMiddleware(() => bridgeAuthToken, port));
 app.use(express.json({ limit: '50mb' }));
 
 const dataDir = process.env.WHATSAPP_DATA_DIR || __dirname;
@@ -67,8 +182,22 @@ if (require.main === module) {
 function getWaJsSource() {
     if (fs.existsSync(customWaJsPath)) {
         try {
-            console.log(`Using custom hot-patched WA-JS from ${customWaJsPath}`);
-            return fs.readFileSync(customWaJsPath, 'utf8');
+            const rawBytes = fs.readFileSync(customWaJsPath);
+            if (expectedWaJsSha256) {
+                const actualHash = crypto.createHash('sha256').update(rawBytes).digest('hex').toLowerCase();
+                if (actualHash !== expectedWaJsSha256) {
+                    console.error(
+                        `Refusing custom WA-JS at ${customWaJsPath}: SHA-256 mismatch ` +
+                        `(expected ${expectedWaJsSha256}, got ${actualHash}). Falling back to bundled WA-JS.`
+                    );
+                } else {
+                    console.log(`Using verified custom WA-JS from ${customWaJsPath}`);
+                    return rawBytes.toString('utf8');
+                }
+            } else {
+                console.log(`Using custom hot-patched WA-JS from ${customWaJsPath}`);
+                return rawBytes.toString('utf8');
+            }
         } catch (e) {
             console.error(`Failed to read custom WA-JS at ${customWaJsPath}, falling back to bundled:`, e);
         }
@@ -1355,17 +1484,16 @@ async function startClient() {
     console.log('Starting WhatsApp Client with WPPConnect (WA-JS)...');
 
     const puppeteerArgs = [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
         '--disable-accelerated-2d-canvas',
         '--no-first-run',
         '--no-zygote',
         '--disable-gpu',
-        '--disable-web-security',
-        '--aggressive-cache-discard',
-        '--disable-features=IsolateOrigins,site-per-process'
+        '--aggressive-cache-discard'
     ];
+    if (!canUseChromiumSandbox()) {
+        puppeteerArgs.unshift('--no-sandbox', '--disable-setuid-sandbox');
+    }
 
     if (process.env.PUPPETEER_CACHE_DIR) {
         ensureExecutablePermissions(process.env.PUPPETEER_CACHE_DIR);
@@ -1428,8 +1556,9 @@ async function startClient() {
         const pages = await browser.pages();
         page = pages.length > 0 ? pages[0] : await browser.newPage();
 
-        await page.setUserAgent('Mozilla/5.0 (X-UA-Compatible; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
-        await page.setBypassCSP(true);
+        await page.setUserAgent({
+            userAgent: 'Mozilla/5.0 (X-UA-Compatible; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        });
 
         let lastProgressTime = Date.now();
 
@@ -1627,71 +1756,292 @@ async function forceShutdown() {
 
 // In-browser target resolution helper stringified
 const browserResolveTarget = `
-async function resolveTargetInBrowser(target) {
-    if (!target) return null;
-    if (target.includes('@c.us') || target.includes('@g.us') || target.includes('@newsletter')) return target;
-
-    // 1. Clean number matching
-    let cleanInput = target.replace(/[^\\d+]/g, '');
-    if (cleanInput.startsWith('0') && cleanInput.length === 10) {
-        cleanInput = '27' + cleanInput.substring(1);
+function serializeTargetWidInBrowser(w) {
+    if (!w) return '';
+    if (typeof w === 'string') return w.trim();
+    if (typeof w._serialized === 'string' && w._serialized.trim()) return w._serialized.trim();
+    if (w.id) {
+        const idStr = String(w.id).trim();
+        if (idStr.includes('@')) return idStr;
+        if (w.server) return idStr + '@' + String(w.server).trim();
+        return idStr;
     }
-    cleanInput = cleanInput.replace('+', '');
+    if (w.user && w.server) return String(w.user).trim() + '@' + String(w.server).trim();
+    return '';
+}
 
-    // 2. Query contact list
-    const contacts = await window.WPP.contact.list();
-    
-    // Direct phone matching
-    if (cleanInput.length >= 7) {
-        const byPhone = contacts.find(c => {
-            const user = (c.id && c.id.user) || '';
-            const pn = (c.phoneNumber && c.phoneNumber.user) || '';
-            return user === cleanInput || pn === cleanInput || user.endsWith(cleanInput) || cleanInput.endsWith(user);
-        });
-        if (byPhone && byPhone.id) {
-            return byPhone.id._serialized || byPhone.id;
+function normalizeTargetWidInBrowser(raw) {
+    let s = serializeTargetWidInBrowser(raw);
+    if (!s) return '';
+    if (s.includes('@s.whatsapp.net')) {
+        s = s.replace(/@s\\.whatsapp\\.net$/i, '@c.us');
+    }
+    if (s.endsWith('@c.us') || s.endsWith('@lid')) {
+        const atIdx = s.indexOf('@');
+        const userPart = s.slice(0, atIdx).split(':')[0];
+        s = userPart + s.slice(atIdx);
+    }
+    return s;
+}
+
+async function resolveExistingChatIdInBrowser(candidateId) {
+    const rawId = serializeTargetWidInBrowser(candidateId);
+    const normId = normalizeTargetWidInBrowser(candidateId);
+    if (!rawId && !normId) return null;
+
+    const tryGetChat = async (idToTry) => {
+        if (!idToTry || !window.WPP || !window.WPP.chat || typeof window.WPP.chat.get !== 'function') {
+            return null;
         }
-        
         try {
-            const exists = await window.WPP.contact.queryExists(cleanInput + '@c.us');
-            if (exists && exists.wid) {
-                return exists.wid._serialized || exists.wid;
+            const chat = await window.WPP.chat.get(idToTry);
+            if (chat) {
+                return serializeTargetWidInBrowser(chat.id) || idToTry;
+            }
+        } catch (e) {}
+        return null;
+    };
+
+    const direct = (await tryGetChat(rawId)) || (normId !== rawId ? await tryGetChat(normId) : null);
+    if (direct) return direct;
+
+    // Map between @c.us and @lid when WhatsApp Web migrated the chat JID
+    const lookupId = normId || rawId;
+    if (lookupId.endsWith('@c.us') || lookupId.endsWith('@lid')) {
+        try {
+            if (window.WPP && window.WPP.contact && typeof window.WPP.contact.getPnLidEntry === 'function') {
+                const entry = await window.WPP.contact.getPnLidEntry(lookupId);
+                if (entry) {
+                    const entryWid = (w, fallbackServer) => {
+                        if (!w) return '';
+                        if (typeof w === 'string') {
+                            const t = w.trim();
+                            return t.includes('@') ? normalizeTargetWidInBrowser(t) : (fallbackServer ? t + '@' + fallbackServer : t);
+                        }
+                        if (typeof w._serialized === 'string' && w._serialized.trim()) {
+                            return normalizeTargetWidInBrowser(w._serialized);
+                        }
+                        if (w.id) {
+                            const idStr = String(w.id).trim();
+                            if (idStr.includes('@')) return normalizeTargetWidInBrowser(idStr);
+                            const srv = w.server || fallbackServer;
+                            return srv ? (idStr + '@' + srv) : idStr;
+                        }
+                        if (w.user) {
+                            const srv = w.server || fallbackServer;
+                            return srv ? (String(w.user).trim() + '@' + srv) : String(w.user).trim();
+                        }
+                        return '';
+                    };
+                    const siblings = [
+                        entryWid(entry.lid, 'lid'),
+                        entryWid(entry.phoneNumber, 'c.us')
+                    ].filter(Boolean);
+                    for (const sib of siblings) {
+                        if (sib === rawId || sib === normId) continue;
+                        const found = await tryGetChat(sib);
+                        if (found) return found;
+                    }
+                }
             }
         } catch (e) {}
     }
 
-    // Exact name / pushname
-    let match = contacts.find(c => c.name === target || c.pushname === target);
-    if (!match) {
-        const lower = target.toLowerCase();
-        match = contacts.find(c => (c.name && c.name.toLowerCase() === lower) || (c.pushname && c.pushname.toLowerCase() === lower));
+    return null;
+}
+
+async function resolveTargetInBrowser(target) {
+    if (!target || typeof target !== 'string') return null;
+    const trimmed = target.trim();
+    if (!trimmed) return null;
+
+    // 0. Explicit JID handling (including @lid and @s.whatsapp.net)
+    if (trimmed.includes('@g.us') || trimmed.includes('@newsletter')) {
+        return trimmed;
     }
-    // Partial name
-    if (!match) {
-        const lower = target.toLowerCase();
-        const matches = contacts.filter(c => (c.name && c.name.toLowerCase().includes(lower)) || (c.pushname && c.pushname.toLowerCase().includes(lower)));
-        if (matches.length > 0) {
-            match = matches.find(m => ((m.id && m.id._serialized) || m.id || '').includes('@c.us')) || matches[0];
+    if (trimmed.includes('@c.us') || trimmed.includes('@s.whatsapp.net') || trimmed.includes('@lid')) {
+        const normalized = normalizeTargetWidInBrowser(trimmed);
+        const existing = await resolveExistingChatIdInBrowser(normalized);
+        return existing || normalized;
+    }
+
+    // 1. Clean number matching
+    let cleanInput = trimmed.replace(/[^\\d+]/g, '');
+    if (cleanInput.startsWith('0') && cleanInput.length === 10) {
+        cleanInput = '27' + cleanInput.substring(1);
+    }
+    cleanInput = cleanInput.replace(/\\+/g, '');
+
+    const matchesPhoneDigits = (val) => {
+        if (!val || cleanInput.length < 7) return false;
+        const digits = String(val).replace(/[^\\d]/g, '');
+        if (digits.length < 7) return false;
+        return digits === cleanInput || digits.endsWith(cleanInput) || cleanInput.endsWith(digits);
+    };
+
+    let contacts = [];
+    try {
+        if (window.WPP && window.WPP.contact && typeof window.WPP.contact.list === 'function') {
+            contacts = (await window.WPP.contact.list()) || [];
+        }
+    } catch (e) {}
+
+    let chats = [];
+    try {
+        if (window.WPP && window.WPP.chat && typeof window.WPP.chat.list === 'function') {
+            chats = (await window.WPP.chat.list()) || [];
+        }
+    } catch (e) {}
+
+    // Direct phone matching (preferring an existing chat, including @lid chats mapped via getPnLidEntry)
+    if (cleanInput.length >= 7) {
+        const directExisting = await resolveExistingChatIdInBrowser(cleanInput + '@c.us');
+        if (directExisting) {
+            return directExisting;
+        }
+
+        const phoneContacts = contacts.filter(c => {
+            if (!c) return false;
+            const user = (c.id && c.id.user) || '';
+            const pn = (c.phoneNumber && c.phoneNumber.user) || '';
+            return matchesPhoneDigits(user) || matchesPhoneDigits(pn);
+        });
+
+        for (const c of phoneContacts) {
+            const cid = serializeTargetWidInBrowser(c.id);
+            if (!cid) continue;
+            const existing = await resolveExistingChatIdInBrowser(cid);
+            if (existing) return existing;
+        }
+
+        let existsWid = null;
+        try {
+            if (window.WPP && window.WPP.contact && typeof window.WPP.contact.queryExists === 'function') {
+                const exists = await window.WPP.contact.queryExists(cleanInput + '@c.us');
+                if (exists && exists.wid) {
+                    existsWid = serializeTargetWidInBrowser(exists.wid);
+                    const existing = await resolveExistingChatIdInBrowser(existsWid);
+                    if (existing) return existing;
+                }
+            }
+        } catch (e) {}
+
+        for (const chat of chats) {
+            if (!chat || !chat.id) continue;
+            const chatUser = chat.id.user || '';
+            const chatPn = (chat.contact && chat.contact.phoneNumber && chat.contact.phoneNumber.user) || '';
+            if (matchesPhoneDigits(chatUser) || matchesPhoneDigits(chatPn)) {
+                return serializeTargetWidInBrowser(chat.id);
+            }
+        }
+
+        if (phoneContacts.length > 0) {
+            const preferred = phoneContacts.find(c => serializeTargetWidInBrowser(c.id).endsWith('@c.us')) || phoneContacts[0];
+            const cid = serializeTargetWidInBrowser(preferred.id);
+            if (cid) return cid;
+        }
+        if (existsWid) {
+            return existsWid;
         }
     }
 
-    if (match && match.id) {
-        return match.id._serialized || match.id;
+    // 2. Name / pushname / chat title matching
+    const lowerTarget = trimmed.toLowerCase();
+    const scoreNameMatch = (candidate) => {
+        if (!candidate || typeof candidate !== 'string') return -1;
+        const cTrim = candidate.trim();
+        if (!cTrim) return -1;
+        if (cTrim === trimmed) return 0;
+        const cLower = cTrim.toLowerCase();
+        if (cLower === lowerTarget) return 1;
+        if (cLower.startsWith(lowerTarget + ' ') || cLower.endsWith(' ' + lowerTarget) || cLower.includes(' ' + lowerTarget + ' ')) {
+            return 2;
+        }
+        if (cLower.includes(lowerTarget)) return 3;
+        return -1;
+    };
+
+    const bestScoreForLabels = (labels) => {
+        let best = -1;
+        for (const lbl of labels) {
+            const s = scoreNameMatch(lbl);
+            if (s !== -1 && (best === -1 || s < best)) {
+                best = s;
+            }
+        }
+        return best;
+    };
+
+    const chatById = new Map();
+    for (const chat of chats) {
+        const cid = serializeTargetWidInBrowser(chat && chat.id);
+        if (cid) chatById.set(cid, chat);
     }
 
-    // Check chat list
-    const chats = await window.WPP.chat.list();
-    let chatMatch = chats.find(c => c.name === target);
-    if (!chatMatch) {
-        const lower = target.toLowerCase();
-        chatMatch = chats.find(c => c.name && c.name.toLowerCase() === lower);
+    const candidateMap = new Map();
+    const recordCandidate = (chatId, hasChat, tier, recency) => {
+        if (!chatId) return;
+        const isGroup = chatId.endsWith('@g.us');
+        const prev = candidateMap.get(chatId);
+        if (!prev) {
+            candidateMap.set(chatId, { chatId, hasChat, tier, isGroup, recency: Number(recency) || 0 });
+            return;
+        }
+        const mergedHasChat = prev.hasChat || hasChat;
+        const mergedTier = Math.min(prev.tier, tier);
+        const mergedRecency = Math.max(prev.recency, Number(recency) || 0);
+        candidateMap.set(chatId, { chatId, hasChat: mergedHasChat, tier: mergedTier, isGroup, recency: mergedRecency });
+    };
+
+    // Search existing chats (groups + DMs)
+    for (const chat of chats) {
+        if (!chat || !chat.id) continue;
+        const cid = serializeTargetWidInBrowser(chat.id);
+        if (!cid || cid === 'status@broadcast') continue;
+        const cObj = chat.contact || {};
+        const score = bestScoreForLabels([
+            chat.name,
+            chat.formattedTitle,
+            cObj.name,
+            cObj.pushname,
+            cObj.shortName,
+            cObj.formattedName
+        ]);
+        if (score !== -1) {
+            recordCandidate(cid, true, score, chat.t || 0);
+        }
     }
-    if (!chatMatch) {
-        const lower = target.toLowerCase();
-        chatMatch = chats.find(c => c.name && c.name.toLowerCase().includes(lower));
+
+    // Search contacts and promote any that map to an existing chat (including @lid chats)
+    for (const c of contacts) {
+        if (!c || !c.id) continue;
+        const score = bestScoreForLabels([c.name, c.pushname, c.shortName, c.formattedName]);
+        if (score === -1) continue;
+        const rawCid = serializeTargetWidInBrowser(c.id);
+        if (!rawCid) continue;
+        const existingCid = await resolveExistingChatIdInBrowser(rawCid);
+        if (existingCid) {
+            const chatObj = chatById.get(existingCid);
+            recordCandidate(existingCid, true, score, (chatObj && chatObj.t) || 0);
+        } else {
+            recordCandidate(rawCid, false, score, 0);
+        }
     }
-    if (chatMatch && chatMatch.id) {
-        return chatMatch.id._serialized || chatMatch.id;
+
+    if (candidateMap.size > 0) {
+        const ranked = Array.from(candidateMap.values()).sort((a, b) => {
+            if (a.hasChat !== b.hasChat) return a.hasChat ? -1 : 1;
+            if (a.tier !== b.tier) return a.tier - b.tier;
+            if (a.tier >= 2 && a.isGroup !== b.isGroup) return a.isGroup ? 1 : -1;
+            if (a.recency !== b.recency) return b.recency - a.recency;
+            if (!a.hasChat) {
+                const aCus = a.chatId.endsWith('@c.us');
+                const bCus = b.chatId.endsWith('@c.us');
+                if (aCus !== bCus) return aCus ? -1 : 1;
+            }
+            return 0;
+        });
+        return ranked[0].chatId;
     }
 
     if (cleanInput.length >= 7) {
@@ -2106,11 +2456,158 @@ async function serializeMsgInBrowser(msg, chat) {
 
     const hasMedia = isMediaMsg;
 
+    let reactionsData = [];
+    if (msgIdStr) {
+        const serReactionWid = (w) => (w && (w._serialized || (typeof w === 'string' ? w : (w.id || '')))) || '';
+        const myReactionIds = new Set();
+        try {
+            if (window.WPP && window.WPP.conn && typeof window.WPP.conn.getMyUserId === 'function') {
+                myReactionIds.add(serReactionWid(window.WPP.conn.getMyUserId()));
+            }
+        } catch (e) {}
+        try {
+            if (window.WPP && window.WPP.conn && typeof window.WPP.conn.getMyUserLid === 'function') {
+                myReactionIds.add(serReactionWid(window.WPP.conn.getMyUserLid()));
+            }
+        } catch (e) {}
+        myReactionIds.delete('');
+
+        const resolveReactionSenderLabel = async (rawSender) => {
+            const sid = serReactionWid(rawSender);
+            if (!sid) return '';
+            if (myReactionIds.has(sid)) return 'You';
+            let label = '';
+            try {
+                if (window.WPP && window.WPP.contact && typeof window.WPP.contact.getPnLidEntry === 'function') {
+                    const entry = await window.WPP.contact.getPnLidEntry(sid);
+                    if (entry && entry.contact) {
+                        label = entry.contact.name || entry.contact.pushname || entry.contact.shortName || '';
+                    }
+                }
+            } catch (e) {}
+            if (!label) {
+                try {
+                    if (window.WPP && window.WPP.contact && typeof window.WPP.contact.get === 'function') {
+                        const c = await window.WPP.contact.get(sid);
+                        if (c) {
+                            label = c.name || c.pushname || c.shortName || c.formattedName || '';
+                        }
+                    }
+                } catch (e) {}
+            }
+            if (!label) {
+                label = sid.split('@')[0];
+            }
+            return label;
+        };
+
+        try {
+            if (msg.id && msg.hasReaction !== false) {
+                const h = window.WPP && window.WPP.loader && window.WPP.loader.loadModule && window.WPP.loader.loadModule('WAWebAddonHydrationUtils');
+                const mt = window.WPP && window.WPP.loader && window.WPP.loader.loadModule && window.WPP.loader.loadModule('WAWebMsgType');
+                if (h && typeof h.hydrateAddons === 'function') {
+                    await h.hydrateAddons({
+                        ids: [msg.id],
+                        hydrationType: (mt && mt.MSG_TYPE && mt.MSG_TYPE.REACTION) || 'reaction'
+                    });
+                }
+            }
+        } catch (e) {}
+
+        try {
+            if (window.WPP && window.WPP.chat && typeof window.WPP.chat.getReactions === 'function') {
+                const rxRes = await window.WPP.chat.getReactions(msgIdStr);
+                const rawGroups = (rxRes && Array.isArray(rxRes.reactions)) ? rxRes.reactions : [];
+                const emojiMap = new Map();
+
+                for (const grp of rawGroups) {
+                    if (!grp) continue;
+                    const groupEmoji = typeof grp.aggregateEmoji === 'string' ? grp.aggregateEmoji.trim() : '';
+                    const rawSenders = Array.isArray(grp.senders) ? grp.senders : [];
+                    if (rawSenders.length > 0) {
+                        for (const s of rawSenders) {
+                            if (!s) continue;
+                            if (typeof s.reactionText === 'string' && !s.reactionText.trim()) {
+                                continue;
+                            }
+                            const emoji = (typeof s.reactionText === 'string')
+                                ? s.reactionText.trim()
+                                : groupEmoji;
+                            if (!emoji) continue;
+                            if (!emojiMap.has(emoji)) {
+                                emojiMap.set(emoji, { emoji: emoji, senders: [], hasReactionByMe: false, count: 0 });
+                            }
+                            const bucket = emojiMap.get(emoji);
+                            const sid = serReactionWid(s.sender || s.senderUserJid);
+                            const isMe = Boolean(sid && myReactionIds.has(sid));
+                            if (isMe) bucket.hasReactionByMe = true;
+                            const senderLabel = await resolveReactionSenderLabel(s.sender || s.senderUserJid);
+                            if (senderLabel && !bucket.senders.includes(senderLabel)) {
+                                bucket.senders.push(senderLabel);
+                            }
+                            bucket.count = Math.max(bucket.count + 1, bucket.senders.length);
+                        }
+                    } else if (groupEmoji) {
+                        if (!emojiMap.has(groupEmoji)) {
+                            emojiMap.set(groupEmoji, {
+                                emoji: groupEmoji,
+                                senders: grp.hasReactionByMe ? ['You'] : [],
+                                hasReactionByMe: Boolean(grp.hasReactionByMe),
+                                count: grp.hasReactionByMe ? 1 : 0
+                            });
+                        }
+                    }
+                }
+
+                if (rxRes && rxRes.reactionByMe && typeof rxRes.reactionByMe.reactionText === 'string') {
+                    const myEmoji = rxRes.reactionByMe.reactionText.trim();
+                    if (myEmoji) {
+                        if (!emojiMap.has(myEmoji)) {
+                            emojiMap.set(myEmoji, { emoji: myEmoji, senders: ['You'], hasReactionByMe: true, count: 1 });
+                        } else {
+                            const bucket = emojiMap.get(myEmoji);
+                            bucket.hasReactionByMe = true;
+                            if (!bucket.senders.includes('You')) {
+                                bucket.senders.push('You');
+                            }
+                            bucket.count = Math.max(bucket.count, bucket.senders.length);
+                        }
+                    }
+                }
+
+                for (const entry of emojiMap.values()) {
+                    if (entry.emoji && entry.count > 0) {
+                        reactionsData.push(entry);
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    let resolvedTimestamp = null;
+    const tsCandidates = [
+        msg && msg.t,
+        msg && msg.timestamp,
+        msg && msg.__x_t,
+        msg && msg.attributes && msg.attributes.t,
+        msg && msg._data && msg._data.t,
+        msg && msg._data && msg._data.timestamp,
+        msg && msg.senderTimestampMs ? Math.floor(Number(msg.senderTimestampMs) / 1000) : null,
+        msg && msg._data && msg._data.senderTimestampMs ? Math.floor(Number(msg._data.senderTimestampMs) / 1000) : null,
+    ];
+    for (const rawTs of tsCandidates) {
+        const numTs = Number(rawTs);
+        if (Number.isFinite(numTs) && numTs > 0) {
+            resolvedTimestamp = numTs > 1e11 ? Math.floor(numTs / 1000) : Math.floor(numTs);
+            break;
+        }
+    }
+
     return {
         id: msgIdStr,
         chatId: chatIdStr,
         chatName: (chat && (chat.name || (chat.id && chat.id.user))) || '',
-        timestamp: msg.t || msg.timestamp || Math.floor(Date.now() / 1000),
+        timestamp: resolvedTimestamp,
         sender: fromStr,
         author: authorStr,
         senderName: senderName,
@@ -2123,7 +2620,8 @@ async function serializeMsgInBrowser(msg, chat) {
         type: msgType,
         location: locationData,
         contacts: contactData,
-        poll: pollData
+        poll: pollData,
+        reactions: reactionsData
     };
 }
 `;
@@ -2180,17 +2678,6 @@ app.get('/status', (req, res) => {
         initializing: isInitializing,
         error: lastInitError
     });
-});
-
-app.post('/eval', async (req, res) => {
-    if (!page) return res.status(503).json({ error: 'Browser not initialized' });
-    try {
-        const code = req.body.code;
-        const result = await page.evaluate(code);
-        res.json({ result });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
 });
 
 app.post('/update_engine', async (req, res) => {
@@ -2274,12 +2761,15 @@ app.post('/mark_read', async (req, res) => {
     if (!isReady || !page) return res.status(503).json({ error: 'Client not ready' });
     const { chatId } = req.body;
     try {
-        await page.evaluate(async (cid) => {
-            await window.WPP.chat.markIsRead(cid);
-            if (window.__openAmityUnreadSeen && typeof window.__openAmityUnreadSeen === 'object' && cid) {
-                delete window.__openAmityUnreadSeen[String(cid)];
+        await page.evaluate(async (cid, resolveHelper) => {
+            eval(resolveHelper);
+            const effectiveCid = (await resolveExistingChatIdInBrowser(cid)) || cid;
+            await window.WPP.chat.markIsRead(effectiveCid);
+            if (window.__openAmityUnreadSeen && typeof window.__openAmityUnreadSeen === 'object') {
+                if (cid) delete window.__openAmityUnreadSeen[String(cid)];
+                if (effectiveCid) delete window.__openAmityUnreadSeen[String(effectiveCid)];
             }
-        }, chatId);
+        }, chatId, browserResolveTarget);
         res.json({ success: true });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -2335,23 +2825,59 @@ app.get('/recent', async (req, res) => {
             if (t) {
                 const chatId = await resolveTargetInBrowser(t);
                 if (!chatId) return { error: `Target not found: ${t}` };
-                const chat = await window.WPP.chat.get(chatId);
-                const msgs = await window.WPP.chat.getMessages(chatId, { count: count });
-                for (const msg of msgs) {
-                    allMsgs.push(await serializeMsgInBrowser(msg, chat));
+                const existingChatId = await resolveExistingChatIdInBrowser(chatId);
+                if (!existingChatId) {
+                    return { messages: [] };
+                }
+                const chat = await window.WPP.chat.get(existingChatId);
+                let msgs = [];
+                try {
+                    msgs = (await window.WPP.chat.getMessages(existingChatId, { count: count })) || [];
+                } catch (err) {
+                    if (err && /chat not found/i.test(String(err.message || err))) {
+                        return { messages: [] };
+                    }
+                    throw err;
+                }
+                let lastKnownTs = 0;
+                for (let i = 0; i < msgs.length; i++) {
+                    const serialized = await serializeMsgInBrowser(msgs[i], chat);
+                    if (typeof serialized.timestamp === 'number' && serialized.timestamp > 0) {
+                        lastKnownTs = serialized.timestamp;
+                    }
+                    serialized._sortTs = (typeof serialized.timestamp === 'number' && serialized.timestamp > 0)
+                        ? serialized.timestamp
+                        : lastKnownTs;
+                    serialized._chatIdx = i;
+                    allMsgs.push(serialized);
                 }
             } else {
                 const chats = await window.WPP.chat.list({ count: 15 });
                 for (const chat of chats) {
-                    const msgs = await window.WPP.chat.getMessages(chat.id, { count: 5 });
-                    for (const msg of msgs) {
-                        allMsgs.push(await serializeMsgInBrowser(msg, chat));
+                    let msgs = [];
+                    try {
+                        msgs = (await window.WPP.chat.getMessages(chat.id, { count: 5 })) || [];
+                    } catch (err) {
+                        continue;
+                    }
+                    let lastKnownTs = 0;
+                    for (let i = 0; i < msgs.length; i++) {
+                        const serialized = await serializeMsgInBrowser(msgs[i], chat);
+                        if (typeof serialized.timestamp === 'number' && serialized.timestamp > 0) {
+                            lastKnownTs = serialized.timestamp;
+                        }
+                        serialized._sortTs = (typeof serialized.timestamp === 'number' && serialized.timestamp > 0)
+                            ? serialized.timestamp
+                            : lastKnownTs;
+                        serialized._chatIdx = i;
+                        allMsgs.push(serialized);
                     }
                 }
             }
 
-            allMsgs.sort((a, b) => b.timestamp - a.timestamp);
-            return { messages: allMsgs.slice(0, count) };
+            allMsgs.sort((a, b) => (b._sortTs - a._sortTs) || (b._chatIdx - a._chatIdx));
+            const trimmed = allMsgs.slice(0, count).map(({ _sortTs, _chatIdx, ...rest }) => rest);
+            return { messages: trimmed };
         }, target, n, browserResolveTarget, browserSerializeMessage);
 
         if (messagesData.error) {
@@ -2368,7 +2894,7 @@ app.get('/recent', async (req, res) => {
         res.json({ messages: msgs });
     } catch (e) {
         console.error('Recent extraction failed via WA-JS:', e);
-        res.status(500).json({ error: 'Protocol mismatch: Waiting for WA-JS update.', details: e.message });
+        res.status(500).json({ error: 'Recent messages extraction failed via WA-JS.', details: e.message });
     }
 });
 
@@ -2378,17 +2904,37 @@ app.get('/recent/:chatId', async (req, res) => {
     const targetChatId = req.params.chatId;
 
     try {
-        const messagesData = await page.evaluate(async (cid, count, serializeHelper) => {
+        const messagesData = await page.evaluate(async (cid, count, resolveHelper, serializeHelper) => {
+            eval(resolveHelper);
             eval(serializeHelper);
-            const chat = await window.WPP.chat.get(cid);
-            const msgs = await window.WPP.chat.getMessages(cid, { count: count });
-            let allMsgs = [];
-            for (const msg of msgs) {
-                allMsgs.push(await serializeMsgInBrowser(msg, chat));
+            const effectiveChatId = await resolveExistingChatIdInBrowser(cid);
+            if (!effectiveChatId) return [];
+            const chat = await window.WPP.chat.get(effectiveChatId);
+            let msgs = [];
+            try {
+                msgs = (await window.WPP.chat.getMessages(effectiveChatId, { count: count })) || [];
+            } catch (err) {
+                if (err && /chat not found/i.test(String(err.message || err))) {
+                    return [];
+                }
+                throw err;
             }
-            allMsgs.sort((a, b) => b.timestamp - a.timestamp);
-            return allMsgs;
-        }, targetChatId, n, browserSerializeMessage);
+            let allMsgs = [];
+            let lastKnownTs = 0;
+            for (let i = 0; i < msgs.length; i++) {
+                const serialized = await serializeMsgInBrowser(msgs[i], chat);
+                if (typeof serialized.timestamp === 'number' && serialized.timestamp > 0) {
+                    lastKnownTs = serialized.timestamp;
+                }
+                serialized._sortTs = (typeof serialized.timestamp === 'number' && serialized.timestamp > 0)
+                    ? serialized.timestamp
+                    : lastKnownTs;
+                serialized._chatIdx = i;
+                allMsgs.push(serialized);
+            }
+            allMsgs.sort((a, b) => (b._sortTs - a._sortTs) || (b._chatIdx - a._chatIdx));
+            return allMsgs.map(({ _sortTs, _chatIdx, ...rest }) => rest);
+        }, targetChatId, n, browserResolveTarget, browserSerializeMessage);
 
         for (const msg of messagesData) {
             if (msg.hasMedia) {
@@ -2399,7 +2945,7 @@ app.get('/recent/:chatId', async (req, res) => {
         res.json({ messages: messagesData });
     } catch (e) {
         console.error('Recent chatId extraction failed via WA-JS:', e);
-        res.status(500).json({ error: 'Protocol mismatch: Waiting for WA-JS update.', details: e.message });
+        res.status(500).json({ error: 'Recent chat extraction failed via WA-JS.', details: e.message });
     }
 });
 
@@ -2933,8 +3479,8 @@ app.get('/media/:msgId', async (req, res) => {
 });
 
 if (require.main === module) {
-    server = app.listen(port, () => {
-        console.log(`WhatsApp WA-JS Bridge running on port ${port}`);
+    server = app.listen(port, '127.0.0.1', () => {
+        console.log(`WhatsApp WA-JS Bridge running on 127.0.0.1:${port}`);
     });
 
     process.on('SIGTERM', () => {
@@ -2944,6 +3490,12 @@ if (require.main === module) {
 }
 
 module.exports = {
+    app,
+    isAllowedLoopbackHost,
+    isAllowedLoopbackOrigin,
+    verifyBearerToken,
+    createAuthMiddleware,
+    canUseChromiumSandbox,
     browserMentionHelper,
     browserMessageVisibilityHelper,
     browserResolveTarget,

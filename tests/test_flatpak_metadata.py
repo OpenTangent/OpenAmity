@@ -578,7 +578,7 @@ def test_reconcile_python_requirements_detects_changed_specifier_extras_or_runti
     mod = _load_sync_requirements_module(repo_root)
     pyreq_file = tmp_path / "python3-requirements.json"
     original_text = json.dumps(
-        _make_pyreq_payload([("anthropic", "anthropic>=2.6.0"), ("camoufox", "camoufox[geoip]>=0.5.9")]),
+        _make_pyreq_payload([("anthropic", "anthropic>=2.6.0"), ("camoucat", "camoucat[geoip]>=0.5.12")]),
         indent=4,
     ) + "\n"
     pyreq_file.write_text(original_text, encoding="utf-8")
@@ -586,7 +586,7 @@ def test_reconcile_python_requirements_detects_changed_specifier_extras_or_runti
     req_file = tmp_path / "requirements.txt"
 
     # 1. Version bump on existing package
-    req_file.write_text("anthropic>=2.7.0\ncamoufox[geoip]>=0.5.9\n", encoding="utf-8")
+    req_file.write_text("anthropic>=2.7.0\ncamoucat[geoip]>=0.5.12\n", encoding="utf-8")
     status, details = mod.reconcile_python_requirements(
         str(req_file), str(pyreq_file), runtime_packages={}
     )
@@ -594,15 +594,15 @@ def test_reconcile_python_requirements_detects_changed_specifier_extras_or_runti
     assert "anthropic>=2.7.0" in details
 
     # 2. Extras changed on existing package
-    req_file.write_text("anthropic>=2.6.0\ncamoufox>=0.5.9\n", encoding="utf-8")
+    req_file.write_text("anthropic>=2.6.0\ncamoucat>=0.5.12\n", encoding="utf-8")
     status, details = mod.reconcile_python_requirements(
         str(req_file), str(pyreq_file), runtime_packages={}
     )
     assert status == "needs_regen"
-    assert "camoufox>=0.5.9" in details
+    assert "camoucat>=0.5.12" in details
 
     # 3. Tightened runtime-provided package
-    req_file.write_text("anthropic>=2.6.0\ncamoufox[geoip]>=0.5.9\nmarkdown>=99.0\n", encoding="utf-8")
+    req_file.write_text("anthropic>=2.6.0\ncamoucat[geoip]>=0.5.12\nmarkdown>=99.0\n", encoding="utf-8")
     status, details = mod.reconcile_python_requirements(
         str(req_file), str(pyreq_file), runtime_packages={"Markdown": "3.11.2"}
     )

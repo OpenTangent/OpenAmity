@@ -397,6 +397,11 @@ class OrganRuntime:
         res = self._call("get_instrument_health_snapshot", default={})
         return dict(res) if isinstance(res, dict) else {}
 
+    def get_pulse_momentum_snapshot(self) -> Dict[str, Any]:
+        self._require("interoception")
+        res = self._call("get_pulse_momentum_snapshot", default={})
+        return dict(res) if isinstance(res, dict) else {}
+
     def get_substrate_info(self) -> Optional[SubstrateSnapshot]:
         self._require("interoception")
         return self._call("get_substrate_info", default=None)
@@ -689,6 +694,14 @@ def create_organ_runtime(
             with open(traj_path, "r", encoding="utf-8") as fh:
                 data = _json.load(fh)
             return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _get_pulse_momentum_snapshot() -> Dict[str, Any]:
+        try:
+            from core.interoception import collect_pulse_momentum_snapshot
+            pulses_db = os.path.join(paths.get_base_dir_for(eff_agent_id), "pulses.db")
+            return collect_pulse_momentum_snapshot(pulses_db)
         except Exception:
             return {}
 
@@ -1332,6 +1345,7 @@ def create_organ_runtime(
         "get_graph_tensions": _get_graph_tensions,
         "get_last_dialectical_diagnostics": _get_last_dialectical_diagnostics,
         "get_trajectory_snapshot": _get_trajectory_snapshot,
+        "get_pulse_momentum_snapshot": _get_pulse_momentum_snapshot,
         "get_perception_snapshot": _get_perception_snapshot,
         "get_perception_trace": _get_perception_trace,
         "record_perception_trace": _record_perception_trace,

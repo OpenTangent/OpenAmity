@@ -3,6 +3,7 @@ from core.base_cognitive_worker import (
     SubstrateSnapshot,
     TurnUsage,
     compute_effective_billed_tokens,
+    get_cache_billing_multipliers,
     safe_nonneg_int,
 )
 from core.media_type import audio_format_for_mime, detect_mime_type
@@ -12,6 +13,7 @@ from core.prompt_context import (
     inject_static_worker_instructions,
 )
 import os
+import re
 import base64
 import mimetypes
 import time
@@ -19,7 +21,6 @@ import uuid
 import threading
 import logging
 import json
-from dotenv import load_dotenv
 from core.events import Signal
 from core.settings_manager import SettingsManager
 
@@ -29,13 +30,13 @@ except ImportError:
     openai = None
 
 # Load environment variables
-load_dotenv()
 
 
 def _convert_schema_types(schema):
     if isinstance(schema, dict):
         new_schema = {}
-        for k, v in schema.items():
+        for k in sorted(schema.keys(), key=str):
+            v = schema[k]
             if k == "type" and isinstance(v, str):
                 new_schema[k] = v.lower()
             elif isinstance(v, (dict, list)):
@@ -46,6 +47,67 @@ def _convert_schema_types(schema):
     elif isinstance(schema, list):
         return [_convert_schema_types(item) for item in schema]
     return schema
+
+
+_GPT_VERSION_RE = re.compile(r"(?:^|/)gpt-(\d+)(?:\.(\d+))?(?=$|[^0-9])")
+
+
+def _is_gpt_56_or_later(model_id: str) -> bool:
+    """Returns True for GPT-5.6+, GPT-6*, and later OpenAI GPT models."""
+    m = str(model_id or "").strip().lower()
+    if not m:
+        return False
+    match = _GPT_VERSION_RE.search(m)
+    if not match:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return (major, minor) >= (5, 6)
+
+
+def _supports_pre_56_cache_retention(model_id: str) -> bool:
+    """Returns True for pre-5.6 models supporting prompt_cache_retention='24h' (gpt-4.1, gpt-5..5.5)."""
+    m = str(model_id or "").strip().lower()
+    if not m or _is_gpt_56_or_later(m):
+        return False
+    match = _GPT_VERSION_RE.search(m)
+    if not match:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return (major, minor) == (4, 1) or (major == 5 and minor <= 5)
+
+
+def _is_reasoning_model(model_id: str) -> bool:
+    m = str(model_id or "").strip().lower()
+    return any(p in m for p in ("o1", "o3", "o4", "gpt-5", "gpt-6")) or _is_gpt_56_or_later(m)
+
+
+def _supports_none_reasoning_effort(model_id: str) -> bool:
+    m = str(model_id or "").strip().lower()
+    return ("gpt-5" in m) or ("gpt-6" in m) or _is_gpt_56_or_later(m)
+
+
+def _supports_xhigh_reasoning_effort(model_id: str) -> bool:
+    return _is_gpt_56_or_later(model_id)
+
+
+def _map_openai_reasoning_effort(thinking_level: str, model_name: str):
+    """Maps cognitive tier effort level to OpenAI reasoning_effort for supported models."""
+    if not _is_reasoning_model(model_name):
+        return None
+    lvl = str(thinking_level or "").strip().lower()
+    if lvl in ("off", "none", "disabled"):
+        return "none" if _supports_none_reasoning_effort(model_name) else None
+    if lvl in ("low", "medium", "high"):
+        return lvl
+    if lvl == "max":
+        return "xhigh" if _supports_xhigh_reasoning_effort(model_name) else "high"
+    return None
+
+
+def _supports_audio_input(model_id: str) -> bool:
+    return "-audio-" in str(model_id or "").lower()
 
 
 def _convert_to_openai_tool(genai_tool):
@@ -110,9 +172,10 @@ def _measure_trailing_tool_input_chars(history: list) -> int:
 
 
 class FunctionCallObject:
-    def __init__(self, name, args):
+    def __init__(self, name, args, parse_error=None):
         self.name = name
         self.args = args
+        self.parse_error = parse_error
 
 
 class ChatGptWorker(BaseCognitiveWorker):
@@ -150,28 +213,43 @@ class ChatGptWorker(BaseCognitiveWorker):
                     "Missing OpenAI API Key. Please check settings.")
         else:
             try:
-                self.client = openai.OpenAI(api_key=self.api_key)
+                self.client = openai.OpenAI(api_key=self.api_key, base_url="https://api.openai.com/v1", timeout=180.0)
                 self.available = True
             except Exception as e:
                 self.last_error = f"Error initializing OpenAI Client: {e}"
                 logging.error(self.last_error, exc_info=True)
                 self.error_occurred.emit(f"Client Init Error: {e}")
 
+        from core.cognitive_tiers import PROVIDER_TIER_DEFAULTS
+        chatgpt_defaults = PROVIDER_TIER_DEFAULTS.get("chatgpt", {})
+        default_balanced = chatgpt_defaults.get("balanced", ("gpt-6-astra", "low"))[0]
+        default_light = chatgpt_defaults.get("light", ("gpt-6-luna", "low"))[0]
+
         self.running = False
         self.is_processing = False
         self._abort_flag = False
+        self._history_lock = threading.RLock()
         self.sys_instruct = None
         self.tools = None
         self.openai_tools = None
         self.history = []
         self.consumed_tool_call_ids = set()
-        self.current_model = "gpt-5.6-terra"
+        self.primary_model = default_balanced
+        self.light_model = default_light
+        self.current_model = default_balanced
         self._pending_tool_input_chars = 0
         self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Audio STT setup
         from core.local_stt import LocalSTT
         self.local_stt = LocalSTT()
+
+    def _get_history_lock(self) -> threading.RLock:
+        lock = getattr(self, "_history_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._history_lock = lock
+        return lock
 
     def is_running(self):
         return self.running
@@ -192,32 +270,28 @@ class ChatGptWorker(BaseCognitiveWorker):
         self.tools = tools
         self.openai_tools = []
         if self.tools:
-            for t in self.tools:
-                self.openai_tools.append(_convert_to_openai_tool(t))
+            converted_tools = [_convert_to_openai_tool(t) for t in self.tools]
+            converted_tools.sort(key=lambda item: str((item.get("function") or {}).get("name", "")))
+            self.openai_tools = converted_tools
 
         if clear_history:
-            self.history = []
-            self.consumed_tool_call_ids = set()
+            with self._get_history_lock():
+                self.history = []
+                self.consumed_tool_call_ids = set()
             self._pending_tool_input_chars = 0
             self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
+            self._reset_media_culling_state()
         elif not getattr(self, "_openai_cache_key", None):
             self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
 
         # Determine model
-        is_low_token = self.settings.get("core.low-token-mode", False)
-        primary_model = self.settings.get("core.chatgpt.model", "")
-        if not primary_model:
-            legacy = self.settings.get("core.chatgpt.chatgpt-models", ["gpt-6-astra"])
-            primary_model = legacy[0] if isinstance(legacy, list) and legacy else "gpt-6-astra"
-
-        light_model = self.settings.get("core.chatgpt.light-model", "")
-        if not light_model:
-            legacy_l = self.settings.get("core.chatgpt.light-models", ["gpt-6-luna"])
-            light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "gpt-6-luna"
-
-        self.primary_model = primary_model
-        self.light_model = light_model
-        self.current_model = light_model if is_low_token else primary_model
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "chatgpt")
+        is_low_token = tier_cfg["is_low_token"]
+        self.active_tier = tier_cfg["tier"]
+        self.primary_model = tier_cfg["model"]
+        self.light_model = tier_cfg["light_model"]
+        self.current_model = tier_cfg["model"]
         self._light_fallback_active = bool(is_low_token)
         self._fallback_reason = "low-token-mode" if is_low_token else ""
 
@@ -227,8 +301,10 @@ class ChatGptWorker(BaseCognitiveWorker):
 
     def get_session_history(self) -> list:
         """Exports active chat history into a normalized list of turns."""
+        with self._get_history_lock():
+            history_snapshot = list(self.history)
         messages = []
-        for m in self.history:
+        for m in history_snapshot:
             role = m.get("role", "user")
             raw_c = m.get("content", "") or ""
             text_parts = []
@@ -265,17 +341,21 @@ class ChatGptWorker(BaseCognitiveWorker):
     def set_session_history(self, messages: list):
         """Restores chat history with native tool calls from cached turns."""
         from core.session_cache import restore_openai_session_history
-        self.history, self.consumed_tool_call_ids = restore_openai_session_history(
-            messages, close_trailing_user=True
-        )
+        with self._get_history_lock():
+            self.history, self.consumed_tool_call_ids = restore_openai_session_history(
+                messages, close_trailing_user=True
+            )
+        self._reset_media_culling_state()
 
     def stop_session(self):
         self.running = False
-        self.history = []
-        self.consumed_tool_call_ids = set()
+        with self._get_history_lock():
+            self.history = []
+            self.consumed_tool_call_ids = set()
         self._pending_tool_input_chars = 0
         self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
         self._clear_turn_effort_override()
+        self._reset_media_culling_state()
         logging.info("ChatGPT SDK session stopped.")
 
     def abort(self):
@@ -285,10 +365,12 @@ class ChatGptWorker(BaseCognitiveWorker):
 
     def get_substrate_info(self) -> SubstrateSnapshot:
         is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
-        configured = str(self.settings.get("core.chatgpt.thinking-level", "low")).lower() if self.settings else "low"
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "chatgpt")
+        configured = tier_cfg["thinking_level"]
         effective_level = self._get_effective_thinking_level(configured)
-        primary = getattr(self, "primary_model", None) or (self.settings.get("core.chatgpt.model", "gpt-6-astra") if self.settings else "gpt-6-astra")
-        light = getattr(self, "light_model", None) or (self.settings.get("core.chatgpt.light-model", "gpt-6-luna") if self.settings else "gpt-6-luna")
+        primary = getattr(self, "primary_model", None) or tier_cfg["model"]
+        light = getattr(self, "light_model", None) or tier_cfg["light_model"]
         active = self.current_model or (light if is_low_token else primary)
         fallback_active = bool(getattr(self, "_light_fallback_active", False) or is_low_token or (active == light and light != primary))
         reason = getattr(self, "_fallback_reason", "")
@@ -368,7 +450,7 @@ class ChatGptWorker(BaseCognitiveWorker):
         # Handle Audio files (native multimodal input for audio models, LocalSTT for standard models)
         if (mime_type and mime_type.startswith("audio/")) or ext in [".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus", ".aac"]:
             active_model = getattr(self, "current_model", "") or ""
-            if "-audio-" not in active_model.lower():
+            if not _supports_audio_input(active_model):
                 transcription = None
                 try:
                     from core.local_stt import LocalSTT
@@ -456,34 +538,15 @@ class ChatGptWorker(BaseCognitiveWorker):
         return self._prepare_media_block(image_path, detail=detail)
 
     def _cull_old_media(self) -> int:
-        # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
-        culled_count = 0
-        culled_types = []
-        culled_bytes = 0
-        if len(self.history) > 4:
-            for i in range(len(self.history) - 4):
-                msg = self.history[i]
-                if msg.get("role") == "user" and isinstance(msg.get("content"), list):
-                    new_content = []
-                    modified = False
-                    for part in msg["content"]:
-                        if isinstance(part, dict) and part.get("type") in ("image_url", "file", "input_audio"):
-                            ptype = part.get("type")
-                            culled_types.append("image" if ptype == "image_url" else ("audio" if ptype == "input_audio" else "file"))
-                            culled_bytes += self._estimate_media_part_bytes(part)
-                            culled_count += 1
-                            new_content.append({
-                                "type": "text",
-                                "text": "[Media attachment automatically culled to save tokens/memory]"
-                            })
-                            modified = True
-                        else:
-                            new_content.append(part)
-                    if modified:
-                        msg["content"] = new_content
-        if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
-        return culled_count
+        """Run unified prompt-cache-aware media culling across active history."""
+        with self._get_history_lock():
+            res = self._run_media_cull_sweep(
+                self.history,
+                history_format="openai",
+                collapse_text_only=False,
+                notify_dict_history=True,
+            )
+        return int(res.culled_count)
 
     def _cull_media_from_history(self):
         return self._cull_old_media()
@@ -501,70 +564,78 @@ class ChatGptWorker(BaseCognitiveWorker):
 
         attached_media = []
         appended_tool_chars = 0
-        for name, response in responses:
-            clean_resp = dict(response) if isinstance(response, dict) else {"result": str(response)}
-            if 'media' in clean_resp:
-                media_val = clean_resp.pop('media')
-                if isinstance(media_val, list):
-                    attached_media.extend(media_val)
-                elif isinstance(media_val, str):
-                    attached_media.append(media_val)
+        with self._get_history_lock():
+            for name, response in responses:
+                clean_resp = dict(response) if isinstance(response, dict) else {"result": str(response)}
+                if 'media' in clean_resp:
+                    media_val = clean_resp.pop('media')
+                    if isinstance(media_val, list):
+                        for m_item in media_val:
+                            attached_media.append((name, m_item))
+                    elif isinstance(media_val, str):
+                        attached_media.append((name, media_val))
 
-            tool_call_id = None
-            for msg in reversed(self.history):
-                if msg.get("role") == "assistant" and "tool_calls" in msg:
-                    for tc in msg["tool_calls"]:
-                        func = tc.get("function", {})
-                        if func.get("name") == name:
-                            tid = tc.get("id")
-                            if tid not in self.consumed_tool_call_ids:
-                                tool_call_id = tid
-                                break
-                if tool_call_id:
-                    break
+                tool_call_id = None
+                for msg in reversed(self.history):
+                    if msg.get("role") == "assistant" and "tool_calls" in msg:
+                        for tc in msg["tool_calls"]:
+                            func = tc.get("function", {})
+                            if func.get("name") == name:
+                                tid = tc.get("id")
+                                if tid not in self.consumed_tool_call_ids:
+                                    tool_call_id = tid
+                                    break
+                    if tool_call_id:
+                        break
 
-            if not tool_call_id:
-                tool_call_id = f"call_{name}_{uuid.uuid4().hex[:8]}"
+                if not tool_call_id:
+                    tool_call_id = f"call_{name}_{uuid.uuid4().hex[:8]}"
 
-            self.consumed_tool_call_ids.add(tool_call_id)
+                self.consumed_tool_call_ids.add(tool_call_id)
 
-            serialized_resp = json.dumps(clean_resp)
-            appended_tool_chars += len(serialized_resp)
-            self.history.append({
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": serialized_resp
-            })
-
-        if attached_media:
-            is_low_token = self.settings.get("core.low-token-mode", False)
-            if is_low_token:
-                skip_msg = "[Tool media attachments skipped: Low Token Mode is active]"
-                appended_tool_chars += len(skip_msg)
+                serialized_resp = json.dumps(clean_resp, default=str)
+                appended_tool_chars += len(serialized_resp)
                 self.history.append({
-                    "role": "user",
-                    "content": skip_msg
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": serialized_resp
                 })
-            else:
-                user_content_blocks = [
-                    {"type": "text", "text": "[Attached media from tool execution]:"}
-                ]
-                for m_path in attached_media:
-                    try:
-                        media_block = self._prepare_media_block(m_path)
-                        if media_block:
-                            user_content_blocks.append(media_block)
-                    except Exception as e:
-                        logging.warning(f"Failed to attach tool media for ChatGPT {m_path}: {e}")
-                        user_content_blocks.append({
-                            "type": "text",
-                            "text": f"[Error attaching media {m_path}: {e}]"
-                        })
-                appended_tool_chars += _measure_message_content_chars(user_content_blocks)
-                self.history.append({
-                    "role": "user",
-                    "content": user_content_blocks
-                })
+
+            if attached_media:
+                is_low_token = self.settings.get("core.low-token-mode", False)
+                if is_low_token:
+                    skip_msg = "[Tool media attachments skipped: Low Token Mode is active]"
+                    appended_tool_chars += len(skip_msg)
+                    self.history.append({
+                        "role": "user",
+                        "content": skip_msg
+                    })
+                else:
+                    user_content_blocks = [
+                        {"type": "text", "text": "[Attached media from tool execution]:"}
+                    ]
+                    for tool_name, m_path in attached_media:
+                        try:
+                            media_block = self._prepare_media_block(m_path)
+                            if media_block:
+                                if isinstance(media_block, dict) and media_block.get("type") in ("image_url", "file", "input_audio"):
+                                    self._register_media_attachment(
+                                        media_block,
+                                        path=m_path,
+                                        source_tool=tool_name,
+                                    )
+                                user_content_blocks.append(media_block)
+                        except Exception as e:
+                            logging.warning(f"Failed to attach tool media for ChatGPT {m_path}: {e}")
+                            user_content_blocks.append({
+                                "type": "text",
+                                "text": f"[Error attaching media {m_path}: {e}]"
+                            })
+                    appended_tool_chars += _measure_message_content_chars(user_content_blocks)
+                    self.history.append({
+                        "role": "user",
+                        "content": user_content_blocks
+                    })
 
         self._pending_tool_input_chars = appended_tool_chars
 
@@ -577,42 +648,43 @@ class ChatGptWorker(BaseCognitiveWorker):
         'tool' messages responding to each 'tool_call_id' before any subsequent
         user or assistant message, or before the end of history.
         """
-        new_history = []
-        i = 0
-        n = len(self.history)
-        while i < n:
-            msg = self.history[i]
-            if msg.get("role") == "assistant" and not msg.get("tool_calls") and msg.get("content") is None:
-                msg["content"] = ""
-            new_history.append(msg)
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected_ids = [tc.get("id") for tc in msg["tool_calls"] if isinstance(tc, dict) and tc.get("id")]
-                answered_ids = set()
-                j = i + 1
-                while j < n and self.history[j].get("role") == "tool":
-                    tool_msg = self.history[j]
-                    t_id = tool_msg.get("tool_call_id")
-                    if t_id:
-                        answered_ids.add(t_id)
-                    new_history.append(tool_msg)
-                    j += 1
+        with self._get_history_lock():
+            new_history = []
+            i = 0
+            n = len(self.history)
+            while i < n:
+                msg = self.history[i]
+                if msg.get("role") == "assistant" and not msg.get("tool_calls") and msg.get("content") is None:
+                    msg["content"] = ""
+                new_history.append(msg)
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    expected_ids = [tc.get("id") for tc in msg["tool_calls"] if isinstance(tc, dict) and tc.get("id")]
+                    answered_ids = set()
+                    j = i + 1
+                    while j < n and self.history[j].get("role") == "tool":
+                        tool_msg = self.history[j]
+                        t_id = tool_msg.get("tool_call_id")
+                        if t_id:
+                            answered_ids.add(t_id)
+                        new_history.append(tool_msg)
+                        j += 1
 
-                for tid in expected_ids:
-                    if tid not in answered_ids:
-                        dummy_resp = {
-                            "role": "tool",
-                            "tool_call_id": tid,
-                            "content": json.dumps({"result": "[Action cancelled or interrupted by system]"})
-                        }
-                        new_history.append(dummy_resp)
-                        self.consumed_tool_call_ids.add(tid)
-                        logging.warning(
-                            f"ChatGPTWorker synthesized dummy tool response for unfulfilled tool_call_id: {tid}")
+                    for tid in expected_ids:
+                        if tid not in answered_ids:
+                            dummy_resp = {
+                                "role": "tool",
+                                "tool_call_id": tid,
+                                "content": json.dumps({"result": "[Action cancelled or interrupted by system]"})
+                            }
+                            new_history.append(dummy_resp)
+                            self.consumed_tool_call_ids.add(tid)
+                            logging.warning(
+                                f"ChatGPTWorker synthesized dummy tool response for unfulfilled tool_call_id: {tid}")
 
-                i = j - 1
-            i += 1
+                    i = j - 1
+                i += 1
 
-        self.history = new_history
+            self.history = new_history
 
     def _process_thought(self, prompt=None, image_path=None, yolo=False, audio_path=None):
         from core.logger_config import agent_id_var
@@ -630,10 +702,12 @@ class ChatGptWorker(BaseCognitiveWorker):
 
     def _process_thought_inner(self, prompt=None, image_path=None, yolo=False, audio_path=None):
 
-        history_snapshot_len = len(self.history)
+        with self._get_history_lock():
+            history_snapshot_len = len(self.history)
         is_low_token = self.settings.get("core.low-token-mode", False)
 
         if prompt is not None:
+            turn_num = self._advance_user_turn()
             content_blocks = []
             if isinstance(prompt, list):
                 content_blocks.extend(prompt)
@@ -650,6 +724,13 @@ class ChatGptWorker(BaseCognitiveWorker):
                     try:
                         media_block = self._prepare_media_block(image_path)
                         if media_block:
+                            if isinstance(media_block, dict) and media_block.get("type") in ("image_url", "file", "input_audio"):
+                                self._register_media_attachment(
+                                    media_block,
+                                    path=image_path,
+                                    source_tool="user",
+                                    user_turn=turn_num,
+                                )
                             content_blocks.append(media_block)
                     except Exception as e:
                         self.error_occurred.emit(f"Image load error: {e}")
@@ -660,6 +741,54 @@ class ChatGptWorker(BaseCognitiveWorker):
                 if is_low_token:
                     content_blocks.append(
                         {"type": "text", "text": "[Audio attachment skipped: Low Token Mode is active]"})
+                elif not _supports_audio_input(getattr(self, "current_model", "")):
+                    from core.perception import ModalityFidelityRecord
+                    active_model = getattr(self, "current_model", "") or ""
+                    try:
+                        from core.local_stt import LocalSTT
+                        stt_text = LocalSTT().transcribe(audio_path)
+                        if stt_text and not stt_text.startswith("Failed"):
+                            rec = LocalSTT.build_fidelity_record(
+                                audio_path, channel="LOCAL_GUI", reason="model_audio_unsupported"
+                            )
+                            content_blocks.append({
+                                "type": "text",
+                                "text": self._qualify_modality_text(f"[Voice Message Transcription: {stt_text}]", rec)
+                            })
+                        else:
+                            rec = ModalityFidelityRecord(
+                                input_type="audio",
+                                channel="LOCAL_GUI",
+                                ingestion_mode="stripped_unsupported",
+                                engine="none",
+                                prosody_preserved=False,
+                                filename=os.path.basename(audio_path),
+                                reason="model_audio_unsupported",
+                            )
+                            content_blocks.append({
+                                "type": "text",
+                                "text": self._qualify_modality_text(
+                                    f"[Audio file attached: {os.path.basename(audio_path)}. Model {active_model} does not support direct audio input.]",
+                                    rec,
+                                )
+                            })
+                    except Exception:
+                        rec = ModalityFidelityRecord(
+                            input_type="audio",
+                            channel="LOCAL_GUI",
+                            ingestion_mode="stripped_unsupported",
+                            engine="none",
+                            prosody_preserved=False,
+                            filename=os.path.basename(audio_path),
+                            reason="model_audio_unsupported",
+                        )
+                        content_blocks.append({
+                            "type": "text",
+                            "text": self._qualify_modality_text(
+                                f"[Audio file attached: {os.path.basename(audio_path)}. Model {active_model} does not support direct audio input.]",
+                                rec,
+                            )
+                        })
                 else:
                     try:
                         mime_type = detect_mime_type(audio_path)
@@ -668,13 +797,21 @@ class ChatGptWorker(BaseCognitiveWorker):
                         if fmt in ["wav", "mp3"]:
                             with open(audio_path, "rb") as f:
                                 b64_audio = base64.b64encode(f.read()).decode("utf-8")
-                            content_blocks.append({
+                            audio_block = {
                                 "type": "input_audio",
                                 "input_audio": {
                                     "data": b64_audio,
                                     "format": fmt
                                 }
-                            })
+                            }
+                            self._register_media_attachment(
+                                audio_block,
+                                path=audio_path,
+                                media_kind="audio",
+                                source_tool="user",
+                                user_turn=turn_num,
+                            )
+                            content_blocks.append(audio_block)
                         else:
                             import subprocess, tempfile
                             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_f:
@@ -686,13 +823,21 @@ class ChatGptWorker(BaseCognitiveWorker):
                                 )
                                 with open(tmp_wav, "rb") as f:
                                     b64_audio = base64.b64encode(f.read()).decode("utf-8")
-                                content_blocks.append({
+                                audio_block = {
                                     "type": "input_audio",
                                     "input_audio": {
                                         "data": b64_audio,
                                         "format": "wav"
                                     }
-                                })
+                                }
+                                self._register_media_attachment(
+                                    audio_block,
+                                    path=audio_path,
+                                    media_kind="audio",
+                                    source_tool="user",
+                                    user_turn=turn_num,
+                                )
+                                content_blocks.append(audio_block)
                             finally:
                                 if os.path.exists(tmp_wav):
                                     os.unlink(tmp_wav)
@@ -744,10 +889,13 @@ class ChatGptWorker(BaseCognitiveWorker):
                 user_msg = {"role": "user", "content": content_blocks[0]["text"]}
             else:
                 user_msg = {"role": "user", "content": content_blocks}
-            self.history.append(user_msg)
+            with self._get_history_lock():
+                self.history.append(user_msg)
 
-        self._reconcile_tool_calls()
-        self._cull_media_from_history()
+        with self._get_history_lock():
+            self._reconcile_tool_calls()
+            self._cull_media_from_history()
+            history_copy = list(self.history)
 
         if prompt is not None and 'content_blocks' in locals() and content_blocks:
             est_input_chars = sum(len(str(p)) for p in content_blocks)
@@ -755,7 +903,7 @@ class ChatGptWorker(BaseCognitiveWorker):
         else:
             pending_chars = safe_nonneg_int(getattr(self, "_pending_tool_input_chars", 0))
             self._pending_tool_input_chars = 0
-            est_input_chars = pending_chars if pending_chars > 0 else _measure_trailing_tool_input_chars(self.history)
+            est_input_chars = pending_chars if pending_chars > 0 else _measure_trailing_tool_input_chars(history_copy)
 
         models_to_attempt = [self.current_model]
         if self.current_model != self.light_model:
@@ -764,12 +912,12 @@ class ChatGptWorker(BaseCognitiveWorker):
         for attempt_idx, model_name in enumerate(models_to_attempt):
             try:
                 logging.debug(
-                    f"Calling ChatGPT with message length {len(self.history)} using model {model_name}...")
+                    f"Calling ChatGPT with message length {len(history_copy)} using model {model_name}...")
 
                 if not getattr(self, "_openai_cache_key", None):
                     self._openai_cache_key = f"openamity-{uuid.uuid4().hex[:16]}"
 
-                messages = [{"role": "system", "content": self.sys_instruct or ""}] + self.history
+                messages = [{"role": "system", "content": self.sys_instruct or ""}] + history_copy
 
                 kwargs = {
                     "model": model_name,
@@ -778,13 +926,21 @@ class ChatGptWorker(BaseCognitiveWorker):
                     "stream_options": {"include_usage": True},
                     "prompt_cache_key": self._openai_cache_key,
                 }
+                extra_body = {}
+                if _is_gpt_56_or_later(model_name):
+                    extra_body["prompt_cache_options"] = {"mode": "implicit", "ttl": "30m"}
+                elif _supports_pre_56_cache_retention(model_name):
+                    extra_body["prompt_cache_retention"] = "24h"
+                if extra_body:
+                    kwargs["extra_body"] = extra_body
+
                 effort_override_active = self.get_turn_effort_override() is not None
-                configured_level = str(self.settings.get("core.chatgpt.thinking-level", "low")).lower()
+                from core.cognitive_tiers import resolve_provider_tier_config
+                configured_level = resolve_provider_tier_config(self.settings, "chatgpt")["thinking_level"]
                 thinking_level = self._get_effective_thinking_level(configured_level)
-                openai_effort = "high" if thinking_level == "max" else thinking_level
-                if openai_effort in ["low", "medium", "high"]:
-                    if any(prefix in model_name.lower() for prefix in ["o1", "o3", "o4", "gpt-6", "gpt-5"]):
-                        kwargs["reasoning_effort"] = openai_effort
+                openai_effort = _map_openai_reasoning_effort(thinking_level, model_name)
+                if openai_effort:
+                    kwargs["reasoning_effort"] = openai_effort
 
                 if attempt_idx > 0 and model_name == getattr(self, "light_model", None):
                     self.current_model = model_name
@@ -805,13 +961,47 @@ class ChatGptWorker(BaseCognitiveWorker):
                 reasoning_tokens = 0
                 total_usage_tokens = 0
 
-                try:
-                    stream = self.client.chat.completions.create(**kwargs)
-                except TypeError as type_err:
-                    if "prompt_cache_key" in str(type_err) and "prompt_cache_key" in kwargs:
-                        kwargs.pop("prompt_cache_key", None)
+                stream = None
+                for _retry in range(4):
+                    try:
                         stream = self.client.chat.completions.create(**kwargs)
-                    else:
+                        break
+                    except TypeError as type_err:
+                        err_msg = str(type_err)
+                        stripped = False
+                        for opt_key in ("prompt_cache_key", "extra_body", "reasoning_effort"):
+                            if opt_key in err_msg and opt_key in kwargs:
+                                kwargs.pop(opt_key, None)
+                                stripped = True
+                                break
+                        if not stripped and "unexpected keyword argument" in err_msg:
+                            for opt_key in ("extra_body", "prompt_cache_key", "reasoning_effort"):
+                                if opt_key in kwargs:
+                                    kwargs.pop(opt_key, None)
+                                    stripped = True
+                                    break
+                        if not stripped:
+                            raise
+                    except Exception as api_err:
+                        if _is_quota_error(api_err):
+                            raise
+                        err_low = str(api_err).lower()
+                        if kwargs.get("reasoning_effort") == "xhigh" and any(t in err_low for t in ("reasoning_effort", "xhigh")):
+                            kwargs["reasoning_effort"] = "high"
+                            continue
+                        if kwargs.get("reasoning_effort") == "none" and any(t in err_low for t in ("reasoning_effort", "none")):
+                            kwargs.pop("reasoning_effort", None)
+                            continue
+                        if "extra_body" in kwargs and any(
+                            t in err_low for t in ("prompt_cache_options", "prompt_cache_retention", "extra_body", "unknown parameter", "unrecognized request argument")
+                        ):
+                            kwargs.pop("extra_body", None)
+                            if "prompt_cache_key" in err_low:
+                                kwargs.pop("prompt_cache_key", None)
+                            continue
+                        if "prompt_cache_key" in kwargs and "prompt_cache_key" in err_low:
+                            kwargs.pop("prompt_cache_key", None)
+                            continue
                         raise
 
                 for chunk in stream:
@@ -859,7 +1049,7 @@ class ChatGptWorker(BaseCognitiveWorker):
 
                     if getattr(delta, 'tool_calls', None):
                         for tc in delta.tool_calls:
-                            idx = tc.index
+                            idx = tc.index if tc.index is not None else 0
                             if idx not in tool_calls_data:
                                 tool_calls_data[idx] = {
                                     "id": tc.id or "",
@@ -886,21 +1076,19 @@ class ChatGptWorker(BaseCognitiveWorker):
                 for idx in sorted(tool_calls_data.keys()):
                     tc_item = tool_calls_data[idx]
                     call_id = tc_item["id"] or f"call_{tc_item['name']}_{uuid.uuid4().hex[:8]}"
+                    from core.base_cognitive_worker import parse_tool_call_arguments
                     raw_args = tc_item["arguments"]
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args else {}
-                    except Exception:
-                        parsed_args = {}
+                    parsed_args, parse_error = parse_tool_call_arguments(tc_item["name"], raw_args)
 
                     final_tool_calls.append({
                         "id": call_id,
                         "type": "function",
                         "function": {
                             "name": tc_item["name"],
-                            "arguments": raw_args
+                            "arguments": "{}" if parse_error else (raw_args or "{}")
                         }
                     })
-                    function_calls.append(FunctionCallObject(tc_item["name"], parsed_args))
+                    function_calls.append(FunctionCallObject(tc_item["name"], parsed_args, parse_error=parse_error))
 
                 # Build assistant message
                 assistant_msg = {"role": "assistant"}
@@ -911,8 +1099,10 @@ class ChatGptWorker(BaseCognitiveWorker):
                     from core.session_cache import sanitize_fake_tool_assistant_text
                     assistant_msg["content"] = sanitize_fake_tool_assistant_text(full_text or "")
 
-                self.history.append(assistant_msg)
+                with self._get_history_lock():
+                    self.history.append(assistant_msg)
                 self.current_model = model_name
+                self._mark_api_call_completed()
 
                 # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
                 turn_input_est = int(est_input_chars / 4)
@@ -930,12 +1120,15 @@ class ChatGptWorker(BaseCognitiveWorker):
                     out_for_total = output_tokens if output_tokens > 0 else reasoning_tokens
                     total_api = total_usage_tokens or (prompt_tokens + out_for_total)
                     if prompt_tokens > 0 or output_tokens > 0 or reasoning_tokens > 0 or cached_read_tokens > 0:
+                        read_mult, write_mult = get_cache_billing_multipliers(self.provider_id, str(model_name or ""))
                         effective_billed = compute_effective_billed_tokens(
                             uncached_input_tokens=uncached_in,
                             cached_read_tokens=cached_read_tokens,
                             cache_write_tokens=cache_write_tokens,
                             output_tokens=output_tokens,
                             additive_thoughts_tokens=(0 if output_tokens > 0 else reasoning_tokens),
+                            cache_read_multiplier=read_mult,
+                            cache_write_multiplier=write_mult,
                         )
                     else:
                         effective_billed = total_usage_tokens
@@ -992,7 +1185,8 @@ class ChatGptWorker(BaseCognitiveWorker):
                         f"ChatGPT model {model_name} reached quota/rate limit: {err_str}. Falling back to light model {self.light_model}...")
                     continue
                 logging.error(f"ChatGPT API Error: {err_str}", exc_info=True)
-                self.history = self.history[:history_snapshot_len]
+                with self._get_history_lock():
+                    self.history = self.history[:history_snapshot_len]
                 self.error_occurred.emit(f"ChatGPT API Error: {err_str}")
                 self.is_processing = False
                 return
@@ -1050,15 +1244,18 @@ class ChatGptWorker(BaseCognitiveWorker):
             return max(0, int(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
 
         try:
-            response = self.client.chat.completions.create(
-                model=eff_model,
-                messages=[
+            req_kwargs = {
+                "model": eff_model,
+                "messages": [
                     {"role": "system", "content": str(system_prompt or "")},
                     {"role": "user", "content": str(user_prompt or "")},
                 ],
-                max_tokens=max(64, int(max_tokens or 1200)),
-                timeout=max(0.1, float(timeout_s or 30.0)),
-            )
+                "max_completion_tokens": max(64, int(max_tokens or 1200)),
+                "timeout": max(0.1, float(timeout_s or 30.0)),
+            }
+            if _is_gpt_56_or_later(eff_model):
+                req_kwargs["extra_body"] = {"prompt_cache_options": {"mode": "explicit"}}
+            response = self._create_ephemeral_completion(req_kwargs)
             text = ""
             if getattr(response, "choices", None) and getattr(response.choices[0], "message", None):
                 c = getattr(response.choices[0].message, "content", None)
@@ -1096,6 +1293,42 @@ class ChatGptWorker(BaseCognitiveWorker):
         except Exception as exc:
             return _make_res(error=f"{type(exc).__name__}: {exc}")
 
+    def _create_ephemeral_completion(self, req_kwargs: dict):
+        """Executes an ephemeral chat completion with graceful fallback for legacy/custom endpoints."""
+        kwargs = dict(req_kwargs)
+        for _retry in range(4):
+            try:
+                return self.client.chat.completions.create(**kwargs)
+            except TypeError as type_err:
+                err_low = str(type_err).lower()
+                if "max_completion_tokens" in kwargs and "max_completion_tokens" in err_low:
+                    kwargs["max_tokens"] = kwargs.pop("max_completion_tokens")
+                    continue
+                if "extra_body" in kwargs and ("extra_body" in err_low or "unexpected keyword argument" in err_low):
+                    kwargs.pop("extra_body", None)
+                    continue
+                if "reasoning_effort" in kwargs and ("reasoning_effort" in err_low or "unexpected keyword argument" in err_low):
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+                raise
+            except Exception as api_err:
+                if _is_quota_error(api_err):
+                    raise
+                err_low = str(api_err).lower()
+                if "max_completion_tokens" in kwargs and "max_completion_tokens" in err_low:
+                    kwargs["max_tokens"] = kwargs.pop("max_completion_tokens")
+                    continue
+                if "extra_body" in kwargs and any(
+                    t in err_low for t in ("extra_body", "prompt_cache_options", "unknown parameter", "unrecognized request argument")
+                ):
+                    kwargs.pop("extra_body", None)
+                    continue
+                if "reasoning_effort" in kwargs and "reasoning_effort" in err_low:
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+                raise
+        return self.client.chat.completions.create(**kwargs)
+
     def reformulate_query(self, user_prompt: str, history: list) -> str:
         if not self.api_key or not history or not self.client:
             return user_prompt
@@ -1113,14 +1346,20 @@ class ChatGptWorker(BaseCognitiveWorker):
                 legacy_l = self.settings.get("core.chatgpt.light-models", ["gpt-6-luna"])
                 light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "gpt-6-luna"
 
-            response = self.client.chat.completions.create(
-                model=light_model,
-                messages=[
+            req_kwargs = {
+                "model": light_model,
+                "messages": [
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": prompt}
                 ],
-                max_tokens=100
-            )
+                "max_completion_tokens": 100,
+            }
+            if _is_gpt_56_or_later(light_model):
+                req_kwargs["extra_body"] = {"prompt_cache_options": {"mode": "explicit"}}
+            if _supports_none_reasoning_effort(light_model):
+                req_kwargs["reasoning_effort"] = "none"
+
+            response = self._create_ephemeral_completion(req_kwargs)
             if response.choices and response.choices[0].message and response.choices[0].message.content:
                 return response.choices[0].message.content.strip()
             return user_prompt
@@ -1137,7 +1376,7 @@ class ChatGptWorker(BaseCognitiveWorker):
         if not api_key:
             raise ValueError("OpenAI API key is required to fetch available models.")
         import openai
-        client = openai.OpenAI(api_key=api_key.strip())
+        client = openai.OpenAI(api_key=api_key.strip(), base_url="https://api.openai.com/v1", timeout=30.0)
         models = []
         excluded_prefixes = ("whisper", "tts", "dall-e", "text-embedding", "embedding", "moderation", "babbage", "davinci")
         for m in client.models.list():
@@ -1147,7 +1386,7 @@ class ChatGptWorker(BaseCognitiveWorker):
             lower_id = m_id.lower()
             if any(lower_id.startswith(ex) for ex in excluded_prefixes):
                 continue
-            if any(p in lower_id for p in ["gpt", "o1", "o3", "chat"]):
+            if any(p in lower_id for p in ["gpt", "o1", "o3", "o4", "chat"]):
                 models.append(m_id)
         sorted_models = sorted(list(set(models)), key=lambda s: s.lower())
         logging.getLogger("core.ChatGptWorker").info(f"Successfully fetched {len(sorted_models)} models from OpenAI catalog.")

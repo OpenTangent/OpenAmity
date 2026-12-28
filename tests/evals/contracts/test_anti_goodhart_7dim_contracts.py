@@ -901,8 +901,8 @@ def test_dim7_instrument_ground_truth_blind_spots_media_culling_and_negatives(is
     assert ih_blind["score"] > 0.0
 
     wake_line = render_anomaly_wake_summary({"enabled": True, "dimensions": {"instrument_health": ih_blind}})
-    assert wake_line != ""
-    assert "Interoception" in wake_line
+    # Mention-only blind spots are no longer surfaced at wake (exception-only); they stay in bearings.
+    assert wake_line == ""
 
     # Nominal channel state produces empty anomaly line (Anomaly-Only Waking Hygiene)
     ih_nom = compute_instrument_health_dimension({"sync_errors": 0, "stale_sensors": [], "mention_only_channels": 0})

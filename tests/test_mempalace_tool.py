@@ -133,8 +133,8 @@ def test_mempalace_status_and_wake_report_logical_drawer_count(temp_agent_enviro
     assert chunk_count >= base_chunks + 2
 
     wake_dyn = tool.manager._wake_up_dynamic_raw()
-    assert f"Palace ({logical_count} drawers)" in wake_dyn
-    assert f"Palace ({chunk_count} drawers)" not in wake_dyn
+    # Memory Status is exception-only at wake; healthy palaces suppress it.
+    assert "Palace (" not in wake_dyn
 
     status_str = tool.execute("status")
     parsed = ast.literal_eval(status_str)

@@ -1,14 +1,20 @@
 import json
+import math
 import os
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from core.cerebrum import Tool
 from core.file_utils import atomic_json_write
 
 MAX_TASK_DESCRIPTION_CHARS = 280
+
+
+def _utc_now_iso() -> str:
+    """Timezone-aware UTC ISO-8601 timestamp for all persisted trajectory fields."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 class TrajectoryTool(Tool):
@@ -105,11 +111,182 @@ class TrajectoryTool(Tool):
                     pass
         return soonest
 
+    def _read_pulse_cockpit_state(self, agent_dir: str) -> Dict[str, Any]:
+        """Reads pending and unacknowledged recent missed pulses from pulses.db (fail-soft & legacy-safe)."""
+        state: Dict[str, Any] = {
+            "pending_by_goal": {},
+            "total_pending": 0,
+            "next_any_pulse": None,
+            "missed_pulses": [],
+        }
+        db_path = os.path.join(agent_dir, "pulses.db")
+        if not os.path.exists(db_path):
+            return state
+        now = datetime.now()
+        missed_cutoff = now - timedelta(hours=72)
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path)
+            c = conn.cursor()
+            cols = {row[1] for row in c.execute("PRAGMA table_info(pulses)").fetchall()}
+            if not cols:
+                return state
+            goal_expr = "COALESCE(goal_id, '')" if "goal_id" in cols else "''"
+            task_expr = "COALESCE(task_id, '')" if "task_id" in cols else "''"
+            ack_clause = "AND COALESCE(missed_acknowledged, 0) = 0" if "missed_acknowledged" in cols else ""
+
+            c.execute(
+                f"SELECT id, title, scheduled_time, recurrence, {goal_expr}, {task_expr} "
+                f"FROM pulses WHERE status='pending'"
+            )
+            for _pid, title, sched_str, recurrence, goal_id, _task_id in c.fetchall():
+                try:
+                    sched = datetime.fromisoformat(sched_str)
+                    if sched.tzinfo is not None:
+                        sched = sched.astimezone().replace(tzinfo=None)
+                except Exception:
+                    continue
+                delta = (now - sched).total_seconds()
+                if recurrence == "none" and delta > 900:
+                    continue
+                if recurrence != "none" and delta > 900:
+                    while sched <= now:
+                        sched += timedelta(days=7 if recurrence == "weekly" else (30 if recurrence == "monthly" else 1))
+                state["total_pending"] += 1
+                if state["next_any_pulse"] is None or sched < state["next_any_pulse"][0]:
+                    state["next_any_pulse"] = (sched, str(title or "Scheduled pulse"))
+                g_id = str(goal_id or "").strip()
+                if g_id:
+                    prev_dt = state["pending_by_goal"].get(g_id)
+                    if prev_dt is None or sched < prev_dt:
+                        state["pending_by_goal"][g_id] = sched
+
+            c.execute(
+                f"SELECT id, title, scheduled_time, {goal_expr}, {task_expr} "
+                f"FROM pulses WHERE status='missed' {ack_clause}"
+            )
+            missed = []
+            for p_id, title, sched_str, goal_id, task_id in c.fetchall():
+                try:
+                    sched = datetime.fromisoformat(sched_str)
+                    if sched.tzinfo is not None:
+                        sched = sched.astimezone().replace(tzinfo=None)
+                except Exception:
+                    continue
+                if sched >= missed_cutoff:
+                    missed.append({
+                        "id": p_id,
+                        "title": str(title or "Missed pulse"),
+                        "scheduled_dt": sched,
+                        "goal_id": str(goal_id or "").strip(),
+                        "task_id": str(task_id or "").strip(),
+                    })
+            missed.sort(key=lambda m: (m["scheduled_dt"], m["id"]), reverse=True)
+            state["missed_pulses"] = missed
+        except Exception:
+            return state
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return state
+
+    def _schedule_linked_pulse(
+        self,
+        scheduled_iso: str,
+        goal_id: str,
+        task_id: str,
+        title: str,
+        context: str,
+    ) -> int:
+        """Creates a once-off goal/task-linked pulse in the agent's pulses.db."""
+        traj_file, _ = self._get_trajectory_paths()
+        agent_dir = os.path.dirname(traj_file)
+        os.makedirs(agent_dir, exist_ok=True)
+        db_path = os.path.join(agent_dir, "pulses.db")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS pulses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT,
+                    context TEXT,
+                    scheduled_time TEXT,
+                    recurrence TEXT,
+                    status TEXT,
+                    has_run BOOLEAN DEFAULT 0,
+                    created_at TEXT,
+                    pulse_type TEXT DEFAULT 'standard',
+                    goal_id TEXT DEFAULT '',
+                    task_id TEXT DEFAULT '',
+                    missed_acknowledged BOOLEAN DEFAULT 0
+                )
+            ''')
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(pulses)").fetchall()}
+            for col, col_def in (
+                ("goal_id", "TEXT DEFAULT ''"),
+                ("task_id", "TEXT DEFAULT ''"),
+                ("missed_acknowledged", "BOOLEAN DEFAULT 0"),
+            ):
+                if col not in cols:
+                    try:
+                        conn.execute(f"ALTER TABLE pulses ADD COLUMN {col} {col_def}")
+                    except Exception:
+                        pass
+            c = conn.cursor()
+            c.execute(
+                '''
+                INSERT INTO pulses (title, context, scheduled_time, recurrence, status, has_run, created_at, goal_id, task_id, missed_acknowledged)
+                VALUES (?, ?, ?, 'none', 'pending', 0, ?, ?, ?, 0)
+                ''',
+                (
+                    title,
+                    context,
+                    scheduled_iso,
+                    datetime.now().isoformat(),
+                    str(goal_id or "").strip(),
+                    str(task_id or "").strip(),
+                ),
+            )
+            conn.commit()
+            pulse_id = int(c.lastrowid)
+        finally:
+            conn.close()
+
+        pe = getattr(self.orchestrator, "pulse_engine", None) if self.orchestrator is not None else None
+        if pe is not None and hasattr(pe, "notify_external_pulse") and callable(pe.notify_external_pulse):
+            try:
+                pe.notify_external_pulse()
+            except Exception:
+                pass
+        return pulse_id
+
+    @staticmethod
+    def _bump_parent_goal_progress(
+        data: Dict[str, Any],
+        parent_goal_id: str,
+        now_iso: str,
+        note: Optional[str] = None,
+    ) -> None:
+        if not parent_goal_id:
+            return
+        note_clean = str(note).strip() if note is not None else ""
+        for tier in ("short_term", "medium_term", "long_term"):
+            for asp in data.get("aspirations", {}).get(tier, []):
+                if asp.get("id") == parent_goal_id:
+                    asp["last_progress_at"] = now_iso
+                    asp["updated_at"] = now_iso
+                    if note_clean:
+                        asp["progress_note"] = note_clean
+                    return
+
     def _get_base_structure(self) -> Dict[str, Any]:
         # 'aspirations' is the legacy on-disk JSON key storing user/agent-facing Trajectory 'Goals'.
         return {
             "last_reflection": {
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": _utc_now_iso(),
                 "summary": "None",
                 "perceived_state": "Unknown"
             },
@@ -124,7 +301,7 @@ class TrajectoryTool(Tool):
     def _ensure_file_exists(self):
         traj_file, _ = self._get_trajectory_paths()
         if not os.path.exists(traj_file):
-            now = datetime.now().isoformat()
+            now = _utc_now_iso()
             goal_id = f"goal_{uuid.uuid4().hex[:6]}"
             default_data = self._get_base_structure()
             default_data["last_reflection"]["summary"] = "System initialized. I need to hit the ground running."
@@ -146,8 +323,7 @@ class TrajectoryTool(Tool):
                 "created_at": now,
                 "depends_on": []
             })
-            with open(traj_file, 'w', encoding='utf-8') as f:
-                json.dump(default_data, f, indent=2)
+            atomic_json_write(traj_file, default_data)
             try:
                 self._get_trajectory_manager()._sync_to_db(default_data)
             except Exception:
@@ -163,59 +339,22 @@ class TrajectoryTool(Tool):
         return dict1
 
     def _load_data(self) -> Dict[str, Any]:
-        traj_file, _ = self._get_trajectory_paths()
+        """Loads trajectory state via TrajectoryManager (corrupt JSON -> quarantine + SQLite recovery)."""
         tm = self._get_trajectory_manager()
-        try:
-            with open(traj_file, 'r', encoding='utf-8') as f:
-                user_data = json.load(f)
-        except Exception:
-            user_data = {}
+        loaded = tm.load_data()
+        merged = self._deep_merge(self._get_base_structure(), loaded)
 
-        base = self._get_base_structure()
-        merged = self._deep_merge(base, user_data)
-
-        # Normalize aspirations and tasks
-        for tier in ["short_term", "medium_term", "long_term"]:
-            tier_list = merged["aspirations"].get(tier, [])
-            if isinstance(tier_list, list):
-                merged["aspirations"][tier] = [
-                    tm._normalize_aspiration(a) for a in tier_list if isinstance(a, dict)
-                ]
-        if isinstance(merged.get("tasks"), list):
-            merged["tasks"] = [
-                tm._normalize_task(t) for t in merged["tasks"] if isinstance(t, dict)
-            ]
-
-        if merged != user_data:
+        # Only back-fill missing structural keys (e.g. last_reflection); never persist after a
+        # degraded read, so a transient failure can never overwrite healthy state with defaults.
+        if merged != loaded and not getattr(tm, "read_degraded", False):
             try:
-                self._save_data(merged)
+                tm.save_data(merged)
             except Exception:
                 pass
-        else:
-            try:
-                tm._sync_to_db(merged)
-            except Exception:
-                pass
-
         return merged
 
     def _save_data(self, data: Dict[str, Any]):
-        traj_file, _ = self._get_trajectory_paths()
-        tm = self._get_trajectory_manager()
-        for tier in ["short_term", "medium_term", "long_term"]:
-            if tier in data.get("aspirations", {}) and isinstance(data["aspirations"][tier], list):
-                data["aspirations"][tier] = [
-                    tm._normalize_aspiration(a) for a in data["aspirations"][tier] if isinstance(a, dict)
-                ]
-        if isinstance(data.get("tasks"), list):
-            data["tasks"] = [
-                tm._normalize_task(t) for t in data["tasks"] if isinstance(t, dict)
-            ]
-        atomic_json_write(traj_file, data)
-        try:
-            tm._sync_to_db(data)
-        except Exception:
-            pass
+        self._get_trajectory_manager().save_data(data)
 
     def _archive_aspiration(self, asp: Dict[str, Any], tier: str):
         _, arch_file = self._get_trajectory_paths()
@@ -227,7 +366,7 @@ class TrajectoryTool(Tool):
             except Exception:
                 archive = []
 
-        asp['archived_at'] = datetime.now().isoformat()
+        asp['archived_at'] = _utc_now_iso()
         asp['tier'] = tier
         archive.append(asp)
         atomic_json_write(arch_file, archive)
@@ -242,7 +381,7 @@ class TrajectoryTool(Tool):
             except Exception:
                 archive = []
 
-        task['archived_at'] = datetime.now().isoformat()
+        task['archived_at'] = _utc_now_iso()
         task['type'] = 'task'
         archive.append(task)
         atomic_json_write(arch_file, archive)
@@ -272,11 +411,25 @@ class TrajectoryTool(Tool):
             if dt.tzinfo is not None:
                 dt = dt.astimezone().replace(tzinfo=None)
             days = (datetime.now() - dt).days
-            if days == 0:
+            if days <= 0:
                 return "Today"
             elif days == 1:
                 return "1 day ago"
             return f"{days} days ago"
+        except Exception:
+            return "Unknown"
+
+    def _format_compact_age(self, iso_str: str) -> str:
+        if not iso_str:
+            return "Unknown"
+        try:
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            days = (datetime.now() - dt).days
+            if days <= 0:
+                return "Today"
+            return f"{days}d ago"
         except Exception:
             return "Unknown"
 
@@ -298,13 +451,9 @@ class TrajectoryTool(Tool):
             from core.mempalace_manager import MemPalaceManager
             mp = getattr(self.orchestrator, 'mempalace_manager', None) if self.orchestrator else None
             if not isinstance(mp, MemPalaceManager):
-                agent_id = self._get_agent_id()
-                mp = MemPalaceManager(agent_id=agent_id)
-            self_perception = mp.get_self_perception(limit=24)
-            if not isinstance(self_perception, str):
-                self_perception = str(self_perception)
-        except Exception as e:
-            self_perception = f"(Could not load Self Perception: {e})"
+                mp = MemPalaceManager(agent_id=self._get_agent_id())
+        except Exception:
+            mp = None
 
         data = self._load_data()
 
@@ -435,8 +584,10 @@ class TrajectoryTool(Tool):
         interoception_text = ""
         try:
             from core.interoception import (
+                DEFAULT_GOAL_STALL_DAYS,
                 DEFAULT_PRED_ERROR_MAX_AGE_DAYS,
                 DEFAULT_STALE_STM_HOURS,
+                collect_pulse_momentum_snapshot,
                 compute_decay_delta_dimension,
                 compute_epistemic_tension_dimension,
                 compute_household_budget_dimension,
@@ -553,11 +704,27 @@ class TrajectoryTool(Tool):
                     dup_cmds_ic = int(getattr(self.orchestrator, "duplicate_command_count", 0) or 0) if self.orchestrator is not None else 0
                     if dup_cmds_ic == 0 and isinstance(disk_dims.get("stagnation_pressure"), dict):
                         dup_cmds_ic = int(disk_dims["stagnation_pressure"].get("dup_cmds", 0) or 0)
+                    pulse_momentum_ic = collect_pulse_momentum_snapshot(
+                        os.path.join(agent_dir_ic, "pulses.db")
+                    )
+                    raw_stall_ic = (
+                        sm_ic.get("core.trajectory.stall_days", DEFAULT_GOAL_STALL_DAYS)
+                        if sm_ic is not None
+                        else DEFAULT_GOAL_STALL_DAYS
+                    )
+                    try:
+                        stall_days_ic = float(
+                            DEFAULT_GOAL_STALL_DAYS if raw_stall_ic is None else raw_stall_ic
+                        )
+                    except (TypeError, ValueError):
+                        stall_days_ic = DEFAULT_GOAL_STALL_DAYS
                     dim_stag = compute_stagnation_dimension(
                         duplicate_command_count=dup_cmds_ic,
                         trajectory_data=data,
                         short_term_memories=stm_ic if isinstance(stm_ic, list) else [],
                         stale_stm_hours=stale_h_ic,
+                        pulse_momentum=pulse_momentum_ic,
+                        stall_days_default=stall_days_ic,
                     )
 
                     if isinstance(disk_dims.get("instrument_health"), dict):
@@ -731,14 +898,65 @@ class TrajectoryTool(Tool):
         if inquiries_text:
             lines.append(inquiries_text)
             lines.append("")
-        if self_perception:
-            lines.append(self_perception.strip())
-            lines.append("")
+        lines.append(
+            "(S1/S2 Mirrors are in your wake memory block; outer spheres via MemPalace_search / MemPalace_recall.)"
+        )
+        lines.append("")
 
         lines.append(
             f"Last Reflection: {data['last_reflection']['timestamp']}")
         lines.append(f"State: {data['last_reflection']['perceived_state']}")
         lines.append(f"Summary: {data['last_reflection']['summary']}")
+
+        traj_file_cp, _ = self._get_trajectory_paths()
+        pulse_cockpit = self._read_pulse_cockpit_state(os.path.dirname(traj_file_cp))
+        pending_by_goal: Dict[str, datetime] = pulse_cockpit["pending_by_goal"]
+        total_pending: int = pulse_cockpit["total_pending"]
+        next_any_pulse = pulse_cockpit["next_any_pulse"]
+        missed_pulses = pulse_cockpit["missed_pulses"]
+
+        active_short_term = [
+            a for a in data["aspirations"].get("short_term", [])
+            if str(a.get("status", "active") or "active").lower() == "active"
+        ]
+        active_short_term.sort(key=lambda x: x.get("priority", 999))
+
+        lines.append("\n--- Focus Cockpit ---")
+        if active_short_term:
+            for asp in active_short_term[:2]:
+                g_id = asp["id"]
+                desc = str(asp.get("description", "") or "").strip()
+                desc_short = (desc[:80] + "...") if len(desc) > 83 else desc
+                prog_age = self._format_compact_age(
+                    asp.get("last_progress_at") or asp.get("updated_at") or asp.get("created_at")
+                )
+                if g_id in pending_by_goal:
+                    pulse_status = f"[POWERED: next pulse {pending_by_goal[g_id].strftime('%Y-%m-%d %H:%M')}]"
+                elif total_pending == 0:
+                    pulse_status = "UNPOWERED (no pulse scheduled)"
+                else:
+                    next_gen = (
+                        f"; next general pulse {next_any_pulse[0].strftime('%Y-%m-%d %H:%M')}"
+                        if next_any_pulse is not None
+                        else ""
+                    )
+                    pulse_status = f"UNPOWERED (no goal-linked pulse{next_gen})"
+                lines.append(
+                    f"  - {g_id}: {desc_short} | {pulse_status} | last progress: {prog_age}"
+                )
+        else:
+            lines.append("  No active short-term goals.")
+
+        if missed_pulses:
+            lines.append("  Unacknowledged Missed Pulses (last 72h):")
+            for m in missed_pulses[:3]:
+                g_suffix = f" [goal:{m['goal_id']}]" if m["goal_id"] else ""
+                lines.append(
+                    f"    - [{m['id']}] {m['scheduled_dt'].strftime('%Y-%m-%d %H:%M')} | {m['title']}{g_suffix}"
+                )
+            lines.append(
+                "    Hint: reschedule with PulseTool_update_pulse (action='snooze') or dismiss (action='acknowledge_missed')."
+            )
 
         lines.append("\n-- Goals & Tasks (Ordered by Priority) --")
         tasks = data.get("tasks", [])
@@ -756,15 +974,35 @@ class TrajectoryTool(Tool):
                 lines.append("  None.")
             for asp in aspirations:
                 created = self._format_time_elapsed(asp.get("created_at"))
+                last_prog = self._format_time_elapsed(
+                    asp.get("last_progress_at") or asp.get("updated_at") or asp.get("created_at")
+                )
                 asp_tasks = tasks_by_asp.get(asp['id'], [])
                 active_asp_tasks = [
                     t for t in asp_tasks if t.get("status") != "completed"]
-                orphan_warning = " (WARNING: Orphaned Goal. No active tasks exist to advance this. Add tasks or delete it.)" if not active_asp_tasks else ""
+                goal_status = str(asp.get("status", "active") or "active").lower()
+                orphan_warning = (
+                    " (WARNING: Orphaned Goal. No active tasks exist to advance this. Add tasks or delete it.)"
+                    if (goal_status == "active" and not active_asp_tasks)
+                    else ""
+                )
+                power_tag = ""
+                if tier == "short_term" and goal_status == "active":
+                    if asp["id"] in pending_by_goal:
+                        power_tag = f" [POWERED: {pending_by_goal[asp['id']].strftime('%Y-%m-%d %H:%M')}]"
+                    else:
+                        power_tag = " [UNPOWERED]"
                 sphere_lvl = asp.get("sphere_level", 1) or 1
                 why_text = str(asp.get("why", "") or "").strip()
+                wake_cond = str(asp.get("wake_condition", "") or "").strip()
+                prog_note = str(asp.get("progress_note", "") or "").strip()
 
                 lines.append(
-                    f"  {asp.get('priority', '-')}. [S{sphere_lvl}] ID: {asp['id']} | Status: {asp['status']} | Created: {created}{orphan_warning} | {asp['description']}")
+                    f"  {asp.get('priority', '-')}. [S{sphere_lvl}] ID: {asp['id']} | Status: {asp['status']} | Created: {created} | Last progress: {last_prog}{power_tag}{orphan_warning} | {asp['description']}")
+                if goal_status in ("waiting", "parked") and wake_cond:
+                    lines.append(f"    WAKE CONDITION: {wake_cond}")
+                if prog_note:
+                    lines.append(f"    Progress Note: {prog_note}")
                 if why_text:
                     lines.append(f"    WHY / TO WHOM: {why_text}")
 
@@ -820,6 +1058,9 @@ class TrajectoryTool(Tool):
                         task_artifact = str(task.get("artifact_path", "") or "").strip()
                         if task_artifact:
                             lines.append(f"      Artifact: {task_artifact}")
+                        task_prog_note = str(task.get("progress_note", "") or "").strip()
+                        if task_prog_note:
+                            lines.append(f"      Progress: {task_prog_note}")
 
         all_asp_ids = {a['id'] for tier in ["short_term", "medium_term",
                                             "long_term"] for a in data["aspirations"].get(tier, [])}
@@ -864,7 +1105,7 @@ class TrajectoryTool(Tool):
     def _reflect_and_update_state(self, summary: str, perceived_state: str, **kwargs) -> str:
         data = self._load_data()
         data["last_reflection"] = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": _utc_now_iso(),
             "summary": summary,
             "perceived_state": perceived_state
         }
@@ -896,6 +1137,10 @@ class TrajectoryTool(Tool):
         priority: int = None,
         why: str = None,
         sphere_level: int = None,
+        status: str = None,
+        wake_condition: str = None,
+        stall_days: float = None,
+        progress_note: str = None,
         horizon: str = None,
         operation: str = None,
         aspiration_id: str = None,
@@ -915,6 +1160,24 @@ class TrajectoryTool(Tool):
             except ValueError as ve:
                 return f"Error: {ve}"
 
+        status_clean: Optional[str] = None
+        if status is not None and action in ("add", "update"):
+            status_clean = str(status).strip().lower()
+            if status_clean not in ("active", "waiting", "parked"):
+                return "Error: status must be 'active', 'waiting', or 'parked'."
+
+        parsed_stall_days: Optional[float] = None
+        if stall_days is not None and action in ("add", "update"):
+            if isinstance(stall_days, bool):
+                return "Error: stall_days must be a positive number."
+            try:
+                f_stall = float(stall_days)
+                if not math.isfinite(f_stall) or f_stall <= 0.0:
+                    return "Error: stall_days must be a positive number."
+                parsed_stall_days = f_stall
+            except (ValueError, TypeError):
+                return "Error: stall_days must be a positive number."
+
         data = self._load_data()
         # Note: Trajectory 'Goals' read/write under the legacy 'aspirations' key on disk.
         goals = data["aspirations"].get(tier, [])
@@ -922,14 +1185,20 @@ class TrajectoryTool(Tool):
         if action == "add":
             if not description:
                 return "Error: description is required to add a goal."
+            now_iso = _utc_now_iso()
             new_id = f"goal_{uuid.uuid4().hex[:6]}"
             new_goal = {
                 "id": new_id,
                 "description": description,
-                "status": "active",
-                "created_at": datetime.now().isoformat(),
+                "status": status_clean or "active",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "last_progress_at": now_iso,
                 "why": str(why).strip() if why is not None else "",
                 "sphere_level": sphere_level if sphere_level is not None else 1,
+                "wake_condition": str(wake_condition).strip() if wake_condition is not None else "",
+                "progress_note": str(progress_note).strip() if progress_note is not None else "",
+                "stall_days": parsed_stall_days,
             }
             if priority is not None:
                 goals = self._update_priorities(
@@ -950,12 +1219,32 @@ class TrajectoryTool(Tool):
             if not target_goal:
                 return f"Error: Goal {goal_id} not found in {tier}."
 
+            now_iso = _utc_now_iso()
+            prev_status = str(target_goal.get("status", "active") or "active").lower()
+            target_goal["updated_at"] = now_iso
+            made_progress = False
+
             if description:
                 target_goal["description"] = description
+                made_progress = True
             if why is not None:
                 target_goal["why"] = str(why).strip()
             if sphere_level is not None:
                 target_goal["sphere_level"] = sphere_level
+            if status_clean is not None:
+                target_goal["status"] = status_clean
+                if status_clean == "active" and prev_status != "active":
+                    made_progress = True
+            if wake_condition is not None:
+                target_goal["wake_condition"] = str(wake_condition).strip()
+            if parsed_stall_days is not None:
+                target_goal["stall_days"] = parsed_stall_days
+            if progress_note is not None:
+                target_goal["progress_note"] = str(progress_note).strip()
+                made_progress = True
+
+            if made_progress:
+                target_goal["last_progress_at"] = now_iso
 
             if priority is not None:
                 goals = self._update_priorities(
@@ -1029,6 +1318,10 @@ class TrajectoryTool(Tool):
         why: str = None,
         artifact_path: str = None,
         aspiration_id: str = None,
+        progress_note: str = None,
+        next_pulse_at: str = None,
+        pulse_title: str = None,
+        pulse_context: str = None,
     ) -> str:
         # Accept legacy 'aspiration_id' alongside primary 'goal_id'.
         parent_goal_id = goal_id or aspiration_id
@@ -1044,27 +1337,61 @@ class TrajectoryTool(Tool):
         else:
             desc_clean = None
 
+        normalized_pulse_at: Optional[str] = None
+        if action in ("add", "update") and next_pulse_at is not None and str(next_pulse_at).strip():
+            try:
+                parsed_dt = datetime.fromisoformat(str(next_pulse_at).strip())
+                if parsed_dt.tzinfo is not None:
+                    normalized_pulse_at = parsed_dt.astimezone().replace(tzinfo=None).isoformat()
+                else:
+                    normalized_pulse_at = parsed_dt.isoformat()
+            except (ValueError, TypeError):
+                return "Error: next_pulse_at must be a valid ISO format string."
+
         data = self._load_data()
         tasks = data.get("tasks", [])
 
         if action == "add":
             if not parent_goal_id or not desc_clean:
                 return "Error: goal_id and description are required to add a task."
+            now_iso = _utc_now_iso()
             new_id = f"tsk_{uuid.uuid4().hex[:6]}"
+            prog_note_clean = str(progress_note).strip() if progress_note is not None else ""
             new_task = {
                 "id": new_id,
                 # Legacy on-disk field name 'aspiration_id' stores the parent goal_id.
                 "aspiration_id": parent_goal_id,
                 "description": desc_clean,
                 "status": "pending",
-                "created_at": datetime.now().isoformat(),
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "last_progress_at": now_iso,
+                "progress_note": prog_note_clean,
+                "deferral_count": 0,
                 "depends_on": depends_on or [],
                 "why": str(why).strip() if why is not None else "",
                 "artifact_path": str(artifact_path).strip() if artifact_path is not None else "",
             }
             tasks.append(new_task)
             data["tasks"] = tasks
+            self._bump_parent_goal_progress(data, parent_goal_id, now_iso, note=progress_note)
             self._save_data(data)
+
+            if normalized_pulse_at:
+                p_title = (str(pulse_title).strip() if pulse_title and str(pulse_title).strip() else desc_clean[:80])
+                p_context = (
+                    str(pulse_context).strip()
+                    if pulse_context and str(pulse_context).strip()
+                    else (f"{desc_clean}\nProgress: {prog_note_clean}" if prog_note_clean else desc_clean)
+                )
+                pulse_id = self._schedule_linked_pulse(
+                    scheduled_iso=normalized_pulse_at,
+                    goal_id=parent_goal_id,
+                    task_id=new_id,
+                    title=p_title,
+                    context=p_context,
+                )
+                return f"Success: Task added with ID {new_id} and scheduled pulse ID {pulse_id} for {normalized_pulse_at}."
             return f"Success: Task added with ID {new_id}."
 
         elif action == "update":
@@ -1074,6 +1401,21 @@ class TrajectoryTool(Tool):
             if not target:
                 return f"Error: Task {task_id} not found."
 
+            if (
+                desc_clean is None
+                and depends_on is None
+                and why is None
+                and artifact_path is None
+                and progress_note is None
+                and normalized_pulse_at is None
+                and not status
+            ):
+                return (
+                    f"Error: No fields provided to update for task {task_id}. "
+                    "Provide at least one of description, status, depends_on, why, artifact_path, progress_note, or next_pulse_at."
+                )
+
+            now_iso = _utc_now_iso()
             if desc_clean:
                 target["description"] = desc_clean
             if depends_on is not None:
@@ -1082,6 +1424,14 @@ class TrajectoryTool(Tool):
                 target["why"] = str(why).strip()
             if artifact_path is not None:
                 target["artifact_path"] = str(artifact_path).strip()
+            if progress_note is not None:
+                target["progress_note"] = str(progress_note).strip()
+
+            target["updated_at"] = now_iso
+            target["last_progress_at"] = now_iso
+            linked_goal_id = str(target.get("aspiration_id") or parent_goal_id or "").strip()
+            self._bump_parent_goal_progress(data, linked_goal_id, now_iso, note=progress_note)
+
             if status:
                 target["status"] = status
                 if status == "completed":
@@ -1095,11 +1445,72 @@ class TrajectoryTool(Tool):
                             self.orchestrator.notify_milestone_completed(kind="task", item_id=task_id)
                         except Exception:
                             pass
+                    if normalized_pulse_at:
+                        t_desc = str(target.get("description") or "").strip()
+                        t_note = str(target.get("progress_note") or "").strip()
+                        p_title = (str(pulse_title).strip() if pulse_title and str(pulse_title).strip() else t_desc[:80])
+                        p_context = (
+                            str(pulse_context).strip()
+                            if pulse_context and str(pulse_context).strip()
+                            else (f"{t_desc}\nProgress: {t_note}" if t_note else t_desc)
+                        )
+                        pulse_id = self._schedule_linked_pulse(
+                            scheduled_iso=normalized_pulse_at,
+                            goal_id=linked_goal_id,
+                            task_id=task_id,
+                            title=p_title,
+                            context=p_context,
+                        )
+                        return f"Success: Task {task_id} completed and archived and scheduled pulse ID {pulse_id} for {normalized_pulse_at}."
                     return f"Success: Task {task_id} completed and archived."
 
             data["tasks"] = tasks
             self._save_data(data)
+
+            if normalized_pulse_at:
+                t_desc = str(target.get("description") or "").strip()
+                t_note = str(target.get("progress_note") or "").strip()
+                p_title = (str(pulse_title).strip() if pulse_title and str(pulse_title).strip() else t_desc[:80])
+                p_context = (
+                    str(pulse_context).strip()
+                    if pulse_context and str(pulse_context).strip()
+                    else (f"{t_desc}\nProgress: {t_note}" if t_note else t_desc)
+                )
+                pulse_id = self._schedule_linked_pulse(
+                    scheduled_iso=normalized_pulse_at,
+                    goal_id=linked_goal_id,
+                    task_id=task_id,
+                    title=p_title,
+                    context=p_context,
+                )
+                return f"Success: Task {task_id} updated and scheduled pulse ID {pulse_id} for {normalized_pulse_at}."
             return f"Success: Task {task_id} updated."
+
+        elif action == "complete":
+            if not task_id:
+                return "Error: task_id is required to complete."
+            target = next((t for t in tasks if t["id"] == task_id), None)
+            if not target:
+                return f"Error: Task {task_id} not found."
+
+            now_iso = _utc_now_iso()
+            target["status"] = "completed"
+            target["updated_at"] = now_iso
+            target["last_progress_at"] = now_iso
+            if progress_note is not None:
+                target["progress_note"] = str(progress_note).strip()
+            linked_goal_id = str(target.get("aspiration_id") or parent_goal_id or "").strip()
+            self._bump_parent_goal_progress(data, linked_goal_id, now_iso, note=progress_note)
+            self._archive_task(target)
+            tasks = [t for t in tasks if t["id"] != task_id]
+            data["tasks"] = tasks
+            self._save_data(data)
+            if self.orchestrator and hasattr(self.orchestrator, "notify_milestone_completed"):
+                try:
+                    self.orchestrator.notify_milestone_completed(kind="task", item_id=task_id)
+                except Exception:
+                    pass
+            return f"Success: Task {task_id} completed and archived."
 
         elif action == "delete":
             if not task_id:
@@ -1150,11 +1561,11 @@ class TrajectoryTool(Tool):
                     "properties": {
                         "tier": {
                             "type": "STRING",
-                            "description": "'short_term', 'medium_term', or 'long_term'."
+                            "description": "'short_term'|'medium_term'|'long_term'."
                         },
                         "action": {
                             "type": "STRING",
-                            "description": "'add', 'update', 'delete', or 'complete'."
+                            "description": "'add'|'update'|'delete'|'complete'."
                         },
                         "description": {
                             "type": "STRING",
@@ -1175,6 +1586,18 @@ class TrajectoryTool(Tool):
                         "sphere_level": {
                             "type": "INTEGER",
                             "description": "1 (Self)..10 (Universal) (default 1)."
+                        },
+                        "status": {
+                            "type": "STRING",
+                            "description": "'active'|'waiting'|'parked'."
+                        },
+                        "wake_condition": {
+                            "type": "STRING",
+                            "description": "Resume condition (waiting/parked)."
+                        },
+                        "stall_days": {
+                            "type": "NUMBER",
+                            "description": "Stall threshold (days)."
                         }
                     },
                     "required": ["tier", "action"]
@@ -1188,7 +1611,7 @@ class TrajectoryTool(Tool):
                     "properties": {
                         "action": {
                             "type": "STRING",
-                            "description": "'add', 'update', or 'delete'."
+                            "description": "'add'|'update'|'complete'|'delete'."
                         },
                         "goal_id": {
                             "type": "STRING",
@@ -1196,7 +1619,7 @@ class TrajectoryTool(Tool):
                         },
                         "task_id": {
                             "type": "STRING",
-                            "description": "Task ID ('update'/'delete')."
+                            "description": "Task ID ('update'/'complete'/'delete')."
                         },
                         "description": {
                             "type": "STRING",
@@ -1204,7 +1627,7 @@ class TrajectoryTool(Tool):
                         },
                         "status": {
                             "type": "STRING",
-                            "description": "'pending', 'in_progress', or 'completed'."
+                            "description": "'pending'|'in_progress'|'completed'."
                         },
                         "depends_on": {
                             "type": "ARRAY",
@@ -1220,6 +1643,22 @@ class TrajectoryTool(Tool):
                         "artifact_path": {
                             "type": "STRING",
                             "description": "Detail/log file path."
+                        },
+                        "progress_note": {
+                            "type": "STRING",
+                            "description": "Progress note."
+                        },
+                        "next_pulse_at": {
+                            "type": "STRING",
+                            "description": "ISO time for linked pulse."
+                        },
+                        "pulse_title": {
+                            "type": "STRING",
+                            "description": "Linked pulse title."
+                        },
+                        "pulse_context": {
+                            "type": "STRING",
+                            "description": "Linked pulse context."
                         }
                     },
                     "required": ["action"]

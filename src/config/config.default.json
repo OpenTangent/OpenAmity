@@ -12,6 +12,7 @@
     "sidebar-collapsed": false,
     "agents-collapsed": false,
     "chatrooms-collapsed": false,
-    "sidebar-width": 200
+    "sidebar-width": 200,
+    "hide-tool-pips": true
   }
 }

@@ -4,6 +4,7 @@ UTF-8 bytes are deliberately used as a conservative text-token bound rather
 than a chars/4 guess. The configured context limit is an operator contract,
 not claimed automatic discovery. History/tool/output reserves are explicit.
 """
+import contextlib
 import json
 import re
 
@@ -11,13 +12,12 @@ MEMORY_BEGIN = "[OPENAMITY_MEMORY_BEGIN]"
 MEMORY_END = "[OPENAMITY_MEMORY_END]"
 
 WORKER_CRITICAL_INSTRUCTION = (
-    "CRITICAL INSTRUCTION: Output internal reasoning as plain text BEFORE tool calls, and emit intended tool call(s) "
-    "as native structured calls in the EXACT SAME TURN (never write plain-text '[Tool invocation: ...]' or '🔧Called' imitations; "
-    "ending a turn with zero tool calls halts your cognitive loop)."
+    "CRITICAL INSTRUCTION: Plain text is silent internal monologue; emit native tool calls in the same turn "
+    "(never imitate '[Tool invocation: ...]'); a turn with zero tool calls halts your loop."
 )
 WORKER_AUTONOMOUS_SPEECH_INSTRUCTION = (
-    "AUTONOMOUS SPEECH INSTRUCTION: Plain text is silent internal monologue—you will NOT speak automatically. "
-    "To reply in LOCAL_GUI, explicitly call Speaker_speak_aloud (default, first-person) or Speaker_output_text (strictly for non-speakable data)."
+    "AUTONOMOUS SPEECH INSTRUCTION: In LOCAL_GUI you only speak via Speaker_speak_aloud "
+    "(Speaker_output_text for non-speakable data)."
 )
 WORKER_STATIC_INSTRUCTIONS = (
     f"{WORKER_CRITICAL_INSTRUCTION}\n\n{WORKER_AUTONOMOUS_SPEECH_INSTRUCTION}"
@@ -109,8 +109,8 @@ TOOL_SCHEMA_BYTES_PER_TOKEN = 2
 
 def prompt_byte_limit(settings, tool_declarations=None):
     provider = selected_provider(settings)
-    low = settings.get("core.low-token-mode", False)
-    model = settings.get(f"core.{provider}.{'light-model' if low else 'model'}", "")
+    from core.cognitive_tiers import resolve_provider_tier_config
+    model = resolve_provider_tier_config(settings, provider)["model"]
     limits = settings.get("core.provider_context_limits", {}) or {}
     entry = limits.get(f"{provider}/{model}", limits.get(provider, limits.get("default", {})))
     if not isinstance(entry, dict):
@@ -186,9 +186,9 @@ def inject_organ_fragments_into_memory_block(
     """Priority-arbitrated injection of Pillar 7 wake fragments inside MEMORY_BEGIN..MEMORY_END.
 
     Priority order (strictly preserving static prefix byte-for-byte):
-      1. Sanctuary Mirrors (`S1..S3`) + wake header + continuity (ALWAYS claims first)
-      2. InteroceptionProvider fragments
-      3. CognitivePlaybookProvider fragments
+      1. Mirrors (`S1/S2` + active counterparty) + wake header + continuity (ALWAYS claims first)
+      2. CognitivePlaybookProvider fragments (Layer 0.5 Playbook / Blind Spots; placed right after Mirrors)
+      3. InteroceptionProvider fragments
       4. Morphological Prospective Attractors (yields first under tight dynamic budgets)
     """
     intero = [str(f).strip() for f in (interoception_fragments or []) if isinstance(f, str) and f.strip()]
@@ -223,6 +223,17 @@ def inject_organ_fragments_into_memory_block(
     else:
         core_block = dynamic_inner.rstrip()
         prospective_block = ""
+
+    mirror_head = core_block
+    core_tail = ""
+    core_marker_idx = -1
+    for marker in ("[Memory Status:", "--- Short-Term Memory", "[Active Spine]"):
+        m_idx = core_block.find(marker)
+        if m_idx >= 0 and (core_marker_idx < 0 or m_idx < core_marker_idx):
+            core_marker_idx = m_idx
+    if core_marker_idx >= 0:
+        mirror_head = core_block[:core_marker_idx].rstrip()
+        core_tail = core_block[core_marker_idx:].strip()
 
     remaining = None
     if max_dynamic_bytes is not None:
@@ -261,8 +272,9 @@ def inject_organ_fragments_into_memory_block(
                 stats["dropped_bytes"] += frag_bytes
         return accepted
 
-    kept_intero = _claim_fragments(intero, "interoception_bytes")
+    # Layer 0.5 Playbook / Blind Spots claim budget BEFORE Interoception and Prospective Attractors.
     kept_playbooks = _claim_fragments(playbooks, "playbook_bytes")
+    kept_intero = _claim_fragments(intero, "interoception_bytes")
 
     kept_prospective = prospective_block
     if prospective_block and remaining is not None:
@@ -280,9 +292,12 @@ def inject_organ_fragments_into_memory_block(
             stats["dropped_bytes"] += prosp_bytes
             kept_prospective = ""
 
-    sections = [core_block] if core_block else []
-    sections.extend(kept_intero)
+    # Order: Mirrors -> Playbook/Blind Spots -> STM/Status/Active Spine -> Interoception -> Prospective
+    sections = [mirror_head] if mirror_head else []
     sections.extend(kept_playbooks)
+    if core_tail:
+        sections.append(core_tail)
+    sections.extend(kept_intero)
     if kept_prospective:
         sections.append(kept_prospective)
 
@@ -313,12 +328,14 @@ class MemoryContextWorkerMixin:
         if getattr(self, "_append_worker_static_instructions", False):
             system_instruction = inject_static_worker_instructions(system_instruction or "")
         text = fit_system_prompt(system_instruction, self.settings, getattr(self, "tools", None))
-        # Gemini chat config is captured at creation; recreate with unchanged
-        # history so the next function response uses the updated system block.
-        if getattr(self, "thinker_chat", None) is not None:
-            config = self.thinker_config.model_copy(update={"system_instruction": text})
-            history = self._get_chat_history()
-            chat = self.client.chats.create(model=self.current_thinker_model, config=config, history=history)
-            self.thinker_config = config
-            self.thinker_chat = chat
-        self.sys_instruct = text
+        lock = getattr(self, "_history_lock", None) or getattr(self, "_chat_lock", None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            # Gemini chat config is captured at creation; recreate with unchanged
+            # history so the next function response uses the updated system block.
+            if getattr(self, "thinker_chat", None) is not None:
+                config = self.thinker_config.model_copy(update={"system_instruction": text})
+                history = self._get_chat_history()
+                chat = self.client.chats.create(model=self.current_thinker_model, config=config, history=history)
+                self.thinker_config = config
+                self.thinker_chat = chat
+            self.sys_instruct = text

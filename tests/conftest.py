@@ -1,4 +1,5 @@
 import functools
+import gc
 import os
 from pathlib import Path
 import re
@@ -24,7 +25,7 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-_READONLY_CACHE_SUBDIRS = ("chroma", "camoufox", "puppeteer")
+_READONLY_CACHE_SUBDIRS = ("chroma", "camoucat", "camoufox", "camoucore", "puppeteer")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _EMBED_STOPWORDS = frozenset(
     {
@@ -69,7 +70,7 @@ def pytest_collection_modifyitems(config, items):
       workers (`settings_panel`, `gui`, `cip_forge`, `browser`, plus `onnx_semantic`
       when `browser` is absent).
     - Keeps the session-closing browser test last within the `browser` group so
-      Camoufox cold-boots only once per run.
+      Camoucat cold-boots only once per run.
     """
     module_flags_cache = {}
     for item in items:
@@ -258,7 +259,7 @@ def isolate_xdg_data_for_tests():
 
     Ensures tests never mutate real user data (~/.var/app/com.openamity.OpenAmity/data)
     or contend on ~/.cache across xdist workers, while symlinking pre-downloaded
-    chroma/camoufox/puppeteer caches so models and browsers are never re-downloaded.
+    chroma/camoucat/camoufox/camoucore/puppeteer caches so models and browsers are never re-downloaded.
     """
     worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
     temp_xdg_data = tempfile.mkdtemp(prefix=f"openamity_pytest_data_{worker_id}_")
@@ -765,9 +766,9 @@ def fast_mempalace_embedder(monkeypatch):
 
 @pytest.fixture(scope="session")
 def session_browser_manager():
-    """Shared session-scoped Camoufox BrowserManager for xdist_group('browser') tests.
+    """Shared session-scoped Camoucat BrowserManager for xdist_group('browser') tests.
 
-    Avoids redundant cold Camoufox launches across browser integration modules while
+    Avoids redundant cold Camoucat launches across browser integration modules while
     guaranteeing deterministic browser + event-loop shutdown at session end.
     """
     from core.browser_manager import BrowserManager
@@ -833,7 +834,7 @@ def reset_settings_panel(panel) -> None:
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            for sig_name in ("wizard_finished", "settings_saved", "close_requested", "agent_restored"):
+            for sig_name in ("wizard_finished", "wizard_cancelled", "settings_saved", "close_requested", "agent_restored"):
                 sig = getattr(panel, sig_name, None)
                 if sig is not None:
                     try:
@@ -845,8 +846,10 @@ def reset_settings_panel(panel) -> None:
         orig_models = getattr(panel, "_pytest_orig_openrouter_models", None)
         if orig_models is not None and (
             panel._openrouter_models_list != orig_models
+            or getattr(panel, "_openrouter_powerful_models_list", None) != orig_models
             or panel._openrouter_light_models_list != orig_models
         ):
+            panel._openrouter_powerful_models_list = list(orig_models)
             panel._openrouter_models_list = list(orig_models)
             panel._openrouter_light_models_list = list(orig_models)
             panel._refresh_openrouter_provider_dropdowns()
@@ -885,10 +888,23 @@ def reset_settings_panel(panel) -> None:
             if w is not None:
                 w.clear()
 
+        # Restore combo item lists if a previous test mutated them via *_models_fetched.
+        orig_combos = getattr(panel, "_pytest_orig_combo_items", None) or {}
+        for _attr, _orig_items in orig_combos.items():
+            _cb = getattr(panel, _attr, None)
+            if _cb is None:
+                continue
+            _cur_items = [_cb.itemText(i) for i in range(_cb.count())]
+            if _cur_items != _orig_items:
+                _cb.blockSignals(True)
+                _cb.clear()
+                _cb.addItems(_orig_items)
+                _cb.blockSignals(False)
+
         # Reset provider accordion & model controls to Gemini default.
         panel._select_provider("gemini")
         for prov in ("gemini", "claude", "chatgpt", "deepseek"):
-            for suffix in ("model", "light_model"):
+            for suffix in ("powerful_model", "model", "light_model"):
                 cb = getattr(panel, f"ui_{prov}_{suffix}", None)
                 if cb is not None and cb.count() > 0:
                     cb.setCurrentIndex(0)
@@ -896,9 +912,15 @@ def reset_settings_panel(panel) -> None:
                 if ce is not None:
                     ce.clear()
                     ce.hide()
-            tc = getattr(panel, f"ui_{prov}_thinking_level", None)
-            if tc is not None and tc.count() > 0:
-                tc.setCurrentIndex(0)
+            for t_attr, t_def in (
+                (f"ui_{prov}_powerful_thinking_level", "high"),
+                (f"ui_{prov}_thinking_level", "low"),
+                (f"ui_{prov}_light_thinking_level", "low"),
+            ):
+                tc = getattr(panel, t_attr, None)
+                if tc is not None and tc.count() > 0:
+                    t_idx = tc.findText(t_def)
+                    tc.setCurrentIndex(t_idx if t_idx >= 0 else 0)
             fb = getattr(panel, f"ui_{prov}_fetch_btn", None)
             if fb is not None:
                 fb.setEnabled(True)
@@ -907,20 +929,46 @@ def reset_settings_panel(panel) -> None:
             if fs is not None:
                 fs.setText("")
 
-        for attr in ("ui_openrouter_fetch_btn", "ui_media_openrouter_fetch_btn"):
+        for attr in (
+            "ui_openrouter_fetch_btn",
+            "ui_media_openrouter_fetch_btn",
+            "ui_media_gemini_fetch_btn",
+            "ui_voice_gemini_fetch_btn",
+            "ui_voice_piper_fetch_btn",
+        ):
             btn = getattr(panel, attr, None)
             if btn is not None:
                 btn.setEnabled(True)
                 btn.setText("🔄")
-        for attr in ("ui_openrouter_fetch_status", "ui_media_openrouter_fetch_status"):
+        for attr in (
+            "ui_openrouter_fetch_status",
+            "ui_media_openrouter_fetch_status",
+            "ui_media_gemini_fetch_status",
+            "ui_voice_gemini_fetch_status",
+            "ui_voice_piper_fetch_status",
+        ):
             lbl = getattr(panel, attr, None)
             if lbl is not None:
                 lbl.setText("")
-        for attr in ("ui_openrouter_custom_model", "ui_openrouter_custom_light_model"):
+        for attr in (
+            "ui_openrouter_custom_powerful_model",
+            "ui_openrouter_custom_model",
+            "ui_openrouter_custom_light_model",
+            "ui_voice_gemini_custom_model",
+        ):
             ce = getattr(panel, attr, None)
             if ce is not None:
                 ce.clear()
                 ce.hide()
+        for t_attr, t_def in (
+            ("ui_openrouter_powerful_thinking_level", "high"),
+            ("ui_openrouter_thinking_level", "low"),
+            ("ui_openrouter_light_thinking_level", "low"),
+        ):
+            tc = getattr(panel, t_attr, None)
+            if tc is not None and tc.count() > 0:
+                t_idx = tc.findText(t_def)
+                tc.setCurrentIndex(t_idx if t_idx >= 0 else 0)
         for attr in (
             "ui_openrouter_provider",
             "ui_openrouter_model",
@@ -1019,6 +1067,20 @@ def _session_settings_panel(qapp):
     panel._pytest_orig_or_provider = panel.ui_openrouter_provider.currentText()
     panel._pytest_orig_or_light_provider = panel.ui_openrouter_light_provider.currentText()
     panel._pytest_orig_preset_state = _snapshot_preset_ui_state(panel)
+    panel._pytest_orig_combo_items = {}
+    for _prov in ("gemini", "claude", "chatgpt", "deepseek"):
+        for _suf in ("powerful_model", "model", "light_model"):
+            _cb = getattr(panel, f"ui_{_prov}_{_suf}", None)
+            if _cb is not None:
+                panel._pytest_orig_combo_items[f"ui_{_prov}_{_suf}"] = [
+                    _cb.itemText(i) for i in range(_cb.count())
+                ]
+    for _attr in ("ui_media_gemini_model", "ui_voice_gemini_model", "ui_voice_piper_model"):
+        _cb = getattr(panel, _attr, None)
+        if _cb is not None:
+            panel._pytest_orig_combo_items[_attr] = [
+                _cb.itemText(i) for i in range(_cb.count())
+            ]
     if hasattr(panel, "whatsapp_timer") and panel.whatsapp_timer.isActive():
         panel.whatsapp_timer.stop()
     yield panel
@@ -1037,3 +1099,50 @@ def settings_panel(_session_settings_panel):
         _session_settings_panel.agent_manager = None
 
 
+@pytest.fixture(autouse=True)
+def _release_chroma_systems_after_test():
+    """Stop and evict ChromaDB systems created during each test to prevent FD exhaustion."""
+    ssc_mod = sys.modules.get("chromadb.api.shared_system_client")
+    if ssc_mod is not None:
+        existing_keys = set(ssc_mod.SharedSystemClient._identifier_to_system.keys())
+    else:
+        existing_keys = set()
+
+    yield
+
+    ssc_mod = sys.modules.get("chromadb.api.shared_system_client")
+    if ssc_mod is None:
+        return
+    ssc_cls = ssc_mod.SharedSystemClient
+    new_keys = [k for k in list(ssc_cls._identifier_to_system.keys()) if k not in existing_keys]
+    if not new_keys:
+        return
+    for key in new_keys:
+        sys_obj = ssc_cls._identifier_to_system.pop(key, None)
+        if hasattr(ssc_cls, "_identifier_to_refcount"):
+            ssc_cls._identifier_to_refcount.pop(key, None)
+        if sys_obj is not None:
+            try:
+                sys_obj.stop()
+            except Exception:
+                pass
+    gc.collect()
+
+
+@pytest.fixture(autouse=True)
+def _reset_logger_agent_context():
+    """Prevent agent_id_var ContextVar from leaking across tests on the main thread."""
+    lc_mod = sys.modules.get("core.logger_config")
+    token = lc_mod.agent_id_var.set(None) if lc_mod is not None and hasattr(lc_mod, "agent_id_var") else None
+    yield
+    lc_mod = sys.modules.get("core.logger_config")
+    if lc_mod is not None and hasattr(lc_mod, "agent_id_var"):
+        if token is not None:
+            try:
+                lc_mod.agent_id_var.reset(token)
+            except Exception:
+                lc_mod.agent_id_var.set(None)
+        else:
+            lc_mod.agent_id_var.set(None)
+    if lc_mod is not None and hasattr(lc_mod, "set_active_websearch_agent_id"):
+        lc_mod.set_active_websearch_agent_id(None)

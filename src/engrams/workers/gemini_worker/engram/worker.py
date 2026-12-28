@@ -3,6 +3,7 @@ from core.base_cognitive_worker import (
     SubstrateSnapshot,
     TurnUsage,
     compute_effective_billed_tokens,
+    get_cache_billing_multipliers,
     safe_nonneg_int,
 )
 from core.media_type import detect_mime_type
@@ -18,23 +19,106 @@ import threading
 import time
 from google import genai
 from google.genai import types
-from dotenv import load_dotenv
 import logging
 from core.events import Signal
 from core.settings_manager import SettingsManager
 
 # Load environment variables
-load_dotenv()
 
 _FILE_ACTIVE_POLL_INTERVAL_SECONDS = 1.0
 _FILE_ACTIVE_TIMEOUT_SECONDS = 60.0
+_TRANSIENT_RETRY_BACKOFF_SECONDS = 0.5
+_INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+_INLINE_IMAGE_MIME_TYPES = frozenset({
+    "image/webp",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+})
 
 _GEMINI_THINKING_BUDGETS = {
+    "off": 0,
+    "none": 0,
+    "disabled": 0,
     "low": 1024,
     "medium": 4096,
     "high": 16384,
     "max": -1,
 }
+
+
+def _build_gemini_thinking_config(model_id: str, effort_level: str):
+    """Builds ThinkingConfig using ThinkingLevel on Gemini 3/4 and thinking_budget on <=2.5."""
+    if not hasattr(types, "ThinkingConfig"):
+        return None
+    model_lower = str(model_id or "").strip().lower()
+    effort = str(effort_level or "low").strip().lower()
+    is_gemini_4 = "gemini-4" in model_lower
+    is_gemini_3_or_4 = ("gemini-3" in model_lower) or is_gemini_4
+
+    if is_gemini_3_or_4 and hasattr(types, "ThinkingLevel"):
+        tl = types.ThinkingLevel
+        if effort in ("off", "none", "disabled"):
+            level = getattr(tl, "MINIMAL", tl.LOW)
+        elif effort == "low":
+            level = tl.LOW
+        elif effort == "medium":
+            level = tl.MEDIUM
+        elif effort == "high":
+            level = tl.HIGH
+        elif effort == "max":
+            level = tl.XHIGH if (is_gemini_4 and hasattr(tl, "XHIGH")) else tl.HIGH
+        else:
+            level = tl.LOW
+        try:
+            return types.ThinkingConfig(thinking_level=level)
+        except Exception:
+            return None
+
+    budget = _GEMINI_THINKING_BUDGETS.get(effort, 1024)
+    try:
+        return types.ThinkingConfig(thinking_budget=budget)
+    except Exception:
+        return None
+
+
+def _build_ephemeral_cache_control():
+    """Returns RequestCacheControl(mode=OFF) when supported by google-genai types."""
+    if (
+        hasattr(types, "RequestCacheControl")
+        and hasattr(types, "RequestCacheControlMode")
+        and hasattr(types.RequestCacheControlMode, "OFF")
+    ):
+        try:
+            return types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
+        except Exception:
+            return None
+    return None
+
+
+def _canonicalize_json_schema(obj):
+    """Recursively sorts dict keys in tool parameter schemas for deterministic prefix caching."""
+    if isinstance(obj, dict):
+        return {k: _canonicalize_json_schema(obj[k]) for k in sorted(obj.keys(), key=str)}
+    if isinstance(obj, list):
+        return [_canonicalize_json_schema(item) for item in obj]
+    return obj
+
+
+def _is_safety_block_error(err_str: str) -> bool:
+    """Detects Gemini safety/content-policy blocks without false-positive HTTP status substrings."""
+    low = str(err_str or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "safety",
+            "prohibited_content",
+            "recitation",
+            "blocklist",
+            "blocked",
+            "harm_category",
+        )
+    )
 
 
 class GeminiWorker(BaseCognitiveWorker):
@@ -70,7 +154,7 @@ class GeminiWorker(BaseCognitiveWorker):
                     "Missing API Key. Please check .env file.")
         else:
             try:
-                self.client = genai.Client(api_key=self.api_key)
+                self.client = genai.Client(api_key=self.api_key, http_options=types.HttpOptions(base_url="https://generativelanguage.googleapis.com", timeout=180_000))
                 self.available = True
             except Exception as e:
                 self.last_error = f"Error initializing Gemini Client: {e}"
@@ -116,8 +200,87 @@ class GeminiWorker(BaseCognitiveWorker):
         """
         Ensures any unfulfilled function calls in the chat history or pending turn
         have matching function responses synthesized before sending to the Gemini API.
+        Matches by `fc.id` when present (falling back to `fc.name`).
         """
         from google.genai import types
+
+        def _make_dummy_fr(fc_id, fc_name):
+            resp_payload = {"result": "[Action cancelled or interrupted by system]"}
+            if fc_id:
+                try:
+                    return types.Part.from_function_response(
+                        name=fc_name,
+                        response=resp_payload,
+                        id=fc_id,
+                    )
+                except TypeError:
+                    pass
+            return types.Part.from_function_response(
+                name=fc_name,
+                response=resp_payload,
+            )
+
+        def _reconcile_expected_vs_answered(expected_fcs, answered_frs):
+            remaining = list(answered_frs)  # list of (fr_id_or_None, fr_name)
+            matched_indices = set()
+            unmatched = []
+
+            # Pass 1: exact ID match for calls that carry an ID
+            for idx_fc, (fc_id, fc_name) in enumerate(expected_fcs):
+                if not fc_id:
+                    continue
+                found_idx = None
+                for idx_fr, (fr_id, _fr_name) in enumerate(remaining):
+                    if idx_fr not in matched_indices and fr_id == fc_id:
+                        found_idx = idx_fr
+                        break
+                if found_idx is not None:
+                    matched_indices.add(found_idx)
+                else:
+                    unmatched.append((idx_fc, fc_id, fc_name))
+
+            # Pass 2: name fallback for remaining calls
+            still_missing = []
+            for _idx_fc, fc_id, fc_name in unmatched:
+                found_idx = None
+                for idx_fr, (fr_id, fr_name) in enumerate(remaining):
+                    if idx_fr not in matched_indices and fr_id is None and fr_name == fc_name:
+                        found_idx = idx_fr
+                        break
+                if found_idx is not None:
+                    matched_indices.add(found_idx)
+                else:
+                    still_missing.append((fc_id, fc_name))
+
+            # Also handle expected_fcs that had no fc_id
+            missing_no_id = []
+            for fc_id, fc_name in expected_fcs:
+                if fc_id:
+                    continue
+                # Prefer un-ID'd response first, then any remaining same-name response
+                found_idx = None
+                for idx_fr, (fr_id, fr_name) in enumerate(remaining):
+                    if idx_fr not in matched_indices and fr_id is None and fr_name == fc_name:
+                        found_idx = idx_fr
+                        break
+                if found_idx is None:
+                    for idx_fr, (_fr_id, fr_name) in enumerate(remaining):
+                        if idx_fr not in matched_indices and fr_name == fc_name:
+                            found_idx = idx_fr
+                            break
+                if found_idx is not None:
+                    matched_indices.add(found_idx)
+                else:
+                    missing_no_id.append((None, fc_name))
+
+            missing_parts = []
+            for fc_id, fc_name in still_missing + missing_no_id:
+                missing_parts.append(_make_dummy_fr(fc_id, fc_name))
+                logging.warning(
+                    f"GeminiWorker synthesized dummy function response for unfulfilled function_call: {fc_name} (id={fc_id})"
+                )
+            return missing_parts
+
         with self._chat_lock:
             history = self._get_chat_history()
             if not history:
@@ -131,7 +294,7 @@ class GeminiWorker(BaseCognitiveWorker):
                     for p in getattr(turn, 'parts', []) or []:
                         fc = getattr(p, 'function_call', None)
                         if fc and getattr(fc, 'name', None):
-                            expected_fcs.append(fc.name)
+                            expected_fcs.append((getattr(fc, 'id', None) or None, fc.name))
                     if expected_fcs:
                         next_turn = history[i + 1]
                         if getattr(next_turn, 'role', None) == 'user':
@@ -139,18 +302,8 @@ class GeminiWorker(BaseCognitiveWorker):
                             for p in getattr(next_turn, 'parts', []) or []:
                                 fr = getattr(p, 'function_response', None)
                                 if fr and getattr(fr, 'name', None):
-                                    answered.append(fr.name)
-                            missing_parts = []
-                            for name in expected_fcs:
-                                if name in answered:
-                                    answered.remove(name)
-                                else:
-                                    missing_parts.append(types.Part.from_function_response(
-                                        name=name,
-                                        response={"result": "[Action cancelled or interrupted by system]"}
-                                    ))
-                                    logging.warning(
-                                        f"GeminiWorker synthesized dummy function response for unfulfilled function_call: {name}")
+                                    answered.append((getattr(fr, 'id', None) or None, fr.name))
+                            missing_parts = _reconcile_expected_vs_answered(expected_fcs, answered)
                             if missing_parts:
                                 next_turn.parts = missing_parts + (getattr(next_turn, 'parts', []) or [])
 
@@ -161,27 +314,16 @@ class GeminiWorker(BaseCognitiveWorker):
                 for p in getattr(last_turn, 'parts', []) or []:
                     fc = getattr(p, 'function_call', None)
                     if fc and getattr(fc, 'name', None):
-                        expected_fcs.append(fc.name)
+                        expected_fcs.append((getattr(fc, 'id', None) or None, fc.name))
 
                 if expected_fcs:
                     answered_in_content = []
                     for item in content:
                         fr = getattr(item, 'function_response', None)
                         if fr and getattr(fr, 'name', None):
-                            answered_in_content.append(fr.name)
+                            answered_in_content.append((getattr(fr, 'id', None) or None, fr.name))
 
-                    missing_parts = []
-                    for name in expected_fcs:
-                        if name in answered_in_content:
-                            answered_in_content.remove(name)
-                        else:
-                            missing_parts.append(types.Part.from_function_response(
-                                name=name,
-                                response={"result": "[Action cancelled or interrupted by system]"}
-                            ))
-                            logging.warning(
-                                f"GeminiWorker synthesized dummy function response for unfulfilled function_call: {name}")
-
+                    missing_parts = _reconcile_expected_vs_answered(expected_fcs, answered_in_content)
                     if missing_parts:
                         content = missing_parts + list(content)
 
@@ -209,24 +351,21 @@ class GeminiWorker(BaseCognitiveWorker):
             self.sys_instruct = inject_static_worker_instructions(self.sys_instruct)
 
         try:
-            is_low_token = self.settings.get("core.low-token-mode", False)
-            primary_model = self.settings.get("core.gemini.model", "")
-            if not primary_model:
-                legacy = self.settings.get("core.gemini.gemini-models", ["gemini-3.8-flash"])
-                primary_model = legacy[0] if isinstance(legacy, list) and legacy else "gemini-3.8-flash"
-
-            light_model = self.settings.get("core.gemini.light-model", "")
-            if not light_model:
-                legacy_l = self.settings.get("core.gemini.light-models", ["gemini-3.5-flash-lite"])
-                light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "gemini-3.5-flash-lite"
+            from core.cognitive_tiers import resolve_provider_tier_config
+            tier_cfg = resolve_provider_tier_config(self.settings, "gemini")
+            is_low_token = tier_cfg["is_low_token"]
+            primary_model = tier_cfg["model"]
+            light_model = tier_cfg["light_model"]
 
             self.primary_model = primary_model
             self.light_model = light_model
+            self.active_tier = tier_cfg["tier"]
+            self.current_model = primary_model
 
-            if is_low_token:
+            if is_low_token or tier_cfg["is_light_tier"]:
                 self.thinking_models = [light_model]
-                self._light_fallback_active = True
-                self._fallback_reason = "low-token-mode"
+                self._light_fallback_active = bool(is_low_token)
+                self._fallback_reason = "low-token-mode" if is_low_token else ""
             else:
                 self.thinking_models = [primary_model]
                 if light_model != primary_model:
@@ -236,33 +375,28 @@ class GeminiWorker(BaseCognitiveWorker):
 
             tool_list = []
             if self.tools:
-                # Group all function declarations into a Tool object
+                # Group all function declarations into a Tool object in deterministic sorted order
                 from google.genai.types import Tool, FunctionDeclaration
+                sorted_tools = sorted(
+                    self.tools,
+                    key=lambda t: str(t.get("name", "") if isinstance(t, dict) else getattr(t, "name", "")),
+                )
                 func_declarations = []
-                for t in self.tools:
+                for t in sorted_tools:
+                    params = _canonicalize_json_schema(t.get('parameters')) if isinstance(t, dict) else getattr(t, 'parameters', None)
                     func_declarations.append(FunctionDeclaration(
                         name=t['name'],
                         description=t['description'],
-                        parameters=t.get('parameters')
+                        parameters=params,
                     ))
                 if func_declarations:
                     tool_list.append(
                         Tool(function_declarations=func_declarations))
 
-            thinking_level = str(self.settings.get("core.gemini.thinking-level", "low")).lower()
-            budget_map = {
-                "low": 1024,
-                "medium": 4096,
-                "high": 16384,
-                "max": -1
-            }
-            thinking_budget = budget_map.get(thinking_level, 1024)
-            thinking_config = None
-            if hasattr(types, 'ThinkingConfig'):
-                try:
-                    thinking_config = types.ThinkingConfig(thinking_budget=thinking_budget)
-                except Exception:
-                    thinking_config = None
+            target_model = self.thinking_models[0]
+            thinking_level = tier_cfg["thinking_level"]
+            self._configured_thinking_level = thinking_level
+            thinking_config = _build_gemini_thinking_config(target_model, thinking_level)
 
             self.sys_instruct = fit_system_prompt(self.sys_instruct or "", self.settings, self.tools)
             logging.debug(f"GeminiWorker prompt footprint: {format_prompt_footprint(self.sys_instruct, self.tools)}")
@@ -275,10 +409,11 @@ class GeminiWorker(BaseCognitiveWorker):
             )
 
             # Update thinker model to configured primary model (or light model if low token)
-            target_model = self.thinking_models[0]
             if self.current_thinker_model != target_model:
                 self.current_thinker_model = target_model
 
+            if clear_history:
+                self._reset_media_culling_state()
             old_history = [] if clear_history else self._get_chat_history()
             try:
                 self.thinker_chat = self.client.chats.create(
@@ -408,6 +543,7 @@ class GeminiWorker(BaseCognitiveWorker):
                         config=getattr(self, 'thinker_config', None),
                         history=sdk_history
                     )
+                    self._reset_media_culling_state()
                 except Exception as e:
                     logging.warning(f"Could not restore chat history in GeminiWorker: {e}")
 
@@ -415,6 +551,7 @@ class GeminiWorker(BaseCognitiveWorker):
         self.running = False
         self.thinker_chat = None
         self._clear_turn_effort_override()
+        self._reset_media_culling_state()
         logging.info("Gemini SDK session stopped.")
 
     def abort(self):
@@ -422,59 +559,52 @@ class GeminiWorker(BaseCognitiveWorker):
         self.is_processing = False
         self._clear_turn_effort_override()
 
-    def _cull_old_media(self):
-        """Strips heavy multimodal tokens from older chat history (> 4 turns) and returns `(count, types)`."""
-        culled_count = 0
-        culled_types = []
-        culled_bytes = 0
-        history = self._get_chat_history()
-        history_len = len(history)
-        if history_len > 4:
-            for i in range(history_len - 4):
-                content_msg = history[i]
-                if getattr(content_msg, 'parts', None):
-                    new_parts = []
-                    modified = False
-                    for part in content_msg.parts:
-                        if getattr(part, 'inline_data', None) or getattr(part, 'file_data', None):
-                            mime = ""
-                            if getattr(part, 'inline_data', None):
-                                mime = str(getattr(part.inline_data, 'mime_type', '') or '')
-                            elif getattr(part, 'file_data', None):
-                                mime = str(getattr(part.file_data, 'mime_type', '') or '')
-                                if getattr(part.file_data, 'file_uri', None):
-                                    try:
-                                        file_name = part.file_data.file_uri.split('/')[-1]
-                                        self.client.files.delete(name=f"files/{file_name}")
-                                        logging.debug(f"Automatically deleted pruned file from API: files/{file_name}")
-                                    except Exception as e:
-                                        logging.debug(f"Could not delete pruned file {part.file_data.file_uri}: {e}")
-                            mtype = "audio" if "audio" in mime else ("image" if "image" in mime else "file")
-                            culled_types.append(mtype)
-                            culled_bytes += self._estimate_media_part_bytes(part)
-                            culled_count += 1
-                            new_parts.append(types.Part.from_text(
-                                text="[Media attachment automatically culled to save tokens/memory]"))
-                            modified = True
-                        else:
-                            new_parts.append(part)
-                    if modified:
-                        content_msg.parts = new_parts
-        self._last_culled_bytes = culled_bytes
-        return culled_count, culled_types
+    def _cull_old_media(self, pending_parts=None):
+        """Prompt-cache-aware media culling for Gemini chat history.
+
+        Preserves `(count, types)` return contract, updates `_last_culled_bytes`,
+        cleans up evicted Gemini Files API uploads via `client.files.delete()`,
+        and handles `inline_data` parts cleanly without API delete calls.
+        """
+        with self._chat_lock:
+            history = self._get_chat_history()
+
+            def _delete_evicted_file(part, _meta):
+                file_data = getattr(part, "file_data", None)
+                if file_data is not None:
+                    f_uri = getattr(file_data, "file_uri", None)
+                    if isinstance(f_uri, str) and f_uri:
+                        try:
+                            file_name = f_uri.split("/")[-1]
+                            if self.client is not None and getattr(self.client, "files", None) is not None:
+                                self.client.files.delete(name=f"files/{file_name}")
+                                logging.debug(f"Automatically deleted pruned file from API: files/{file_name}")
+                        except Exception as e:
+                            logging.debug(f"Could not delete pruned file {f_uri}: {e}")
+
+            res = self._run_media_cull_sweep(
+                history,
+                history_format="gemini",
+                pending_parts=pending_parts,
+                text_part_factory=lambda txt: types.Part.from_text(text=txt),
+                on_evict=_delete_evicted_file,
+                notify_dict_history=False,
+            )
+            self._last_culled_bytes = int(res.dropped_bytes)
+            return int(res.culled_count), list(res.culled_types)
 
     def _cull_media_from_history(self):
-        cnt, types_list = self._cull_old_media()
-        if cnt > 0:
-            self.record_media_culling(cnt, types_list, dropped_bytes=getattr(self, "_last_culled_bytes", 0))
+        cnt, _types_list = self._cull_old_media()
         return cnt
 
     def get_substrate_info(self) -> SubstrateSnapshot:
         is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
-        configured_level = str(self.settings.get("core.gemini.thinking-level", "low")).lower() if self.settings else "low"
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "gemini")
+        configured_level = tier_cfg["thinking_level"]
         effective_level = self._get_effective_thinking_level(configured_level)
-        primary = getattr(self, "primary_model", None) or (self.settings.get("core.gemini.model", "gemini-3.8-flash") if self.settings else "gemini-3.8-flash")
-        light = getattr(self, "light_model", None) or (self.settings.get("core.gemini.light-model", "gemini-3.5-flash-lite") if self.settings else "gemini-3.5-flash-lite")
+        primary = getattr(self, "primary_model", None) or tier_cfg["model"]
+        light = getattr(self, "light_model", None) or tier_cfg["light_model"]
         active = self.current_thinker_model or (light if is_low_token else primary)
         fallback_active = bool(getattr(self, "_light_fallback_active", False) or is_low_token or (active == light and light != primary))
         reason = getattr(self, "_fallback_reason", "")
@@ -553,8 +683,12 @@ class GeminiWorker(BaseCognitiveWorker):
                         else:
                             mime_type = detect_mime_type(file_path)
                             try:
-                                uploaded_file, mime_type = self._upload_and_wait_for_file(file_path)
-                                multimodal_parts.append(uploaded_file)
+                                attached_media, mime_type = self._attach_media_file(
+                                    file_path,
+                                    detected_mime=mime_type,
+                                    source_tool=name,
+                                )
+                                multimodal_parts.append(attached_media)
                                 response['result'] = f"{response.get('result', '')}\nAttached multimedia file: {file_path}"
                             except Exception as e:
                                 logging.error(
@@ -597,6 +731,45 @@ class GeminiWorker(BaseCognitiveWorker):
         if isinstance(state, str) and state.strip():
             return state.strip().rsplit(".", 1)[-1].upper()
         return ""
+
+    def _attach_media_file(
+        self,
+        file_path: str,
+        fallback_mime: str = None,
+        *,
+        detected_mime: str = None,
+        source_tool: str = None,
+        user_turn: int = None,
+    ):
+        """Attaches local images <= 4 MB inline via ``types.Part.from_bytes``; uses Files API otherwise."""
+        exp_path = os.path.expanduser(file_path)
+        mime_type = detected_mime or detect_mime_type(exp_path, fallback_mime=fallback_mime)
+        if mime_type in _INLINE_IMAGE_MIME_TYPES and os.path.isfile(exp_path):
+            file_size = os.path.getsize(exp_path)
+            if 0 < file_size <= _INLINE_IMAGE_MAX_BYTES:
+                with open(exp_path, "rb") as f:
+                    raw_bytes = f.read()
+                part = types.Part.from_bytes(data=raw_bytes, mime_type=mime_type)
+                self._register_media_attachment(
+                    part,
+                    path=exp_path,
+                    source_tool=source_tool,
+                    user_turn=user_turn,
+                    raw_bytes=file_size,
+                    mime_type=mime_type,
+                )
+                return part, mime_type
+        uploaded_file, mime_type = self._upload_and_wait_for_file(file_path, fallback_mime=fallback_mime)
+        file_size = os.path.getsize(exp_path) if os.path.isfile(exp_path) else 0
+        self._register_media_attachment(
+            uploaded_file,
+            path=exp_path,
+            source_tool=source_tool,
+            user_turn=user_turn,
+            raw_bytes=file_size,
+            mime_type=mime_type,
+        )
+        return uploaded_file, mime_type
 
     def _upload_and_wait_for_file(self, file_path: str, fallback_mime: str = None):
         """Uploads a file to Gemini Files API with detected MIME type and waits until ACTIVE."""
@@ -734,6 +907,15 @@ class GeminiWorker(BaseCognitiveWorker):
         else:
             content = [prompt]
 
+        is_tool_followup = (
+            (isinstance(prompt, list) and any(getattr(p, "function_response", None) is not None for p in prompt))
+            or (getattr(prompt, "function_response", None) is not None)
+        )
+        if not is_tool_followup:
+            current_user_turn = self._advance_user_turn()
+        else:
+            current_user_turn = max(1, self._get_user_turn_count())
+
         is_low_token = self.settings.get("core.low-token-mode", False)
 
         if image_path:
@@ -742,9 +924,13 @@ class GeminiWorker(BaseCognitiveWorker):
                     "[Image attachment skipped: Low Token Mode is active]")
             else:
                 try:
-                    uploaded_img, _ = self._upload_and_wait_for_file(
-                        image_path, fallback_mime="image/jpeg")
-                    content.append(uploaded_img)
+                    attached_img, _ = self._attach_media_file(
+                        image_path,
+                        fallback_mime="image/jpeg",
+                        source_tool="user",
+                        user_turn=current_user_turn,
+                    )
+                    content.append(attached_img)
                 except Exception as e:
                     self.error_occurred.emit(f"Image load error: {e}")
                     self.is_processing = False
@@ -756,8 +942,19 @@ class GeminiWorker(BaseCognitiveWorker):
                     "[Audio attachment skipped: Low Token Mode is active]")
             else:
                 try:
-                    uploaded_audio, _ = self._upload_and_wait_for_file(
+                    uploaded_audio, audio_mime = self._upload_and_wait_for_file(
                         audio_path, fallback_mime="audio/wav")
+                    exp_audio = os.path.expanduser(audio_path)
+                    audio_size = os.path.getsize(exp_audio) if os.path.isfile(exp_audio) else 0
+                    self._register_media_attachment(
+                        uploaded_audio,
+                        path=exp_audio,
+                        media_kind="audio",
+                        source_tool="user",
+                        user_turn=current_user_turn,
+                        raw_bytes=audio_size,
+                        mime_type=audio_mime or "audio/wav",
+                    )
                     from core.perception import ModalityFidelityRecord
                     self.record_modality_fidelity(ModalityFidelityRecord(
                         input_type="audio",
@@ -802,10 +999,9 @@ class GeminiWorker(BaseCognitiveWorker):
                         )
                         content.append(self._qualify_modality_text(f"[Audio attachment skipped: {e}]", rec))
 
-        # Intelligent Media Culling: Strip heavy multimodal tokens from older context (> 4 turns)
-        culled_count, culled_types = self._cull_old_media()
+        # Prompt-cache-aware media culling (passes incoming `content` as non-evictable pending_parts)
+        culled_count, culled_types = self._cull_old_media(pending_parts=content)
         if culled_count > 0:
-            self.record_media_culling(culled_count, culled_types, dropped_bytes=getattr(self, "_last_culled_bytes", 0))
             if self._modality_fidelity_notices_enabled():
                 try:
                     from core.perception import format_media_culling_qualifier
@@ -819,6 +1015,7 @@ class GeminiWorker(BaseCognitiveWorker):
         content = self._reconcile_tool_calls(content)
 
         retried_inactive_file = False
+        retried_transient_primary = False
         for idx in range(len(self.thinking_models)):
             model_name = self.thinking_models[idx]
             logging.debug(
@@ -829,28 +1026,41 @@ class GeminiWorker(BaseCognitiveWorker):
                 if model_name != self.current_thinker_model or not self.thinker_chat:
                     logging.debug(f"Re-initializing chat for model {model_name}")
                     self.current_thinker_model = model_name
+                    chat_config = self.thinker_config
+                    if chat_config is not None:
+                        model_thinking_cfg = _build_gemini_thinking_config(
+                            model_name,
+                            getattr(self, "_configured_thinking_level", "low"),
+                        )
+                        try:
+                            chat_config = types.GenerateContentConfig(
+                                system_instruction=getattr(chat_config, "system_instruction", self.sys_instruct),
+                                tools=getattr(chat_config, "tools", None),
+                                thinking_config=model_thinking_cfg,
+                                automatic_function_calling=getattr(
+                                    chat_config,
+                                    "automatic_function_calling",
+                                    types.AutomaticFunctionCallingConfig(disable=True),
+                                ),
+                            )
+                        except Exception:
+                            chat_config = self.thinker_config
                     old_history = self._get_chat_history()
                     try:
                         self.thinker_chat = self.client.chats.create(
-                            model=model_name, config=self.thinker_config, history=old_history if old_history else None)
+                            model=model_name, config=chat_config, history=old_history if old_history else None)
                     except Exception as ex:
                         logging.debug(
                             f"Failed creating chat with history: {ex}. Falling back to fresh chat.")
                         self.thinker_chat = self.client.chats.create(
-                            model=model_name, config=self.thinker_config)
+                            model=model_name, config=chat_config)
 
                 try:
                     logging.debug(
                         f"Calling self.thinker_chat.send_message_stream with content length {len(content)}...")
                     effort_override = self.get_turn_effort_override()
                     if effort_override:
-                        override_budget = _GEMINI_THINKING_BUDGETS.get(effort_override, 1024)
-                        override_thinking_cfg = None
-                        if hasattr(types, "ThinkingConfig"):
-                            try:
-                                override_thinking_cfg = types.ThinkingConfig(thinking_budget=override_budget)
-                            except Exception:
-                                override_thinking_cfg = None
+                        override_thinking_cfg = _build_gemini_thinking_config(model_name, effort_override)
                         override_config = types.GenerateContentConfig(
                             system_instruction=getattr(self.thinker_config, "system_instruction", self.sys_instruct),
                             tools=getattr(self.thinker_config, "tools", None),
@@ -889,6 +1099,8 @@ class GeminiWorker(BaseCognitiveWorker):
                             last_usage_metadata = um
                         if getattr(chunk, 'parts', None):
                             for part in chunk.parts:
+                                if getattr(part, 'thought', False) is True:
+                                    continue
                                 if getattr(part, 'text', None):
                                     full_text += part.text
                         if chunk.function_calls:
@@ -899,6 +1111,8 @@ class GeminiWorker(BaseCognitiveWorker):
                         logging.debug(
                             "_abort_flag is True after stream, returning")
                         return
+
+                    self._mark_api_call_completed()
 
                     # Dual-channel token tracking: real API/cache billing + marginal fatigue delta (with thoughts)
                     est_input_chars = sum(len(str(p)) for p in content) if ('content' in locals() and content) else 0
@@ -934,12 +1148,15 @@ class GeminiWorker(BaseCognitiveWorker):
                                 f"Gemini prompt cache [{model_name}]: read={cached_read}/{prompt_tokens} tokens"
                             )
                         total_api = max(reported_total, prompt_tokens + output_tokens + thoughts_tokens)
+                        read_mult, write_mult = get_cache_billing_multipliers(self.provider_id, str(model_name or ""))
                         effective_billed = compute_effective_billed_tokens(
                             uncached_input_tokens=uncached_in,
                             cached_read_tokens=cached_read,
                             cache_write_tokens=0,
                             output_tokens=output_tokens,
                             additive_thoughts_tokens=thoughts_tokens,
+                            cache_read_multiplier=read_mult,
+                            cache_write_multiplier=write_mult,
                         )
                         # Gemini excludes thoughts_token_count from candidates_token_count: bill both honestly
                         fatigue_delta = output_tokens + thoughts_tokens + turn_input_est
@@ -1059,10 +1276,19 @@ class GeminiWorker(BaseCognitiveWorker):
                         self.is_processing = False
                         return
 
-                    # Recoverable errors (attempt fallback models)
-                    if "500" in err_str or "503" in err_str:
+                    # Recoverable errors (attempt transient retry on primary, then fallback models)
+                    if "500" in err_str or "503" in err_str or "unavailable" in err_str.lower():
                         logging.warning(
                             f"Servers at Peak Capacity (500/503) with {model_name}: {err_str}")
+                        if idx == 0 and not retried_transient_primary and not getattr(self, "_abort_flag", False):
+                            retried_transient_primary = True
+                            if _TRANSIENT_RETRY_BACKOFF_SECONDS > 0:
+                                time.sleep(_TRANSIENT_RETRY_BACKOFF_SECONDS)
+                            if getattr(self, "_abort_flag", False):
+                                self.is_processing = False
+                                return
+                            continue
+                        self._fallback_reason = "http_503_unavailable"
                         if is_last_model:
                             self.error_occurred.emit(
                                 "Gemini servers are currently at peak capacity (500/503).")
@@ -1078,9 +1304,9 @@ class GeminiWorker(BaseCognitiveWorker):
                             self.is_processing = False
                             return
                         break
-                    elif "200" in err_str or "safety" in err_str.lower():
+                    elif _is_safety_block_error(err_str):
                         logging.warning(
-                            f"Safety Trigger (200) with {model_name}: {err_str}")
+                            f"Safety Trigger with {model_name}: {err_str}")
                         if is_last_model:
                             self.error_occurred.emit(
                                 "A safety trigger was fired which immediately stopped the agent's thoughts.")
@@ -1129,18 +1355,44 @@ class GeminiWorker(BaseCognitiveWorker):
         models = [light_model]
 
         from google.genai import types
+        ephemeral_cc = _build_ephemeral_cache_control()
         for model_name in models:
             try:
-                response = self.client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                            disable=True
-                        )
+                cfg_kwargs = {
+                    "system_instruction": system_instruction,
+                    "automatic_function_calling": types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
+                }
+                if ephemeral_cc is not None:
+                    cfg_kwargs["cache_control"] = ephemeral_cc
+                try:
+                    cfg = types.GenerateContentConfig(**cfg_kwargs)
+                except TypeError:
+                    cfg_kwargs.pop("cache_control", None)
+                    cfg = types.GenerateContentConfig(**cfg_kwargs)
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=cfg,
                     )
-                )
+                except Exception as first_exc:
+                    exc_low = str(first_exc).lower()
+                    if "cache_control" in cfg_kwargs and (
+                        "cache_control" in exc_low
+                        or "cachecontrol" in exc_low
+                        or ("cache" in exc_low and any(w in exc_low for w in ("unsupported", "unknown", "invalid")))
+                    ):
+                        cfg_kwargs.pop("cache_control", None)
+                        cfg = types.GenerateContentConfig(**cfg_kwargs)
+                        response = self.client.models.generate_content(
+                            model=model_name,
+                            contents=prompt,
+                            config=cfg,
+                        )
+                    else:
+                        raise
                 if getattr(response, 'parts', None):
                     text_parts = [
                         part.text for part in response.parts if getattr(part, 'text', None)]
@@ -1180,9 +1432,9 @@ class GeminiWorker(BaseCognitiveWorker):
                     logging.warning(
                         f"Reformulator API Rate Limit / Quota Exhausted (429) with {model_name}: {err_str}")
                     continue
-                elif "200" in err_str or "safety" in err_str.lower():
+                elif _is_safety_block_error(err_str):
                     logging.warning(
-                        f"Reformulator Safety Trigger (200) with {model_name}: {err_str}")
+                        f"Reformulator Safety Trigger with {model_name}: {err_str}")
                     continue
                 elif "404" in err_str:
                     logging.warning(
@@ -1272,7 +1524,14 @@ class GeminiWorker(BaseCognitiveWorker):
             }
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
-            cfg = types.GenerateContentConfig(**cfg_kwargs)
+            ephemeral_cc = _build_ephemeral_cache_control()
+            if ephemeral_cc is not None:
+                cfg_kwargs["cache_control"] = ephemeral_cc
+            try:
+                cfg = types.GenerateContentConfig(**cfg_kwargs)
+            except TypeError:
+                cfg_kwargs.pop("cache_control", None)
+                cfg = types.GenerateContentConfig(**cfg_kwargs)
             try:
                 response = self.client.models.generate_content(
                     model=eff_model,
@@ -1280,9 +1539,19 @@ class GeminiWorker(BaseCognitiveWorker):
                     config=cfg,
                 )
             except Exception as first_exc:
-                if thinking_cfg is not None and "thinking" in str(first_exc).lower():
-                    cfg_kwargs.pop("thinking_config", None)
-                    cfg_kwargs["max_output_tokens"] = max(8192, eff_max_tokens + 6144)
+                exc_low = str(first_exc).lower()
+                rejected_thinking = thinking_cfg is not None and "thinking" in exc_low
+                rejected_cache = "cache_control" in cfg_kwargs and (
+                    "cache_control" in exc_low
+                    or "cachecontrol" in exc_low
+                    or ("cache" in exc_low and any(w in exc_low for w in ("unsupported", "unknown", "invalid")))
+                )
+                if rejected_thinking or rejected_cache:
+                    if rejected_thinking:
+                        cfg_kwargs.pop("thinking_config", None)
+                        cfg_kwargs["max_output_tokens"] = max(8192, eff_max_tokens + 6144)
+                    if rejected_cache:
+                        cfg_kwargs.pop("cache_control", None)
                     cfg = types.GenerateContentConfig(**cfg_kwargs)
                     response = self.client.models.generate_content(
                         model=eff_model,
@@ -1342,7 +1611,7 @@ class GeminiWorker(BaseCognitiveWorker):
         if not api_key:
             raise ValueError("Gemini API key is required to fetch available models.")
         from google import genai
-        client = genai.Client(api_key=api_key.strip())
+        client = genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(base_url="https://generativelanguage.googleapis.com", timeout=30_000))
         models = []
         for m in client.models.list():
             name = getattr(m, "name", "") or ""

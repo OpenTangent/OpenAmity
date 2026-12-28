@@ -228,6 +228,38 @@ class MemPalaceTool(Tool):
             if not perspective or not str(perspective).strip():
                 return "Error: perspective is required."
 
+            _valid_mirror_keys = {
+                "perspective", "subjective_view", "provenance", "confidence",
+                "evidence_refs", "contradicted_by", "perspective_cone",
+                "sphere_level", "entity_type", "umwelt_horizon",
+                "epistemic_boundary", "ripple_notes", "prediction_error_note",
+                "open_curiosity",
+            }
+            unknown_keys = sorted(
+                k for k in kwargs.keys()
+                if not str(k).startswith("_") and k not in _valid_mirror_keys
+            )
+            has_updatable_field = any(
+                v is not None for v in (
+                    subjective_view, provenance, confidence, evidence_refs,
+                    contradicted_by, perspective_cone, sphere_level, entity_type,
+                    umwelt_horizon, epistemic_boundary, ripple_notes,
+                    prediction_error_note, open_curiosity,
+                )
+            )
+            if not has_updatable_field:
+                unk_note = (
+                    f" Unrecognised parameter(s): {', '.join(unknown_keys)}."
+                    if unknown_keys else ""
+                )
+                return (
+                    f"Error: MemPalace_update_mirror received no updatable fields for perspective "
+                    f"'{perspective}'. Provide at least one of subjective_view, perspective_cone, "
+                    "umwelt_horizon, epistemic_boundary, ripple_notes, prediction_error_note, "
+                    "open_curiosity, sphere_level, entity_type, confidence, provenance, "
+                    f"evidence_refs, or contradicted_by.{unk_note}"
+                )
+
             try:
                 res = self.manager.update_mirror(
                     perspective=perspective,
@@ -255,6 +287,8 @@ class MemPalaceTool(Tool):
                 advisory = res.get("calibration_advisory", "") if isinstance(res, dict) else ""
                 if advisory:
                     msg += f"\nWARNING: {advisory}"
+                if unknown_keys:
+                    msg += f"\nWARNING: Ignored unrecognised parameter(s): {', '.join(unknown_keys)}."
                 return msg
             except Exception as e:
                 logger.error(f"Error updating mirror: {e}")

@@ -1,5 +1,8 @@
+import hashlib
 import os
+import secrets
 import subprocess
+import tempfile
 import time
 import requests
 import logging
@@ -52,6 +55,235 @@ WHATSAPP_REVOKE_SUBTYPES = frozenset({
 
 CHROME_DOWNLOAD_URL = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
 CHROME_EXPECTED_SHA256 = "8cdeb344e9b2cefe59f4aea8d1d93d5d93054c03cde217665c16fc1f62e72a66"
+
+# Pinned WPPConnect WA-JS release matching bundled @wppconnect/wa-js in package.json
+WPP_WA_JS_VERSION = "4.8.6"
+WPP_WA_JS_URL = (
+    f"https://github.com/wppconnect-team/wa-js/releases/download/"
+    f"v{WPP_WA_JS_VERSION}/wppconnect-wa.js"
+)
+WPP_EXPECTED_SHA256 = "7083613c1b5da452b13952ab9a3ca2479a737e447f3348d5e801326f890c42db"
+
+_SENSITIVE_DIR_NAMES = frozenset({
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".config",
+    ".pki",
+    ".mozilla",
+    ".thunderbird",
+    ".password-store",
+    ".wpp_session",
+    ".wwebjs_auth",
+    ".wwebjs_cache",
+    "whatsapp_bridge",
+    "mempalace",
+    "chatroom",
+    "chrome_profile",
+    "browser_profile",
+    "camoucat_profile",
+})
+
+_SENSITIVE_EXACT_FILENAMES = frozenset({
+    ".env",
+    "api_keys.json",
+    "credentials.json",
+    "secrets.json",
+    "token.json",
+    "oauth_tokens.json",
+    "oauth_token.json",
+    "cookies.sqlite",
+    "logins.json",
+    "key4.db",
+    "cert9.db",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_rsa.pub",
+    "authorized_keys",
+    "known_hosts",
+    "shadow",
+    "passwd",
+    "sudoers",
+    "settings.json",
+    "config.json",
+    "chat_history.db",
+    "pulses.db",
+    "email_archive.db",
+    "telemetry.db",
+    "inquiries.db",
+    "inquiries.json",
+    "address_book.json",
+    "session_cache.json",
+    "playbook.json",
+    "daemon.pid",
+    "daemon.port",
+})
+
+_SENSITIVE_FILE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")
+
+
+def _path_is_within(target_real: str, root_dir: str) -> bool:
+    """Return True if *target_real* is strictly equal to or inside *root_dir*."""
+    try:
+        root_real = os.path.realpath(os.path.expanduser(root_dir))
+        return os.path.commonpath([target_real, root_real]) == root_real
+    except (ValueError, OSError):
+        return False
+
+
+def _is_sensitive_path(path_str: str) -> str | None:
+    """Return a denial reason if *path_str* references a sensitive directory or file."""
+    norm = os.path.normpath(path_str)
+    parts = [p.lower() for p in norm.split(os.sep) if p and p != "."]
+    if not parts:
+        return "Empty or root filesystem path."
+
+    # Check directory components
+    for component in parts[:-1]:
+        if component in _SENSITIVE_DIR_NAMES:
+            return f"sensitive directory '{component}'"
+
+    basename = parts[-1]
+    if basename in _SENSITIVE_EXACT_FILENAMES:
+        return f"sensitive file '{basename}'"
+    if basename.startswith(".env.") or basename.endswith(".env"):
+        return f"sensitive environment file '{basename}'"
+    if any(basename.endswith(ext) for ext in _SENSITIVE_FILE_EXTENSIONS):
+        return f"sensitive key/credential file '{basename}'"
+    return None
+
+
+def validate_outbound_file_path(
+    file_path: str,
+    *,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    extra_allowed_dirs: list[str] | tuple[str, ...] | None = None,
+    max_bytes: int | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate and canonicalize an outbound attachment/upload file path.
+
+    Enforces ``os.path.realpath()`` confinement to the active agent's approved
+    user/media/cache directories while explicitly blocking sensitive credentials,
+    hidden config directories, symlink escapes, and other agents' directories.
+
+    Returns ``(canonical_real_path, None)`` if allowed, or ``(None, 'Error: ...')``
+    if denied.
+    """
+    if not isinstance(file_path, str) or not file_path.strip() or "\x00" in file_path:
+        return None, "Error: Invalid file path."
+
+    expanded = os.path.expanduser(file_path.strip())
+    real_path = os.path.realpath(expanded)
+
+    # Reject sensitive targets before existence/containment checks (check both
+    # requested path and resolved symlink target).
+    for candidate in (expanded, real_path):
+        reason = _is_sensitive_path(candidate)
+        if reason is not None:
+            return (
+                None,
+                f"Error: Outbound file access denied for {file_path} ({reason}).",
+            )
+
+    if not os.path.exists(real_path):
+        return None, f"Error: File not found at {file_path}"
+    if not os.path.isfile(real_path):
+        return None, f"Error: Path is not a regular file: {file_path}"
+
+    # Enforce strict cross-agent isolation when pointing anywhere under app_data/agents/
+    try:
+        agents_root = os.path.realpath(os.path.join(paths.get_app_data_dir(), "agents"))
+        if _path_is_within(real_path, agents_root):
+            rel_to_agents = os.path.relpath(real_path, agents_root)
+            target_agent_segment = rel_to_agents.split(os.sep, 1)[0]
+            if not agent_id or target_agent_segment != str(agent_id):
+                return (
+                    None,
+                    "Error: Outbound file access denied: cannot access another agent's data directory.",
+                )
+    except Exception:
+        pass
+
+    # Build approved root directories for this agent
+    allowed_dirs: list[str] = []
+
+    resolved_name = agent_name
+    if not resolved_name and agent_id:
+        try:
+            candidate_name = SettingsManager(agent_id=agent_id).get("core.agent.name", "")
+            if isinstance(candidate_name, str) and candidate_name.strip():
+                resolved_name = candidate_name.strip()
+        except Exception:
+            pass
+
+    if isinstance(resolved_name, str):
+        safe_name = resolved_name.strip()
+        if (
+            safe_name
+            and safe_name not in (".", "..")
+            and "/" not in safe_name
+            and "\\" not in safe_name
+            and "\x00" not in safe_name
+        ):
+            for base_folder in ("Documents", "Pictures", "Downloads"):
+                allowed_dirs.append(os.path.expanduser(f"~/{base_folder}/{safe_name}"))
+
+    # Agent safe media/cache/upload directories
+    try:
+        if agent_id:
+            agent_base = paths.get_base_dir_for(agent_id)
+            allowed_dirs.extend([
+                paths.get_browser_screenshot_dir(agent_id),
+                paths.get_generated_media_dir(agent_id),
+                paths.get_audio_cache_dir(agent_id),
+                paths.get_browser_cache_dir(agent_id),
+                os.path.join(agent_base, "web_cache"),
+                os.path.join(agent_base, "workspace"),
+                os.path.join(agent_base, "uploads"),
+                os.path.join(paths.get_whatsapp_data_dir(agent_id), "uploads"),
+                os.path.join(paths.get_browser_data_dir(agent_id), "downloads"),
+            ])
+        else:
+            app_data = paths.get_app_data_dir()
+            allowed_dirs.extend([
+                paths.get_browser_screenshot_dir(None),
+                paths.get_generated_media_dir(None),
+                paths.get_audio_cache_dir(None),
+                paths.get_browser_cache_dir(None),
+                os.path.join(app_data, "web_cache"),
+            ])
+    except Exception:
+        pass
+
+    if extra_allowed_dirs:
+        for d in extra_allowed_dirs:
+            if isinstance(d, str) and d.strip():
+                allowed_dirs.append(d.strip())
+
+    if not any(_path_is_within(real_path, root) for root in allowed_dirs):
+        return (
+            None,
+            f"Error: Outbound file access denied: '{file_path}' is outside the agent's approved directories.",
+        )
+
+    if max_bytes is not None:
+        try:
+            file_size = os.path.getsize(real_path)
+        except OSError as exc:
+            return None, f"Error: Unable to inspect file '{file_path}': {exc}"
+        if file_size > max_bytes:
+            limit_mb = max_bytes / (1024 * 1024)
+            return (
+                None,
+                f"Error: File size ({file_size / (1024 * 1024):.1f}MB) exceeds the {limit_mb:g}MB limit.",
+            )
+
+    return real_path, None
 
 
 def extract_whatsapp_stanza_id(raw_id) -> str:
@@ -177,7 +409,25 @@ class WhatsAppDaemon:
         else:
             self.port = self._resolve_port()
         self.base_url = f"http://localhost:{self.port}"
+        self.auth_token = secrets.token_urlsafe(32)
         WhatsAppDaemon._instances[self.agent_id or "default"] = self
+
+    def get_headers(self) -> dict[str, str]:
+        """Returns HTTP Authorization headers for authenticating with this daemon's bridge."""
+        token = getattr(self, "auth_token", None)
+        if isinstance(token, str) and token:
+            return {"Authorization": f"Bearer {token}"}
+        return {}
+
+    @classmethod
+    def get_auth_headers(cls, agent_id: str = None) -> dict[str, str]:
+        """Returns HTTP Authorization headers for the active WhatsAppDaemon of *agent_id*."""
+        inst = cls._instances.get(agent_id or "default")
+        if inst is not None and hasattr(inst, "get_headers"):
+            hdrs = inst.get_headers()
+            if isinstance(hdrs, dict):
+                return hdrs
+        return {}
 
     @classmethod
     def get_instance(cls, agent_id: str = None):
@@ -313,9 +563,9 @@ class WhatsAppDaemon:
             return 3000
 
     def update_engine_asset(self, force: bool = False) -> bool:
-        """Downloads the latest wppconnect-wa.js asset from GitHub releases without running npm."""
+        """Downloads the pinned wppconnect-wa.js asset with SHA-256 verification and atomic replace."""
         settings = SettingsManager(agent_id=self.agent_id)
-        if not force and not settings.get("core.whatsapp-auto-update-engine", True):
+        if not force and not settings.get("core.whatsapp-auto-update-engine", False):
             return False
 
         update_timestamp_file = os.path.join(self.data_dir, ".last_engine_update")
@@ -331,22 +581,51 @@ class WhatsAppDaemon:
             except Exception as e:
                 logging.debug(f"Error reading last engine update timestamp: {e}")
 
-        logging.info("Checking for updated WPPConnect WA-JS engine...")
-        url = "https://github.com/wppconnect-team/wa-js/releases/latest/download/wppconnect-wa.js"
+        logging.info(
+            f"Checking pinned WPPConnect WA-JS engine v{WPP_WA_JS_VERSION}..."
+        )
+        tmp_dst = None
         try:
-            res = requests.get(url, timeout=30)
-            if res.status_code == 200 and len(res.content) > 50000:
-                dst = os.path.join(self.data_dir, "wppconnect-wa.js")
-                with open(dst, "wb") as f:
-                    f.write(res.content)
-                with open(update_timestamp_file, "w") as f:
-                    f.write(str(time.time()))
-                logging.info("Successfully updated WPPConnect WA-JS engine asset.")
-                return True
-            else:
+            res = requests.get(WPP_WA_JS_URL, timeout=30)
+            if res.status_code != 200 or len(res.content) <= 50000:
                 logging.warning(f"Failed to fetch WA-JS release: HTTP {res.status_code}")
+                return False
+
+            actual_sha256 = hashlib.sha256(res.content).hexdigest().lower()
+            if actual_sha256 != WPP_EXPECTED_SHA256.lower():
+                logging.error(
+                    f"WA-JS SHA-256 checksum mismatch! Expected {WPP_EXPECTED_SHA256}, "
+                    f"got {actual_sha256}. Refusing to install unverified JS bundle."
+                )
+                return False
+
+            os.makedirs(self.data_dir, exist_ok=True)
+            dst = os.path.join(self.data_dir, "wppconnect-wa.js")
+            fd, tmp_dst = tempfile.mkstemp(
+                prefix=".wppconnect-wa.", suffix=".tmp", dir=self.data_dir
+            )
+            with os.fdopen(fd, "wb") as f:
+                f.write(res.content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_dst, stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_dst, dst)
+            tmp_dst = None
+
+            with open(update_timestamp_file, "w") as f:
+                f.write(str(time.time()))
+            logging.info(
+                f"Successfully verified and installed WPPConnect WA-JS v{WPP_WA_JS_VERSION}."
+            )
+            return True
         except Exception as e:
-            logging.warning(f"Unable to download latest WA-JS release: {e}")
+            logging.warning(f"Unable to download verified WA-JS release: {e}")
+        finally:
+            if tmp_dst and os.path.exists(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except Exception:
+                    pass
 
         return False
 
@@ -651,10 +930,14 @@ class WhatsAppDaemon:
         self._save_port_file(self.port)
 
         logging.info(f"Starting WhatsApp Node bridge on port {self.port}...")
+        # Rotate per-launch bearer token and pass strictly via environment (never CLI args)
+        self.auth_token = secrets.token_urlsafe(32)
         env = os.environ.copy()
         env["PORT"] = str(self.port)
         env["WHATSAPP_PORT"] = str(self.port)
         env["WHATSAPP_DATA_DIR"] = self.data_dir
+        env["WA_BRIDGE_AUTH_TOKEN"] = self.auth_token
+        env["WA_JS_EXPECTED_SHA256"] = WPP_EXPECTED_SHA256
         try:
             agent_name = SettingsManager(agent_id=self.agent_id).get("core.agent.name", "")
             if isinstance(agent_name, str) and agent_name.strip():
@@ -706,7 +989,11 @@ class WhatsAppDaemon:
         # Wait for server to be ready
         for _ in range(30):
             try:
-                res = requests.get(f"{self.base_url}/status", timeout=2)
+                res = requests.get(
+                    f"{self.base_url}/status",
+                    headers=self.get_headers(),
+                    timeout=2,
+                )
                 if res.status_code == 200:
                     break
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -831,7 +1118,10 @@ class WhatsAppDaemon:
                         # Try graceful shutdown
                         try:
                             requests.post(
-                                f"{self.base_url}/shutdown", timeout=2)
+                                f"{self.base_url}/shutdown",
+                                headers=self.get_headers(),
+                                timeout=2,
+                            )
                             process.wait(timeout=3)
                         except Exception:
                             pass
@@ -906,7 +1196,11 @@ class WhatsAppDaemon:
         if self.node_process:
             logging.info("Sending shutdown signal to WhatsApp node daemon...")
             try:
-                res = requests.post(f"{self.base_url}/shutdown", timeout=2)
+                res = requests.post(
+                    f"{self.base_url}/shutdown",
+                    headers=self.get_headers(),
+                    timeout=2,
+                )
                 if res.status_code == 200:
                     self.node_process.wait(timeout=5)
             except Exception as e:

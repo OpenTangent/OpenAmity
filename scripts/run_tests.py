@@ -10,7 +10,7 @@ Usage:
     python3 scripts/run_tests.py --fast                # Headless unit + Tier A contracts (no GUI/slow/integration)
     python3 scripts/run_tests.py --quick               # Unit + GUI + Tier A contracts (no slow/integration)
     python3 scripts/run_tests.py --domain core         # Domain run (core | tools | workers | gui | integration | evals)
-    python3 scripts/run_tests.py --all                 # Complete test suite (incl. Camoufox & nested-pytest)
+    python3 scripts/run_tests.py --all                 # Complete test suite (incl. Camoucat & nested-pytest)
     python3 scripts/run_tests.py --all -n 4 --cov      # Full suite with parallel workers & line coverage
     python3 scripts/run_tests.py tests/test_file_utils.py  # Specific test file(s)
 """
@@ -85,6 +85,7 @@ FILE_TO_TEST_MAP: Dict[str, List[str]] = {
         "tests/test_core_forge_backup_experiment_and_email_edges.py",
     ],
     "src/core/base_cognitive_worker.py": [
+        "tests/test_media_culling.py",
         "tests/test_step02_modular_workers_and_cerebrum.py",
         "tests/test_v041_m0_caching_and_telemetry.py",
         "tests/test_workers_ephemeral_and_subagent_worker.py",
@@ -220,6 +221,16 @@ FILE_TO_TEST_MAP: Dict[str, List[str]] = {
         "tests/test_core_browser_stt_fts_fileops_and_email_edges.py",
     ],
     "src/core/logger_config.py": ["tests/test_audio_output_and_logger_core.py"],
+    "src/core/media_culling.py": [
+        "tests/test_media_culling.py",
+        "tests/test_openrouter_worker.py",
+        "tests/test_claude_worker.py",
+        "tests/test_chatgpt_worker.py",
+        "tests/test_gemini_worker.py",
+        "tests/test_deepseek_worker.py",
+        "tests/test_step06_perception_genealogy.py",
+        "tests/test_v041_m0_caching_and_telemetry.py",
+    ],
     "src/core/media_type.py": [
         "tests/test_media_type.py",
         "tests/test_media_tool.py",

@@ -547,7 +547,7 @@ def test_mirror_epistemic_fields_and_tensions(isolated_env, tmp_path):
     assert mirrors["Andrew"]["contradicted_by"] == ["Self"]
     assert mirrors["Andrew"]["evidence_refs"] == ["ref_session_12"]
 
-    perception = mp.get_self_perception()
+    perception = mp.get_self_perception(include_outer_spheres=True)
 
     # Verify both perspectives are rendered
     assert "Perspective: Self" in perception

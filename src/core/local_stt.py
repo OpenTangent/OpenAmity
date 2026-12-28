@@ -131,20 +131,31 @@ class LocalSTT:
                             pass
         return self.model
 
+    MAX_AUDIO_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB input guard (WS3-13)
+    MAX_DECODED_PCM_BYTES = 128 * 1024 * 1024  # ~1.1h @ 16kHz mono s16le
+
     @staticmethod
     def _decode_audio_ffmpeg(audio_path: str) -> np.ndarray:
         """Decodes audio using system ffmpeg into a 16kHz mono float32 numpy array,
         completely bypassing PyAV (av + av.libs)."""
+        if os.path.exists(audio_path) and os.path.getsize(audio_path) > LocalSTT.MAX_AUDIO_FILE_BYTES:
+            raise ValueError(f"Audio file exceeds {LocalSTT.MAX_AUDIO_FILE_BYTES} byte limit.")
         cmd = [
             "ffmpeg", "-nostdin", "-threads", "0",
+            "-protocol_whitelist", "file,pipe",
             "-i", audio_path,
             "-f", "s16le",
             "-ac", "1",
             "-acodec", "pcm_s16le",
             "-ar", "16000",
+            "-t", "3600",
             "-"
         ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+        res = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=60
+        )
+        if len(res.stdout) > LocalSTT.MAX_DECODED_PCM_BYTES:
+            raise ValueError("Decoded PCM audio exceeds safety memory ceiling.")
         return np.frombuffer(res.stdout, np.int16).astype(np.float32) / 32768.0
 
     def transcribe(self, audio_path: str, status_callback=None) -> str:
@@ -156,6 +167,8 @@ class LocalSTT:
             file_size = os.path.getsize(audio_path)
             if file_size < 32:
                 return f"[Transcription Failed: Audio file {audio_path} is too small or truncated ({file_size} bytes)]"
+            if file_size > self.MAX_AUDIO_FILE_BYTES:
+                return f"[Transcription Failed: Audio file exceeds size limit ({file_size} bytes)]"
 
             # Attempt FFmpeg PCM decode to bypass PyAV entirely
             try:

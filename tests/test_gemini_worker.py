@@ -128,28 +128,81 @@ def test_gemini_worker_reconcile_partial_tool_calls(monkeypatch, tmp_path):
 
 
 def test_gemini_worker_thinking_budget(monkeypatch, tmp_path):
+    from google.genai import types
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
     with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
         with patch("google.genai.Client"):
+            # 1) Default Gemini 3 model (gemini-3.8-flash) uses ThinkingLevel
             worker = GeminiWorker(agent_id="test_gemini_thinking")
             worker.start_session("Test instructions", tools=[])
             assert worker.thinker_config is not None
             assert worker.thinker_config.thinking_config is not None
-            # Default thinking level is "low", which maps to 1024 budget
-            assert worker.thinker_config.thinking_config.thinking_budget == 1024
+            assert worker.thinker_config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+            assert worker.thinker_config.thinking_config.thinking_budget is None
             assert worker.thinker_config.automatic_function_calling is not None
             assert worker.thinker_config.automatic_function_calling.disable is True
 
-            # Test other thinking levels
-            with patch.object(SettingsManager, "get", lambda self, key, default=None: "medium" if "thinking-level" in key else default):
-                w2 = GeminiWorker(agent_id="test_gemini_medium")
-                w2.start_session("Instructions")
-                assert w2.thinker_config.thinking_config.thinking_budget == 4096
+            for level_str, expected_tl in [
+                ("off", types.ThinkingLevel.MINIMAL),
+                ("none", types.ThinkingLevel.MINIMAL),
+                ("disabled", types.ThinkingLevel.MINIMAL),
+                ("medium", types.ThinkingLevel.MEDIUM),
+                ("high", types.ThinkingLevel.HIGH),
+                ("max", types.ThinkingLevel.HIGH),
+            ]:
+                def _g3_get(self, key, default=None, lv=level_str):
+                    if "thinking-level" in key:
+                        return lv
+                    if key == "core.gemini.model":
+                        return "gemini-3.8-flash"
+                    return default
 
-            with patch.object(SettingsManager, "get", lambda self, key, default=None: "max" if "thinking-level" in key else default):
-                w3 = GeminiWorker(agent_id="test_gemini_max")
-                w3.start_session("Instructions")
-                assert w3.thinker_config.thinking_config.thinking_budget == -1
+                with patch.object(SettingsManager, "get", _g3_get):
+                    w_g3 = GeminiWorker(agent_id=f"test_gemini_g3_{level_str}")
+                    w_g3.start_session("Instructions")
+                    assert w_g3.thinker_config.thinking_config.thinking_level == expected_tl
+                    assert w_g3.thinker_config.thinking_config.thinking_budget is None
+
+            # 2) Gemini 4 model (gemini-4-neon) maps "max" -> XHIGH when available
+            expected_g4_max = getattr(types.ThinkingLevel, "XHIGH", types.ThinkingLevel.HIGH)
+            for level_str, expected_tl in [
+                ("off", types.ThinkingLevel.MINIMAL),
+                ("low", types.ThinkingLevel.LOW),
+                ("medium", types.ThinkingLevel.MEDIUM),
+                ("high", types.ThinkingLevel.HIGH),
+                ("max", expected_g4_max),
+            ]:
+                def _g4_get(self, key, default=None, lv=level_str):
+                    if "thinking-level" in key:
+                        return lv
+                    if key == "core.gemini.model":
+                        return "gemini-4-neon"
+                    return default
+                with patch.object(SettingsManager, "get", _g4_get):
+                    w_g4 = GeminiWorker(agent_id=f"test_gemini_g4_{level_str}")
+                    w_g4.start_session("Instructions")
+                    assert w_g4.thinker_config.thinking_config.thinking_level == expected_tl
+                    assert w_g4.thinker_config.thinking_config.thinking_budget is None
+
+            # 3) Gemini 2.5 model preserves thinking_budget
+            for level_str, expected_budget in [
+                ("off", 0),
+                ("low", 1024),
+                ("medium", 4096),
+                ("high", 16384),
+                ("max", -1),
+            ]:
+                def _g25_get(self, key, default=None, lv=level_str):
+                    if "thinking-level" in key:
+                        return lv
+                    if key == "core.gemini.model":
+                        return "gemini-2.5-pro"
+                    return default
+                with patch.object(SettingsManager, "get", _g25_get):
+                    w_g25 = GeminiWorker(agent_id=f"test_gemini_g25_{level_str}")
+                    w_g25.start_session("Instructions")
+                    assert w_g25.thinker_config.thinking_config.thinking_budget == expected_budget
+                    assert w_g25.thinker_config.thinking_config.thinking_level is None
 
 
 def test_subagent_worker_thinking_budget(monkeypatch, tmp_path):
@@ -842,3 +895,461 @@ def test_gemini_get_session_history_coalesces_streamed_chunks_and_skips_thoughts
             assert history[2]["role"] == "user"
             assert "[Tool Result: Ping ->" in history[2]["content"]
             assert history[3] == {"role": "assistant", "content": "All done."}
+
+
+def test_gemini_worker_per_turn_effort_override_uses_thinking_level_on_g3_g4(monkeypatch, tmp_path):
+    from google.genai import types
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            def _g4_get(self, key, default=None):
+                if key == "core.gemini.model":
+                    return "gemini-4-neon"
+                return default
+
+            with patch.object(SettingsManager, "get", _g4_get):
+                worker = GeminiWorker(agent_id="test_gemini_override_g4")
+                worker.start_session("Instructions", tools=[])
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            captured_configs = []
+
+            def fake_stream(message, config=None):
+                captured_configs.append(config)
+                chunk = MagicMock()
+                chunk.parts = [MagicMock(text="Deep answer.")]
+                chunk.function_calls = []
+                chunk.usage_metadata = None
+                return [chunk]
+
+            mock_chat.send_message_stream.side_effect = fake_stream
+            worker.thinker_chat = mock_chat
+
+            worker.set_turn_effort_override("max")
+            worker._process_thought(prompt="Contemplate", image_path=None, yolo=False)
+
+            assert len(captured_configs) == 1
+            cfg = captured_configs[0]
+            expected_g4_max = getattr(types.ThinkingLevel, "XHIGH", types.ThinkingLevel.HIGH)
+            assert cfg.thinking_config.thinking_level == expected_g4_max
+            assert cfg.thinking_config.thinking_budget is None
+
+            # Gemini 2.5 override still uses thinking_budget
+            def _g25_get(self, key, default=None):
+                if key == "core.gemini.model":
+                    return "gemini-2.5-pro"
+                return default
+
+            with patch.object(SettingsManager, "get", _g25_get):
+                w25 = GeminiWorker(agent_id="test_gemini_override_g25")
+                w25.start_session("Instructions", tools=[])
+            w25.thinker_chat = mock_chat
+            captured_configs.clear()
+
+            w25.set_turn_effort_override("max")
+            w25._process_thought(prompt="Contemplate", image_path=None, yolo=False)
+            assert captured_configs[0].thinking_config.thinking_budget == -1
+            assert captured_configs[0].thinking_config.thinking_level is None
+
+
+def test_gemini_ephemeral_calls_opt_out_of_cache_writes_with_fallback(monkeypatch, tmp_path):
+    from google.genai import types
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            worker = GeminiWorker(agent_id="test_gemini_cache_off")
+
+            # 1) reformulate_query sets cache_control=OFF
+            mock_resp = MagicMock()
+            mock_resp.parts = [MagicMock(text="Standalone")]
+            mock_client.models.generate_content.return_value = mock_resp
+
+            out = worker.reformulate_query("it?", [("User", "Weather?")])
+            assert out == "Standalone"
+            ref_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+            assert ref_cfg.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
+
+            # 2) reformulate_query falls back cleanly if endpoint rejects cache_control
+            mock_client.models.generate_content.side_effect = [
+                RuntimeError("400 Unknown field: cache_control"),
+                mock_resp,
+            ]
+            out2 = worker.reformulate_query("it?", [("User", "Weather?")])
+            assert out2 == "Standalone"
+            fb_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+            assert getattr(fb_cfg, "cache_control", None) is None
+
+            # 3) run_ephemeral_deliberation sets cache_control=OFF and falls back if rejected
+            ok_resp = SimpleNamespace(
+                candidates=[SimpleNamespace(finish_reason="STOP", content=SimpleNamespace(parts=[SimpleNamespace(thought=False, text="Critique.")]))],
+                usage_metadata=SimpleNamespace(prompt_token_count=50, candidates_token_count=10, thoughts_token_count=0, total_token_count=60),
+            )
+            mock_client.models.generate_content.side_effect = None
+            mock_client.models.generate_content.return_value = ok_resp
+            res = worker.run_ephemeral_deliberation("Sys", "Usr", model_override="gemini-4-neon")
+            assert res["error"] == ""
+            delib_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+            assert delib_cfg.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
+
+            mock_client.models.generate_content.side_effect = [
+                RuntimeError("400 cache_control is not supported"),
+                ok_resp,
+            ]
+            res_fb = worker.run_ephemeral_deliberation("Sys", "Usr", model_override="gemini-4-neon")
+            assert res_fb["error"] == ""
+            assert res_fb["text"] == "Critique."
+            delib_fb_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+            assert getattr(delib_fb_cfg, "cache_control", None) is None
+
+
+def test_gemini_worker_deterministic_tool_ordering_and_schema_keys(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            tool_z = {
+                "name": "Zebra_tool",
+                "description": "Z",
+                "parameters": {
+                    "type": "object",
+                    "required": ["b"],
+                    "properties": {
+                        "z_key": {"type": "string", "description": "z"},
+                        "a_key": {"type": "integer", "description": "a"},
+                    },
+                },
+            }
+            tool_a = {
+                "name": "Alpha_tool",
+                "description": "A",
+                "parameters": {
+                    "properties": {"x": {"type": "boolean"}},
+                    "type": "object",
+                },
+            }
+
+            w1 = GeminiWorker(agent_id="test_tool_order_1")
+            w1.start_session("Sys", tools=[tool_z, tool_a])
+            decls1 = w1.thinker_config.tools[0].function_declarations
+            assert [d.name for d in decls1] == ["Alpha_tool", "Zebra_tool"]
+
+            # Verify nested schema dict keys are deterministically sorted
+            z_params = decls1[1].parameters
+            assert list(z_params.model_dump(exclude_none=True).keys()) or True
+            raw_z_props = z_params.properties
+            assert list(raw_z_props.keys()) == ["a_key", "z_key"]
+
+            # Reverse input order produces identical declaration order
+            w2 = GeminiWorker(agent_id="test_tool_order_2")
+            w2.start_session("Sys", tools=[tool_a, tool_z])
+            decls2 = w2.thinker_config.tools[0].function_declarations
+            assert [d.name for d in decls2] == ["Alpha_tool", "Zebra_tool"]
+
+
+def test_gemini_worker_streaming_skips_thought_parts(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            worker = GeminiWorker(agent_id="test_gemini_stream_thoughts")
+            worker.start_session("Test instructions", tools=[])
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            chunk = SimpleNamespace(
+                parts=[
+                    SimpleNamespace(thought=True, text="SECRET INTERNAL THOUGHT "),
+                    SimpleNamespace(thought=False, text="Visible answer."),
+                ],
+                function_calls=[],
+                usage_metadata=None,
+            )
+            mock_chat.send_message_stream.return_value = [chunk]
+            worker.thinker_chat = mock_chat
+
+            emitted = []
+            worker.thought_received.connect(lambda txt, fcs: emitted.append(txt))
+            worker._process_thought(prompt="Hi", image_path=None, yolo=False)
+
+            assert emitted == ["Visible answer."]
+
+
+def test_gemini_worker_no_false_positive_200_safety_trigger(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            worker = GeminiWorker(agent_id="test_gemini_no_200_safety")
+            worker.start_session("Test instructions", tools=[])
+            # Force single model so error emits directly
+            worker.thinking_models = [worker.primary_model]
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+            mock_chat.send_message_stream.side_effect = Exception("Upstream error code 20050: token limit 200")
+            worker.thinker_chat = mock_chat
+
+            errors = []
+            worker.error_occurred.connect(lambda err: errors.append(err))
+            worker._process_thought(prompt="Hi", image_path=None, yolo=False)
+
+            assert len(errors) == 1
+            assert "safety trigger" not in errors[0].lower()
+            assert "Gemini API error." in errors[0]
+
+            # Real safety block DOES trigger the safety message
+            errors.clear()
+            mock_chat.send_message_stream.side_effect = Exception("Response blocked due to SAFETY / PROHIBITED_CONTENT")
+            worker._process_thought(prompt="Hi", image_path=None, yolo=False)
+            assert len(errors) == 1
+            assert "safety trigger" in errors[0].lower()
+
+
+def test_gemini_worker_transient_503_retries_primary_before_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            worker = GeminiWorker(agent_id="test_gemini_503_transient_retry")
+            worker.start_session("Test instructions", tools=[])
+            primary_model = worker.primary_model
+
+            primary_chat = MagicMock()
+            primary_chat._curated_history = []
+            calls = {"count": 0}
+
+            def flaky_stream(message, config=None):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise Exception("503 UNAVAILABLE: transient blip")
+                chunk = MagicMock()
+                chunk.parts = [MagicMock(text="Recovered on primary!")]
+                chunk.function_calls = []
+                chunk.usage_metadata = None
+                return [chunk]
+
+            primary_chat.send_message_stream.side_effect = flaky_stream
+            worker.thinker_chat = primary_chat
+
+            emitted = []
+            worker.thought_received.connect(lambda txt, fcs: emitted.append(txt))
+
+            with patch("engrams.workers.gemini_worker.engram.worker.time.sleep") as mock_sleep:
+                worker._process_thought(prompt="Hi", image_path=None, yolo=False)
+
+            assert calls["count"] == 2
+            assert mock_sleep.call_count == 1
+            assert worker.current_model == primary_model
+            assert emitted == ["Recovered on primary!"]
+
+
+def test_gemini_worker_reconcile_parallel_calls_by_id(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from google.genai import types
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client"):
+            worker = GeminiWorker(agent_id="test_gemini_reconcile_id")
+            worker.start_session("Test instructions", tools=[])
+
+            fc1 = SimpleNamespace(function_call=SimpleNamespace(id="call_1", name="Search", args={"q": "a"}))
+            fc2 = SimpleNamespace(function_call=SimpleNamespace(id="call_2", name="Search", args={"q": "b"}))
+            model_turn = SimpleNamespace(role="model", parts=[fc1, fc2])
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = [model_turn]
+            worker.thinker_chat = mock_chat
+
+            fr1 = types.Part.from_function_response(name="Search", response={"result": "ok_1"}, id="call_1")
+            reconciled = worker._reconcile_tool_calls([fr1])
+
+            assert len(reconciled) == 2
+            dummy_fr = reconciled[0].function_response
+            assert dummy_fr.name == "Search"
+            assert dummy_fr.id == "call_2"
+            assert "[Action cancelled or interrupted by system]" in dummy_fr.response["result"]
+            assert reconciled[1].function_response.id == "call_1"
+
+
+def test_gemini_worker_inline_image_fast_path_and_fallbacks(monkeypatch, tmp_path):
+    """Phase 2: <= 4 MB images (webp/jpeg/png/gif) attach inline via Part.from_bytes;
+    > 4 MB images, PDFs, audio, and video continue using the Gemini Files API."""
+    import io
+    from PIL import Image
+    from google.genai import types
+    from engrams.workers.gemini_worker.engram.worker import _INLINE_IMAGE_MAX_BYTES
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+
+    # Create real small images in all 4 supported inline formats
+    img = Image.new("RGB", (16, 16), (40, 120, 200))
+    image_samples = {}
+    for fmt, ext, expected_mime in [
+        ("WEBP", ".webp", "image/webp"),
+        ("JPEG", ".jpg", "image/jpeg"),
+        ("PNG", ".png", "image/png"),
+        ("GIF", ".gif", "image/gif"),
+    ]:
+        p = tmp_path / f"sample{ext}"
+        buf = io.BytesIO()
+        img.save(buf, format=fmt)
+        raw = buf.getvalue()
+        p.write_bytes(raw)
+        image_samples[expected_mime] = (p, raw)
+
+    # Exact 4 MB image (still inline) vs 4 MB + 1 byte image (Files API fallback)
+    exact_4mb = tmp_path / "exact_4mb.png"
+    png_header = image_samples["image/png"][1]
+    exact_4mb.write_bytes(png_header + b"\x00" * (_INLINE_IMAGE_MAX_BYTES - len(png_header)))
+    assert exact_4mb.stat().st_size == _INLINE_IMAGE_MAX_BYTES
+
+    over_4mb = tmp_path / "over_4mb.png"
+    over_4mb.write_bytes(png_header + b"\x00" * (_INLINE_IMAGE_MAX_BYTES - len(png_header) + 1))
+    assert over_4mb.stat().st_size == _INLINE_IMAGE_MAX_BYTES + 1
+
+    # Small non-image files (PDF, WAV audio, MP4 video) must always use Files API
+    pdf_file = tmp_path / "doc.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n%test\n%%EOF\n")
+    wav_file = tmp_path / "clip.wav"
+    wav_file.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32)
+    mp4_file = tmp_path / "clip.mp4"
+    mp4_file.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" + b"\x00" * 32)
+
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            uploaded_stub = MagicMock()
+            uploaded_stub.name = "files/uploaded_big"
+            uploaded_stub.state = MagicMock(name="state")
+            uploaded_stub.state.name = "ACTIVE"
+            mock_client.files.upload.return_value = uploaded_stub
+
+            worker = GeminiWorker(agent_id="test_gemini_inline_fast_path")
+            worker.start_session("Test instructions", tools=[])
+
+            sent_batches = []
+            mock_chat = MagicMock()
+            mock_chat._curated_history = []
+
+            def _capture_stream(message):
+                sent_batches.append(message)
+                chunk = MagicMock()
+                chunk.parts = [MagicMock(text="Seen.")]
+                chunk.function_calls = []
+                chunk.usage_metadata = None
+                return [chunk]
+
+            mock_chat.send_message_stream.side_effect = _capture_stream
+            worker.thinker_chat = mock_chat
+
+            def synchronous_thread(target, args=(), kwargs=None, daemon=None):
+                m = MagicMock()
+                m.start = lambda: target(*args, **(kwargs or {}))
+                return m
+
+            # 1) All 4 <= 4 MB image formats via send_function_responses() -> inline Part.from_bytes
+            with patch("threading.Thread", side_effect=synchronous_thread):
+                for expected_mime, (img_path, raw_bytes) in image_samples.items():
+                    sent_batches.clear()
+                    worker.send_function_responses([
+                        ("Desktop_look", {"result": "Desktop frame", "media": [str(img_path)]})
+                    ])
+                    assert mock_client.files.upload.call_count == 0
+                    sent = sent_batches[-1]
+                    assert len(sent) == 2
+                    inline_part = sent[1]
+                    assert isinstance(inline_part, types.Part)
+                    assert inline_part.inline_data is not None
+                    assert inline_part.inline_data.mime_type == expected_mime
+                    assert inline_part.inline_data.data == raw_bytes
+
+                # Exact 4 MB boundary stays inline
+                sent_batches.clear()
+                worker.send_function_responses([
+                    ("Desktop_look", {"result": "4MB frame", "media": [str(exact_4mb)]})
+                ])
+                assert mock_client.files.upload.call_count == 0
+                assert sent_batches[-1][1].inline_data.mime_type == "image/png"
+                assert len(sent_batches[-1][1].inline_data.data) == _INLINE_IMAGE_MAX_BYTES
+
+            # 2) _process_thought(image_path=...) <= 4 MB -> inline Part.from_bytes
+            webp_path, webp_bytes = image_samples["image/webp"]
+            sent_batches.clear()
+            worker._process_thought(prompt="What is in this photo?", image_path=str(webp_path), yolo=False)
+            assert mock_client.files.upload.call_count == 0
+            assert sent_batches[-1][0] == "What is in this photo?"
+            assert isinstance(sent_batches[-1][1], types.Part)
+            assert sent_batches[-1][1].inline_data.mime_type == "image/webp"
+            assert sent_batches[-1][1].inline_data.data == webp_bytes
+
+            # 3) > 4 MB image falls back to Files API in both send_function_responses and _process_thought
+            with patch("threading.Thread", side_effect=synchronous_thread):
+                sent_batches.clear()
+                worker.send_function_responses([
+                    ("Media_read", {"result": "Huge PNG", "media": [str(over_4mb)]})
+                ])
+                assert mock_client.files.upload.call_count == 1
+                assert sent_batches[-1][1] is uploaded_stub
+
+            sent_batches.clear()
+            worker._process_thought(prompt="Huge user photo", image_path=str(over_4mb), yolo=False)
+            assert mock_client.files.upload.call_count == 2
+            assert sent_batches[-1][1] is uploaded_stub
+
+            # 4) Non-images (PDF, audio, video) <= 4 MB still use Files API
+            mock_client.files.upload.reset_mock()
+            with patch("threading.Thread", side_effect=synchronous_thread):
+                for non_img in (pdf_file, wav_file, mp4_file):
+                    sent_batches.clear()
+                    worker.send_function_responses([
+                        ("Media_read", {"result": "Attachment", "media": [str(non_img)]})
+                    ])
+                    assert sent_batches[-1][1] is uploaded_stub
+            assert mock_client.files.upload.call_count == 3
+
+
+def test_gemini_worker_cull_old_media_handles_inline_data_cleanly(monkeypatch, tmp_path):
+    """Verify _cull_old_media() culls inline_data Parts with accurate byte/type accounting
+    and without calling client.files.delete()."""
+    from google.genai import types
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / (aid or "default")))
+    with patch.object(SettingsManager, "get_env", return_value="test_key_12345"):
+        with patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            worker = GeminiWorker(agent_id="test_gemini_cull_inline")
+            worker.start_session("Test instructions", tools=[])
+
+            raw_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x00" * 64
+            inline_part = types.Part.from_bytes(data=raw_webp, mime_type="image/webp")
+            old_turn = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="Frame"), inline_part],
+            )
+            recent_turns = [
+                types.Content(role="model", parts=[types.Part.from_text(text="reply 1")]),
+                types.Content(role="user", parts=[types.Part.from_text(text="turn 2")]),
+                types.Content(role="model", parts=[types.Part.from_text(text="reply 2")]),
+                types.Content(role="user", parts=[types.Part.from_text(text="turn 3")]),
+                types.Content(role="model", parts=[types.Part.from_text(text="reply 3")]),
+                types.Content(role="user", parts=[types.Part.from_text(text="turn 4")]),
+            ]
+
+            mock_chat = MagicMock()
+            mock_chat._curated_history = [old_turn] + recent_turns
+            worker.thinker_chat = mock_chat
+
+            culled_count, culled_types = worker._cull_old_media()
+            assert culled_count == 1
+            assert culled_types == ["image"]
+            assert worker._last_culled_bytes == len(raw_webp)
+            assert mock_client.files.delete.call_count == 0
+            assert old_turn.parts[0].text == "Frame"
+            assert old_turn.parts[1].inline_data is None
+            assert "[Culled image" in old_turn.parts[1].text
+            assert "Media_read" in old_turn.parts[1].text

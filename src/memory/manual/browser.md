@@ -1,8 +1,9 @@
-# Web Browsing (`WebSearch` vs `Browser`)
+# Web Browsing (`Browser`)
 
-## Two-Tier Web Strategy
-* **Default to `WebSearch`:** Use `WebSearch_search` and `WebSearch_view_page` for factual queries, static articles, speed, and low token overhead.
-* **Use `Browser` for Interactivity:** Launch `Browser_*` only for JS/SPAs, logins/OAuth, form submissions, dropdowns, multi-tab flows, or visual Set-of-Marks inspection.
+## Three-Step Web Workflow
+1. **Discover (`Browser_search`):** Run DuckDuckGo queries for titles, URLs, and snippets without launching a browser.
+2. **Fast Read (`Browser_view_page`):** Fetch static pages, docs, or GitHub files as clean local Markdown (`mode='article'` default, or `'full'`). Escalate to step 3 only if the site requires JavaScript/SPA rendering or blocks lightweight requests.
+3. **Interactive Stealth Browser (`Browser_navigate` & Camoucat):** Launch Camoucat only for JS/SPAs, logins/OAuth, form submissions, dropdowns, multi-tab flows, or visual Set-of-Marks inspection. Use `Browser_download_image` for standalone image URLs. If Camoucat is not installed yet, the first interactive call starts a one-time background download and returns immediately—do not poll; retry once the `[SYSTEM_NOTIFICATION]` pulse confirms it is ready.
 
 ## Browse -> Observe -> Act Loop & Ephemeral IDs
 1. Call `Browser_navigate(url)` keeping default `screenshot=False` (avoids ~1,000–1,600 image tokens per page).

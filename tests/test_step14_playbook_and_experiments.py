@@ -94,6 +94,8 @@ def _sha256_file(path: str) -> str:
 
 def _make_settings(agent_id: str, **overrides) -> SettingsManager:
     sm = SettingsManager(agent_id=agent_id)
+    # Pin the replay baseline (production default is now 0.62; these fixtures were seeded around 0.45).
+    sm.set("core.morphological_memory.priming_sim_strong", 0.45)
     for k, v in overrides.items():
         sm.set(k, v)
     sm.save()
@@ -808,7 +810,7 @@ def test_telemetry_13_tables_migration_engram_discovery_and_facades(isolated_env
     assert "Priming Utility:" in report
     assert "Experiments:" in report
 
-    # 2. Verify Tier 0 discovery (49 built-ins), shim parity, capability facades, and Tier 4 manual
+    # 2. Verify Tier 0 discovery (48 built-ins), shim parity, capability facades, and Tier 4 manual
     agent_id = "step14_engram_agent"
     sm = _make_settings(agent_id)
     orch = _make_orchestrator_stub(agent_id, sm)

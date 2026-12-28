@@ -38,7 +38,7 @@ class GeminiMediaWorker(BaseMediaWorker):
             models = settings.get("core.media.gemini.models") or settings.get("core.gemini.image-models")
             if isinstance(models, list) and models:
                 return [str(m) for m in models]
-        return ["gemini-3.1-flash-image", "gemini-3-pro-image"]
+        return ["gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3-pro-image"]
 
     def generate_image(self, prompt: str, settings: Any) -> MediaImageResult:
         api_key = _resolve_gemini_image_key(settings)
@@ -94,3 +94,31 @@ class GeminiMediaWorker(BaseMediaWorker):
                 last_error = str(e)
 
         raise RuntimeError(f"All image models failed. Last error: {last_error}")
+
+    @classmethod
+    def fetch_available_models(cls, api_key: str = None) -> List[str]:
+        """Queries Google GenAI's models.list() endpoint for image-generation models."""
+        if not api_key or not str(api_key).strip():
+            raise ValueError("Gemini API key is required to fetch available image models.")
+        client = genai.Client(api_key=str(api_key).strip())
+        models = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            lower = name.lower()
+            display = (getattr(m, "display_name", "") or "").lower()
+            description = (getattr(m, "description", "") or "").lower()
+            if (
+                "image" in lower
+                or "imagen" in lower
+                or "nano-banana" in lower
+                or "nano banana" in display
+                or "nano banana" in description
+            ):
+                models.append(name)
+        sorted_models = sorted(list(set(models)), key=lambda s: s.lower())
+        logging.getLogger("core.Media.Gemini").info(
+            f"Successfully fetched {len(sorted_models)} image models from Gemini catalog."
+        )
+        return sorted_models

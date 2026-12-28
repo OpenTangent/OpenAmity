@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,10 @@ import sys
 
 REQUIREMENTS_FILE = "../requirements.txt"
 FLATPAK_REQS_FILE = "requirements-flatpak.txt"
-GENERATOR_URL = "https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/pip/flatpak-pip-generator.py"
+# Pinned commit SHA for flatpak-builder-tools (WS7-04 supply-chain hardening)
+FLATPAK_BUILDER_TOOLS_COMMIT = "e55b563c010b8612b19d61f84582f01523be181c"
+GENERATOR_URL = f"https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/{FLATPAK_BUILDER_TOOLS_COMMIT}/pip/flatpak-pip-generator.py"
+GENERATOR_EXPECTED_SHA256 = os.environ.get("OPENAMITY_FLATPAK_PIP_GEN_SHA256", "").strip()
 GENERATOR_SCRIPT = "flatpak-pip-generator.py"
 
 def _normalize_pkg_name(name: str) -> str:
@@ -319,16 +323,31 @@ def main():
         run_cmd(["wget", "-q", GENERATOR_URL])
         run_cmd(["chmod", "+x", GENERATOR_SCRIPT])
         
-        # Patch the generator to mount host filesystem and set PYTHONPATH
+        # Verify SHA-256 digest if pinned/provided (fail-closed on mismatch)
+        with open(GENERATOR_SCRIPT, "rb") as _gf:
+            _gen_bytes = _gf.read()
+        _actual_sha = hashlib.sha256(_gen_bytes).hexdigest()
+        if GENERATOR_EXPECTED_SHA256 and _actual_sha != GENERATOR_EXPECTED_SHA256.lower():
+            os.remove(GENERATOR_SCRIPT)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {GENERATOR_SCRIPT}: expected {GENERATOR_EXPECTED_SHA256}, got {_actual_sha}"
+            )
+
+        # Patch generator safely in pure Python (no shell=True sed injection — WS7-04)
         import glob
         venv_sites = glob.glob(os.path.abspath("../.venv/lib/python3.*/site-packages"))
         venv_site = venv_sites[0] if venv_sites else os.path.abspath("../.venv/lib/python3.14/site-packages")
-        patch_cmd = f"sed -i 's|\"run\",|\"run\", \"--filesystem=host\", \"--env=PYTHONPATH={venv_site}\",|' {GENERATOR_SCRIPT}"
-        subprocess.run(patch_cmd, shell=True, check=True)
-        
-        # Patch socket timeout to avoid hanging indefinitely on stalled connections
-        timeout_patch = f"sed -i 's|import urllib.request|import urllib.request\\nimport socket\\nsocket.setdefaulttimeout(15)|' {GENERATOR_SCRIPT}"
-        subprocess.run(timeout_patch, shell=True, check=True)
+        _gen_text = _gen_bytes.decode("utf-8")
+        _gen_text = _gen_text.replace(
+            '"run",',
+            f'"run", "--filesystem=host", "--env=PYTHONPATH={venv_site}",',
+        )
+        _gen_text = _gen_text.replace(
+            "import urllib.request",
+            "import urllib.request\nimport socket\nsocket.setdefaulttimeout(15)",
+        )
+        with open(GENERATOR_SCRIPT, "w", encoding="utf-8") as _gf:
+            _gf.write(_gen_text)
         
     # Ensure requirements-parser and toml are installed locally
     run_cmd([pip_exe, "install", "-q", "requirements-parser", "toml"])
@@ -393,7 +412,7 @@ def main():
             import flatpak_node_generator
         except ImportError:
             print("Installing flatpak-node-generator in venv...")
-            run_cmd([pip_exe, "install", "-q", "git+https://github.com/flatpak/flatpak-builder-tools.git#subdirectory=node"])
+            run_cmd([pip_exe, "install", "-q", f"git+https://github.com/flatpak/flatpak-builder-tools.git@{FLATPAK_BUILDER_TOOLS_COMMIT}#subdirectory=node"])
 
         node_gen_exe = "../.venv/bin/flatpak-node-generator"
         run_cmd([node_gen_exe, "npm", lock_file, "-o", "node-sources.json"])

@@ -366,3 +366,60 @@ def test_preset_cards_no_horizontal_scroll_and_full_width(qapp, settings_panel):
         for pid, card in panel.preset_cards.items():
             assert card.width() == expected_width
 
+
+def test_wizard_cancel_button_visibility_and_signal(settings_panel):
+    """Verify wizard Cancel button visibility across normal editing, first-agent wizard, and new-agent wizard."""
+    panel = settings_panel
+    panel.show()
+
+    cancelled_events = []
+    panel.wizard_cancelled.connect(lambda: cancelled_events.append(True))
+
+    # 1. Individual settings panel editing (non-wizard): cancel button must NEVER be visible
+    panel.set_wizard_mode(False)
+    for sec in range(panel.stack.count()):
+        panel.set_section(sec)
+        assert not any(btn.isVisible() for btn in panel.cancel_buttons), (
+            f"Cancel button unexpectedly visible in normal settings section {sec}"
+        )
+    panel.on_cancel_clicked()
+    assert cancelled_events == []
+
+    # 2. First-ever agent creation wizard (allow_cancel=False): cancel button must NOT be visible
+    panel.set_wizard_mode(True, allow_cancel=False)
+    for sec in range(7):
+        panel.set_section(sec)
+        assert not any(btn.isVisible() for btn in panel.cancel_buttons), (
+            f"Cancel button unexpectedly visible during first-agent wizard step {sec}"
+        )
+    panel.on_cancel_clicked()
+    assert cancelled_events == []
+
+    # 3. Additional new-agent creation wizard (allow_cancel=True): visible bottom-left on steps 0..6 only
+    panel.set_wizard_mode(True, allow_cancel=True)
+    for sec in range(7):
+        panel.set_section(sec)
+        assert panel.cancel_buttons[sec].isVisible(), f"Cancel button missing on wizard step {sec}"
+        assert panel.cancel_buttons[sec].text() == "Cancel"
+        for other_idx, btn in enumerate(panel.cancel_buttons):
+            if other_idx != sec:
+                assert not btn.isVisible()
+        # On step 0, Back is hidden; on steps 1..6, Back is visible alongside Cancel
+        if sec == 0:
+            assert not panel.back_buttons[0].isVisible()
+        else:
+            assert panel.back_buttons[sec].isVisible()
+
+    # Non-wizard sections (7, 8) keep cancel hidden
+    for sec in range(7, panel.stack.count()):
+        panel.set_section(sec)
+        assert not any(btn.isVisible() for btn in panel.cancel_buttons)
+
+    # Clicking Cancel on an active wizard step emits wizard_cancelled
+    panel.set_section(2)
+    panel.cancel_buttons[2].click()
+    assert len(cancelled_events) == 1
+
+    # Leaving wizard mode hides all cancel buttons again
+    panel.set_wizard_mode(False)
+    assert not any(btn.isVisible() for btn in panel.cancel_buttons)

@@ -215,7 +215,7 @@ def test_logger_config_filters_formatters_dispatching_and_setup(isolated_agent_e
     try:
         primp_rec = _make_record("primp", logging.INFO, "GET /")
         assert logger_config.PrimpLogFilter().filter(primp_rec) is True
-        assert primp_rec.name == "tool.WebSearch"
+        assert primp_rec.name == "tool.Browser"
         assert logger_config.agent_id_var.get() == agent_id
 
         afc_rec = _make_record("google_genai.models", logging.INFO, "AFC will be disabled")
@@ -231,7 +231,7 @@ def test_logger_config_filters_formatters_dispatching_and_setup(isolated_agent_e
 
     # 2. BaseFormatter.get_source across all repo path patterns
     bf = logger_config.BaseFormatter()
-    assert bf.get_source(_make_record("primp", logging.INFO, "x")) == "tool.WebSearch"
+    assert bf.get_source(_make_record("primp", logging.INFO, "x")) == "tool.Browser"
     assert bf.get_source(_make_record("custom.mod", logging.INFO, "x")) == "custom.mod"
     assert bf.get_source(_make_record("root", logging.INFO, "x", "/repo/src/engrams/workers/gemini_worker/engram/worker.py")) == "geminiworker.Main"
     assert bf.get_source(_make_record("root", logging.INFO, "x", "/repo/src/engrams/workers/claude_worker/engram/worker.py")) == "core.ClaudeWorker"

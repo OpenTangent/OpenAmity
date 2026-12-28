@@ -236,12 +236,13 @@ class ShadowAuditTool(Tool):
 
         persist_drawer = _coerce_bool(clean_kwargs.get("persist_drawer", False), False)
         seed_inquiry = _coerce_bool(clean_kwargs.get("seed_inquiry", False), False)
-        scheduled = _coerce_bool(clean_kwargs.get("scheduled", False), False)
+        # WS4-04: Never accept caller-supplied `scheduled` or `council_dissents` overrides from LLM tool args.
+        scheduled = False
         focus = str(clean_kwargs.get("focus") or "").strip()
         chat_limit = _coerce_int(clean_kwargs.get("chat_limit"), default_chat)
         chatroom_limit = _coerce_int(clean_kwargs.get("chatroom_limit"), default_room)
         archive_limit = _coerce_int(clean_kwargs.get("archive_limit"), default_arch, hi=100)
-        council_dissents = clean_kwargs.get("council_dissents")
+        council_dissents = None
 
         try:
             audit_res = facade.run_shadow_audit(

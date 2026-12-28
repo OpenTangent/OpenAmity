@@ -26,12 +26,18 @@ class FactualConsolidationBeat(ConsolidationBeat):
             return (
                 "1. Beat 1 — Factual & Episodic Epoch (Compact): Commit essential objective facts "
                 "and completed milestones via MemPalace_add_memory, update Trajectory goal/task "
-                "statuses, and prune obsolete short-term memories."
+                "statuses, and prune obsolete short-term memories. "
+                "Check whether active short-term goals have an upcoming pulse scheduled; if none exists, "
+                "plant one waking work pulse via sleep-exempt PulseTool_add_pulse(goal_id=...) or move "
+                "blocked goals to 'waiting'/'parked'."
             )
         return (
             "1. Beat 1 — Factual & Episodic Epoch: Review the lived events of this session, "
             "commit objective facts and milestones via MemPalace_add_memory, update goal/task "
-            "statuses in Trajectory, and prune obsolete short-term memories."
+            "statuses in Trajectory, and prune obsolete short-term memories. "
+            "Check whether active short-term goals have an upcoming pulse scheduled; if none exists, "
+            "plant one waking work pulse via sleep-exempt PulseTool_add_pulse(goal_id=...) or move "
+            "blocked goals to 'waiting'/'parked'."
         )
 
     def on_beat_complete(self, ctx: Any, summary: str) -> Optional[OrganOutput]:

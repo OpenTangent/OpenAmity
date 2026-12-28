@@ -95,3 +95,21 @@ def test_settings_manager_c5_in_memory_caching(temp_config_env, monkeypatch):
     sm.refresh()
     assert sm.get("core.agent.name") == "DiskUpdatedBot"
 
+
+def test_config_hide_tool_pips_default_and_override(temp_config_env):
+    # Fresh config defaults ui.hide-tool-pips to True
+    cm = ConfigManager(config_file=temp_config_env)
+    assert cm.get("ui.hide-tool-pips") is True
+
+    # Partial existing config without hide-tool-pips merges default True and persists it
+    with open(temp_config_env, "w") as f:
+        json.dump({"ui": {"sidebar-collapsed": True}}, f)
+    cm_merged = ConfigManager(config_file=temp_config_env)
+    assert cm_merged.get("ui.sidebar-collapsed") is True
+    assert cm_merged.get("ui.hide-tool-pips") is True
+
+    # User explicitly setting false in config.json re-enables tool pips
+    cm_merged.set("ui.hide-tool-pips", False)
+    cm_merged.save()
+    cm_reloaded = ConfigManager(config_file=temp_config_env)
+    assert cm_reloaded.get("ui.hide-tool-pips") is False

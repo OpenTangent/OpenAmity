@@ -73,7 +73,7 @@ class CacheManager:
             CacheManager.clear_expired(
                 paths.get_browser_cache_dir(agent_id), max_age_days=max_age_days, recursive=True)
 
-            # 5. Camoufox browser profile cache directories (cache2 and startupCache)
+            # 5. Camoucat browser profile cache directories (cache2 and startupCache)
             browser_data_dir = paths.get_browser_data_dir(agent_id)
             for sub_name in ["cache2", "startupCache"]:
                 CacheManager.clear_expired(

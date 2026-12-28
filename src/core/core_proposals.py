@@ -140,6 +140,8 @@ _FALLBACK_LOOPBACK_CONFTEST = textwrap.dedent(
 
     _ORIG_CONNECT = socket.socket.connect
     _ORIG_CONNECT_EX = socket.socket.connect_ex
+    _ORIG_SENDTO = socket.socket.sendto
+    _ORIG_CREATE_CONN = socket.create_connection
 
 
     def _assert_loopback(address):
@@ -162,8 +164,19 @@ _FALLBACK_LOOPBACK_CONFTEST = textwrap.dedent(
         return _ORIG_CONNECT_EX(self, address)
 
 
+    def _guarded_sendto(self, data, *args):
+        if args:
+            _assert_loopback(args[-1])
+        return _ORIG_SENDTO(self, data, *args)
+
+    def _guarded_create_connection(address, *args, **kwargs):
+        _assert_loopback(address)
+        return _ORIG_CREATE_CONN(address, *args, **kwargs)
+
     socket.socket.connect = _guarded_connect
     socket.socket.connect_ex = _guarded_connect_ex
+    socket.socket.sendto = _guarded_sendto
+    socket.create_connection = _guarded_create_connection
 
 
     @pytest.fixture(autouse=True, scope="session")
@@ -528,9 +541,19 @@ def _normalize_file_patches(
     """Validates and normalizes full-file and search-and-replace patch specs."""
     specs: List[Dict[str, Any]] = []
 
+    _PROTECTED_CIP_PREFIXES = ("tests/evals/contracts/",)
+    _PROTECTED_CIP_EXACT = frozenset({"tests/conftest.py"})
+
+    def _assert_not_protected_cip_target(clean_p: str) -> None:
+        if clean_p in _PROTECTED_CIP_EXACT or any(clean_p.startswith(pref) for pref in _PROTECTED_CIP_PREFIXES):
+            raise PermissionError(
+                f"Core Improvement Proposals cannot modify protected verification/contract file '{clean_p}'."
+            )
+
     if isinstance(file_patches, Mapping):
         for raw_path, content in file_patches.items():
             clean_path = _validate_repo_rel_path(str(raw_path), repo_root=repo_root)
+            _assert_not_protected_cip_target(clean_path)
             if not isinstance(content, str):
                 raise ValueError(
                     f"Patch content for {clean_path!r} must be a string, got {type(content).__name__}."
@@ -546,6 +569,7 @@ def _normalize_file_patches(
                 )
             raw_path = entry.get("path")
             clean_path = _validate_repo_rel_path(str(raw_path or ""), repo_root=repo_root)
+            _assert_not_protected_cip_target(clean_path)
             if "content" in entry and entry.get("content") is not None:
                 content = entry["content"]
                 if not isinstance(content, str):

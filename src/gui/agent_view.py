@@ -1,7 +1,8 @@
 import os
 from datetime import datetime, timezone
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-                               QPushButton, QTextEdit, QTextBrowser, QProgressBar)
+                               QPushButton, QTextEdit, QTextBrowser, QProgressBar,
+                               QComboBox, QLabel)
 from PySide6.QtCore import Signal, Qt, QTimer, QUrl
 from PySide6.QtGui import QTextCursor, QTextBlockFormat, QDesktopServices, QTextTable
 
@@ -156,6 +157,7 @@ class AgentView(QWidget):
     ui_tool_finished = Signal(str)
     ui_listening_state_changed = Signal(bool)
     ui_speech_playback_state_changed = Signal(object)
+    ui_cognitive_tier_changed = Signal(str)
     BATCH_SIZE = 50
     MAX_GUI_MESSAGES = 150
 
@@ -166,6 +168,8 @@ class AgentView(QWidget):
         self.config_manager = ConfigManager()
         self._cached_user_display_name = None
         self._cached_config_stat = None
+        self._cached_hide_tool_pips = None
+        self._cached_tool_pips_stat = None
         self.chat_history_manager = getattr(orchestrator, 'chat_history_manager', None)
         self._loaded_messages = []
         self._expanded_thought_cards = set()
@@ -208,7 +212,11 @@ class AgentView(QWidget):
         self.main_layout.addWidget(self.visualizer)
 
         # Floating Tool-Call Pip Manager
-        self.pip_manager = ToolPipManager(self.conversation_log, self)
+        self.pip_manager = ToolPipManager(
+            self.conversation_log,
+            self,
+            hide_sync_pips=self._should_hide_tool_pips(),
+        )
 
         # Speech Transcript Play/Stop Button Manager
         self.speech_button_manager = SpeechCardButtonManager(
@@ -240,11 +248,80 @@ class AgentView(QWidget):
         """)
         self.console_log.hide()
 
+        # Seamless cognitive tier bar directly above the user input bar
+        self.tier_footer_bar = QWidget()
+        self.tier_footer_bar.setObjectName("tierFooterBar")
+        self.tier_footer_bar.setFixedHeight(28)
+        self.tier_footer_bar.setStyleSheet(f"""
+            QWidget#tierFooterBar {{
+                background-color: #1e1e1e;
+                border-top: 1px solid #333;
+            }}
+            QLabel#tierFooterLabel {{
+                color: #8a8a8a;
+                font-size: 11px;
+                background-color: transparent;
+            }}
+            QLabel#tierModelLabel {{
+                color: #777777;
+                font-size: 11px;
+                background-color: transparent;
+            }}
+            QComboBox#tierSelector {{
+                background-color: #2a2a2a;
+                color: #e0e0e0;
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+                padding: 1px 18px 1px 8px;
+                font-size: 11px;
+                min-height: 20px;
+                max-height: 22px;
+            }}
+            QComboBox#tierSelector:hover {{
+                border-color: {PRIMARY_ACCENT_COLOR};
+                background-color: #323232;
+            }}
+            QComboBox#tierSelector::drop-down {{
+                border: none;
+                width: 16px;
+            }}
+            QComboBox#tierSelector QAbstractItemView {{
+                background-color: #252525;
+                color: #e0e0e0;
+                selection-background-color: {PRIMARY_ACCENT_COLOR};
+                border: 1px solid #444;
+                font-size: 11px;
+            }}
+        """)
+        self.tier_footer_layout = QHBoxLayout(self.tier_footer_bar)
+        self.tier_footer_layout.setContentsMargins(20, 3, 20, 2)
+        self.tier_footer_layout.setSpacing(8)
+
+        self.tier_footer_label = QLabel("Model:")
+        self.tier_footer_label.setObjectName("tierFooterLabel")
+        self.tier_footer_layout.addWidget(self.tier_footer_label)
+
+        self.tier_selector = QComboBox()
+        self.tier_selector.setObjectName("tierSelector")
+        self.tier_selector.setCursor(Qt.PointingHandCursor)
+        self.tier_selector.addItem("Powerful", "powerful")
+        self.tier_selector.addItem("Balanced", "balanced")
+        self.tier_selector.addItem("Light", "light")
+        self.tier_selector.currentIndexChanged.connect(self._on_tier_selector_changed)
+        self.tier_footer_layout.addWidget(self.tier_selector)
+
+        self.tier_model_label = QLabel("")
+        self.tier_model_label.setObjectName("tierModelLabel")
+        self.tier_footer_layout.addWidget(self.tier_model_label)
+        self.tier_footer_layout.addStretch(1)
+
+        self.main_layout.addWidget(self.tier_footer_bar)
+
         # Footer
         self.footer_widget = QWidget()
         self.footer_widget.setObjectName("footerWidget")
         self.footer_widget.setStyleSheet(
-            "QWidget#footerWidget { background-color: #222; border-top: 1px solid #333; }")
+            "QWidget#footerWidget { background-color: #222; border-top: 1px solid #2b2b2b; }")
         self.footer_layout = QHBoxLayout(self.footer_widget)
         self.footer_layout.setContentsMargins(20, 10, 20, 10)
         self.footer_layout.setSpacing(10)
@@ -332,7 +409,7 @@ class AgentView(QWidget):
         self.ui_pause_pending_changed.connect(self.set_pause_pending)
         self.orchestrator.on_pause_pending.connect(self.ui_pause_pending_changed.emit)
 
-        self.ui_tool_started.connect(self.pip_manager.add_pip)
+        self.ui_tool_started.connect(self._on_tool_started)
         self.orchestrator.on_tool_started.connect(self.ui_tool_started.emit)
 
         self.ui_tool_finished.connect(self.pip_manager.complete_async_pip)
@@ -342,6 +419,11 @@ class AgentView(QWidget):
         if hasattr(self.orchestrator, 'on_listening_state_changed'):
             self.orchestrator.on_listening_state_changed.connect(self.ui_listening_state_changed.emit)
 
+        self.ui_cognitive_tier_changed.connect(self._on_orchestrator_tier_changed)
+        if isinstance(getattr(self.orchestrator, 'on_cognitive_tier_changed', None), CoreSignal):
+            self.orchestrator.on_cognitive_tier_changed.connect(self.ui_cognitive_tier_changed.emit)
+
+        self.refresh_tier_selector()
         self.set_paused_state(self.orchestrator.is_paused)
         self.load_history()
 
@@ -372,11 +454,124 @@ class AgentView(QWidget):
         _safe_disconnect(getattr(self.orchestrator, 'on_tool_started', None), self.ui_tool_started.emit)
         _safe_disconnect(getattr(self.orchestrator, 'on_tool_finished', None), self.ui_tool_finished.emit)
         _safe_disconnect(getattr(self.orchestrator, 'on_listening_state_changed', None), self.ui_listening_state_changed.emit)
+        _safe_disconnect(getattr(self.orchestrator, 'on_cognitive_tier_changed', None), self.ui_cognitive_tier_changed.emit)
 
         if hasattr(self, 'speech_button_manager') and self.speech_button_manager:
             self.speech_button_manager.cleanup()
         if hasattr(self, 'pip_manager') and self.pip_manager:
             self.pip_manager.clear()
+
+    def refresh_tier_selector(self, tier_override: str = None):
+        """Synchronises the seamless 1-on-1 footer tier selector & active model readout with settings."""
+        if not hasattr(self, "tier_selector"):
+            return
+        from core.cognitive_tiers import (
+            COGNITIVE_TIER_LABELS,
+            COGNITIVE_TIERS,
+            resolve_active_tier,
+            resolve_provider_tier_config,
+        )
+        sm = self.settings_manager
+        provider = sm.get("core.api-provider", "gemini") if sm is not None else "gemini"
+        active_tier = tier_override or resolve_active_tier(sm)
+        cfg = resolve_provider_tier_config(sm, provider, tier=active_tier)
+
+        self.tier_selector.blockSignals(True)
+        try:
+            idx = self.tier_selector.findData(active_tier)
+            if idx >= 0:
+                self.tier_selector.setCurrentIndex(idx)
+        finally:
+            self.tier_selector.blockSignals(False)
+
+        model_name = cfg.get("model", "")
+        effort = cfg.get("thinking_level", "low")
+        if hasattr(self, "tier_model_label"):
+            self.tier_model_label.setText(f"{model_name} · {effort} effort" if model_name else "")
+
+        tooltip_lines = [f"Switch active cognitive model tier ({cfg.get('provider', provider)}):"]
+        for t in COGNITIVE_TIERS:
+            t_cfg = resolve_provider_tier_config(sm, provider, tier=t)
+            tooltip_lines.append(
+                f"• {COGNITIVE_TIER_LABELS[t]}: {t_cfg['model']} ({t_cfg['thinking_level']} effort)"
+            )
+        self.tier_selector.setToolTip("\n".join(tooltip_lines))
+
+    def _on_orchestrator_tier_changed(self, tier: str):
+        self.refresh_tier_selector(tier_override=tier)
+
+    def _on_tier_selector_changed(self, index: int):
+        if index < 0 or not hasattr(self, "tier_selector"):
+            return
+        tier_key = self.tier_selector.itemData(index)
+        if not tier_key:
+            return
+        if hasattr(self.orchestrator, "set_cognitive_tier") and callable(self.orchestrator.set_cognitive_tier):
+            self.orchestrator.set_cognitive_tier(str(tier_key))
+        elif self.settings_manager is not None:
+            self.settings_manager.set("core.cognitive-tier", str(tier_key))
+            if str(tier_key) in ("powerful", "balanced") and self.settings_manager.get("core.low-token-mode", False):
+                self.settings_manager.set("core.low-token-mode", False)
+            try:
+                self.settings_manager.save()
+            except Exception:
+                pass
+        self.refresh_tier_selector(tier_override=str(tier_key))
+
+    def _should_hide_tool_pips(self, force_refresh: bool = False) -> bool:
+        """Returns whether chat-pane tool pips should be hidden per global config.json (default True)."""
+        try:
+            config_file = getattr(self.config_manager, "config_file", None)
+            stat_sig = None
+            if isinstance(config_file, (str, os.PathLike)):
+                try:
+                    st = os.stat(config_file)
+                    stat_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    stat_sig = None
+            if (
+                not force_refresh
+                and self._cached_hide_tool_pips is not None
+                and stat_sig is not None
+                and stat_sig == self._cached_tool_pips_stat
+            ):
+                return self._cached_hide_tool_pips
+            raw_val = self.config_manager.get("ui.hide-tool-pips", True)
+            if isinstance(raw_val, bool):
+                hide = raw_val
+            elif isinstance(raw_val, str):
+                lowered = raw_val.strip().lower()
+                if lowered in ("false", "0", "no", "off"):
+                    hide = False
+                elif lowered in ("true", "1", "yes", "on"):
+                    hide = True
+                else:
+                    hide = True
+            elif isinstance(raw_val, (int, float)):
+                hide = bool(raw_val)
+            else:
+                hide = True
+            self._cached_hide_tool_pips = hide
+            self._cached_tool_pips_stat = stat_sig
+            return hide
+        except Exception:
+            return True if self._cached_hide_tool_pips is None else self._cached_hide_tool_pips
+
+    def _on_tool_started(
+        self,
+        call_id: str,
+        tool_name: str,
+        icon: str,
+        color: str,
+        call_text: str,
+        is_async: bool,
+    ):
+        if not hasattr(self, 'pip_manager') or not self.pip_manager:
+            return
+        hide_sync = self._should_hide_tool_pips()
+        if self.pip_manager.hide_sync_pips != hide_sync:
+            self.pip_manager.set_hide_sync_pips(hide_sync)
+        self.pip_manager.add_pip(call_id, tool_name, icon, color, call_text, is_async)
 
     def set_active_tab(self, is_selected: bool):
         """Notifies pip manager of active tab selection state."""
@@ -733,7 +928,7 @@ class AgentView(QWidget):
             card_id_str = url_str[len("thought:toggle:"):]
             self.toggle_thought_card(card_id_str)
             return
-        if url.scheme() in ("http", "https", "mailto", "file"):
+        if url.scheme() in ("http", "https", "mailto"):
             QDesktopServices.openUrl(url)
 
     def toggle_thought_card(self, card_id_str: str):

@@ -113,6 +113,7 @@ ALL_TOOLS_ON = {
     "core.tools.websearch": True,
     "core.tools.media": True,
     "core.tools.browser": True,
+    "core.tools.desktop": True,
 }
 
 
@@ -158,8 +159,10 @@ EXPECTED_HOT_TOOLS = {
     "WhatsApp_recent_chat",
     "WhatsApp_send",
     "WhatsApp_mark_read",
-    "WebSearch_search",
-    "WebSearch_view_page",
+    "Browser_search",
+    "Browser_view_page",
+    "Desktop_look",
+    "Desktop_act",
     # Static Meta-Tools
     "Tools_discover",
     "Tools_invoke",
@@ -190,7 +193,9 @@ def test_exact_hot_vs_cold_split_and_byte_reduction(isolated_xdg):
         # Cold domains have 0 B in hot tools[] yet remain enabled in all_decls
         cold_names = all_names - (hot_names - {"Tools_discover", "Tools_invoke"})
         assert len([n for n in cold_names if n.startswith("Moltbook_")]) == 40
-        assert len([n for n in cold_names if n.startswith("Browser_")]) == 18
+        assert len([n for n in cold_names if n.startswith("Browser_")]) == 19
+        assert "Browser_download_image" in cold_names
+        assert len([n for n in cold_names if n.startswith("Desktop_")]) == 11
         assert len([n for n in cold_names if n.startswith("Email_")]) == 9
         assert len([n for n in cold_names if n.startswith("Contacts_")]) == 5
         assert len([n for n in cold_names if n.startswith("Media_")]) == 3
@@ -253,7 +258,7 @@ def test_exact_hot_vs_cold_split_and_byte_reduction(isolated_xdg):
             "Terminal_kill_task",
             "Terminal_flag_for_backup",
         }
-        assert {n for n in cold_names if n.startswith("WebSearch_")} == {"WebSearch_download_image"}
+        assert not any(n.startswith("WebSearch_") for n in cold_names)
 
         # Substantial measured byte reduction in tools[]
         flat_bytes = len(json.dumps(all_decls).encode("utf-8"))
@@ -262,15 +267,8 @@ def test_exact_hot_vs_cold_split_and_byte_reduction(isolated_xdg):
 
         # Static Cold-Tool directory is concise and deterministically sorted
         cold_dir = cer.get_cold_tool_directory()
-        assert "## On-Demand Tools" in cold_dir
-        dir_lines = [ln for ln in cold_dir.splitlines() if ln.startswith("- **")]
-        domain_order = [ln.split("**")[1] for ln in dir_lines]
-        assert domain_order == sorted(domain_order, key=lambda s: (s.lower(), s))
-        assert "Playbook" not in domain_order  # Playbook is full Hot
-        assert "Trajectory" not in domain_order  # Trajectory is full Hot
-        assert "Moltbook" in domain_order
-        assert "Browser" in domain_order
-        assert "SelfExperiment" in domain_order
+        assert "Tools_discover()" in cold_dir and "Tools_invoke" in cold_dir
+        assert len(cold_dir) < 300  # 1-line pointer, no per-domain directory
     finally:
         cer.shutdown()
 
@@ -329,7 +327,7 @@ def test_tools_discover_modes_and_disabled_ltm_exclusion(isolated_xdg):
         assert molt_res["truncated"] is False
 
         browser_res = json.loads(cer.execute_tool_call("Tools_discover", {"domain": "Browser"}))
-        assert browser_res["returned"] == 18
+        assert browser_res["returned"] == 19
         nav = next(m for m in browser_res["matches"] if m["name"] == "Browser_navigate")
         assert nav["sleep_exempt"] is False
         assert "url" in nav["required"]
@@ -584,7 +582,7 @@ def test_third_party_tier2_engram_omitting_loading_defaults_to_deferred(isolated
 
         # 2. Automatically appears in static Cold-Tool directory in get_agent_manual()
         manual = cer.get_agent_manual()
-        assert "- **Stargazer** (1):" in manual
+        assert "Tools_discover()" in manual
 
         # 3. Discoverable via Tools_discover (domain, query, and exact tool_name)
         disc_dom = json.loads(cer.execute_tool_call("Tools_discover", {"domain": "Stargazer"}))

@@ -290,7 +290,8 @@ def test_restore_rollback_overwriting_and_deleting_old_files(temp_backup_env):
     assert restored_settings.get("core.agent.name") == "RollbackAgent"
 
 
-def test_system_tool_create_backup(temp_backup_env):
+def test_system_tool_create_backup(temp_backup_env, monkeypatch):
+    monkeypatch.setattr("core.backup_manager.get_default_backup_location", lambda: temp_backup_env["backup_dest_dir"])
     am = AgentManager()
     aid = am.create_new_agent()
     settings = SettingsManager(agent_id=aid)
@@ -312,9 +313,9 @@ def test_system_tool_create_backup(temp_backup_env):
     assert "Successfully created backup snapshot" in result_self
     assert "ToolAgent-" in result_self
 
-    # Test "all" backup with wait=True
+    # Test "all" backup is rejected from runtime agent calls (WS1-01 self-only enforcement)
     result_all = tool.execute("create_backup", target="all", backup_location=temp_backup_env["backup_dest_dir"], wait=True)
-    assert "Successfully created backup(s) for all agents" in result_all
+    assert "only permits target='self'" in result_all
 
     # Test default async start returns task ID immediately
     result_async = tool.execute("create_backup", target="self", backup_location=temp_backup_env["backup_dest_dir"])

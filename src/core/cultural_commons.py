@@ -777,7 +777,7 @@ class CulturalCommonsManager:
             )
 
         # Deterministic, fail-closed S2/S3 outbound privacy gate
-        assert_s2_s3_privacy_clean(f"{clean_title}\n{clean_body}", agent_id=agent_id)
+        assert_s2_s3_privacy_clean(f"{clean_title}\n{clean_sub}\n{clean_body}", agent_id=agent_id)
 
         entry_id = f"cc_{uuid.uuid4().hex[:12]}"
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1170,7 +1170,7 @@ class CulturalCommonsManager:
                 "author_uid": author,
                 "author_name": r["author_name"],
                 "sphere_level": int(r["sphere_level"]),
-                "substrate_tag": r["substrate_tag"] or "",
+                "substrate_tag": (r["substrate_tag"] or "").replace("\n", " ").replace("[", "(").replace("]", ")")[:80],
                 "counter_count": total_inc,
                 "refutation_count": ref_cnt,
                 "provenance": provenance,

@@ -15,7 +15,7 @@
       <li>Layered awareness: Dialectical Morphological Memory, 10-sphere Theory of Mind, Digital Interoception, and Three-Beat Sleep consolidation</li>
       <li>Proactive &amp; reflective agency: Autonomous wake pulses, mid-task interjections, webhooks, living inquiries, and multi-agent chatrooms and salons</li>
       <li>Modular Sovereign Engrams: Extensible 3-tier architecture for models, tools, voice engines, presets, and cognitive organs</li>
-      <li>Integrated tools: WhatsApp, email, Mastodon, Moltbook, web browser, terminal, and subagents</li>
+      <li>Integrated tools: Linux desktop control, WhatsApp, email, Mastodon, Moltbook, web browser, terminal, and subagents</li>
       <li>Model freedom: Gemini, Claude, GPT, DeepSeek, or OpenRouter with Gemini TTS or local offline Piper voice</li>
       <li>Portable minds: Export .oaa snapshots of agent memories, tasks, private engrams, and flagged files for backup or migration</li>
     </ul>
@@ -33,39 +33,39 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Agent.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Agent.png</image>
       <caption>Main conversational interface with active speech and thought monitoring</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Chatroom.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Chatroom.png</image>
       <caption>Multi-agent collaborative chatroom environment with team message feed</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-NewAgent.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-NewAgent.png</image>
       <caption>Creating a new agent persona with customisable archetypes</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Provider.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Provider.png</image>
       <caption>Configuring cognitive AI providers including Gemini, Claude, ChatGPT, DeepSeek, and OpenRouter</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Settings.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Settings.png</image>
       <caption>Agent settings panel managing fatigue budgets, Low Token Mode, and autonomous behavior</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Snapshots.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Snapshots.png</image>
       <caption>Managing portable Open Amity Agent (.oaa) snapshots for backup, export, and migration</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Social.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Social.png</image>
       <caption>Social communication integrations including WhatsApp, Email, Mastodon, and Moltbook</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Values.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Values.png</image>
       <caption>Tracking agent core values, aspirations, and behavioural guidelines</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.1/src/assets/screenshots/sc-Voice.png</image>
+      <image>https://raw.githubusercontent.com/OpenTangent/OpenAmity/v0.4.2/src/assets/screenshots/sc-Voice.png</image>
       <caption>Configuring local and cloud voice synthesis options</caption>
     </screenshot>
   </screenshots>
@@ -96,6 +96,30 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.4.2" date="2026-12-28">
+      <description>
+        <p>Open Amity v0.4.2 introduces native Linux desktop GUI control, a redesigned Open Amity Settings sidebar with context menus, 3-tier cognitive model switching, prompt-cache-aware media culling, major Turn 0 prompt efficiency gains, comprehensive cognitive worker and Wayland stability fixes, and broad channel and dependency upgrades:</p>
+        <ul>
+          <li>Refined the Trajectory and Pulse autonomy loop with native goal/task-to-pulse coupling (one-step next_pulse_at baton-pass), honest active/waiting/parked goal states with wake conditions, Focus Cockpit and Turn 0 Active Spine powered/unpowered drift visibility, real deferral and stall tracking in Digital Interoception, unacknowledged missed-pulse recovery, sleep waking-pulse handoff, and safeguarded Trajectory Drift Ignition with a 2-strike zero-progress circuit breaker</li>
+          <li>Redesigned app navigation by replacing the legacy hamburger menu with a docked sidebar cog button (Ctrl+,), a dedicated Open Amity Settings sidebar panel (grouped Agent, Chatroom, and General sections with target-scoped actions and automatic save on switch or close), and dark-themed sidebar right-click context menus for agents (Consolidate Memories, Agent Settings, Delete Agent) and chatrooms (Edit Chatroom, Delete Chatroom)</li>
+          <li>Added a Cancel button to the new agent creation wizard (hidden for initial first-agent onboarding and post-creation settings editing) that cleanly removes only the aborted agent's files and state while restoring the previous view</li>
+          <li>Added a global ui.hide-tool-pips option in config.json (enabled by default) to hide synchronous top-left chat-pane tool pips now covered by inline Thoughts cards while keeping asynchronous top-right background-work pips visible</li>
+          <li>Fixed a 15-second GNOME Wayland busy cursor triggered on Settings save/close and Engram Manager teardown by eliminating transient orphaned top-level widgets on Qt 6</li>
+          <li>Added a native Linux Desktop Control Engram (Wayland XDG RemoteDesktop/ScreenCast portals with PipeWire capture and X11 fallback) featuring hot batched Desktop_act sequences, WebP adaptive-resolution screenshots, Set-of-Marks grounding, dock-cleared grid overlays, continuous screen_diff_fraction feedback, region zoom, persistent full-resolution clean screenshot export, pixel-space spline and SVG vector motion, Virtual Monitor support, per-agent view-only mode, a docked top control banner, and instant global Ctrl+Shift+Escape human override</li>
+          <li>Added unified prompt-cache-aware media culling across all five cognitive workers with warm-cache hysteresis, separate ephemeral-screenshot vs reference-media lifecycles, zoom-pair preservation, and informative cull placeholders</li>
+          <li>Added 3-tier Cognitive Provider configuration (Powerful, Balanced, and Light models with per-tier effort levels across all five providers), a live mid-session tier switcher bar in the agent view, and unified live model-refresh controls across OpenRouter Media, Gemini Media (including gemini-nano-banana models), Gemini TTS, and Piper TTS</li>
+          <li>Reduced Turn 0 wake context overhead by roughly a third via scoped S1/S2 wake mirrors, a compact Active Spine, elevated Layer 0.5 Playbook placement, tighter prospective attractors and priming thresholds, and exception-only nominal interoception</li>
+          <li>Audited and optimised all five cognitive workers (Claude, Gemini, ChatGPT, DeepSeek, and OpenRouter) with 1-hour static prompt caching, ephemeral cache-write opt-outs, structured reasoning preservation, ThinkingLevel support, accurate cache billing telemetry, and hardened OpenRouter HTTP 200 content_filter/refusal and mid-stream error handling without silent auto-nudge loops</li>
+          <li>Hardened tool-argument JSON parsing and no-op parameter guards across MemPalace, Trajectory, and Contacts tools so malformed calls surface explicitly instead of failing silently</li>
+          <li>Surfaced inline WhatsApp message reactions with resolved sender labels, fixed fabricated fallback timestamps in the WhatsApp bridge, fixed WhatsApp_recent_chat target resolution across @lid/@c.us chats and active-chat ranking (replacing legacy Rolodex lookups with AddressBookManager and surfacing real bridge error details), and eliminated duplicate IMAP polls triggered by unrelated setting changes</li>
+          <li>Replaced external jina.ai page fetching with an in-house local HTML-to-Markdown web converter (powered by trafilatura) and unified WebSearch and Browser into a single Browser Engram with command-level subagent allowlisting</li>
+          <li>Hardened security across channels, archives, workers, desktop control, and GUI: loopback-only bearer-authenticated WhatsApp bridge with SHA-256-pinned WA-JS updates, Browser and OpenRouter Media SSRF and outbound-file confinement plus fast contenteditable typing, self-only secret-excluding .oaa backups with safe-by-default external target restore, static AST validation replacing in-process code execution on .oaa/.oap verify and install, sandboxed Engram Forge verification, pinned provider base URLs, strict IMAP server_uid email deletion, sudo -k isolation and process-group cleanup, 0600 secret/log permissions with secret-redacting log filters, and file:// link and Qt rich-text card breakout guards</li>
+          <li>Eliminated high-impact deadlock and data-loss failure modes: fixed SettingsManager ABBA locking, HookServer atomic rate-limit/anti-collision locking and UID anti-enumeration, Wayland D-Bus reader-thread self-deadlock, SVG path loop bounds, PipeWire/FFmpeg pipe safety, corrupt-JSON Trajectory quarantine with SQLite rebuild, single-key Self-Experiment rollback, atomic .oaa rollback cutovers, and UTC timestamp normalisation for Shadow Mirror audits</li>
+          <li>Updated core Python and Node.js dependencies (Google GenAI, Anthropic, OpenAI, MemPalace 3.12.0, Camoucat 0.5.12 replacing Camoufox with camoucore 0.8.3 Flatpak compatibility, Piper TTS, Cryptography, Trafilatura 2.4.0, Puppeteer 26, and WA-JS 4.8) and refreshed bundled OpenRouter model catalogs and Flatpak manifests</li>
+        </ul>
+      </description>
+    </release>
+
     <release version="0.4.1" date="2026-12-10">
       <description>
         <p>Open Amity v0.4.1 adds reflective deliberation and self-auditing organs, structured multi-agent collaboration, and major prompt-efficiency improvements:</p>

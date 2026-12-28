@@ -29,7 +29,7 @@ Open Amity v0.4.0 Step 05:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -39,6 +39,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 DEFAULT_STALE_STM_HOURS = 72.0
 DEFAULT_PRED_ERROR_MAX_AGE_DAYS = 7.0
 DEFAULT_WAKE_LINE_MAX_CHARS = 320
+DEFAULT_GOAL_STALL_DAYS = 3.0
+DEFAULT_MISSED_PULSE_WINDOW_HOURS = 72.0
 BUDGET_CONSERVE_THRESHOLD = 0.80
 BUDGET_CAP_THRESHOLD = 1.00
 
@@ -71,8 +73,12 @@ def _is_resolved_prediction_error_note(note: str) -> bool:
     return any(norm.startswith(prefix) for prefix in _RESOLVED_PRED_ERROR_PREFIXES)
 
 
-def parse_utc_timestamp(raw: Any) -> Optional[datetime]:
-    """Deterministically parses an ISO-8601 string or UNIX timestamp into UTC datetime."""
+def parse_utc_timestamp(raw: Any, *, naive_local: bool = False) -> Optional[datetime]:
+    """Deterministically parses an ISO-8601 string or UNIX timestamp into UTC datetime.
+
+    Naive ISO strings are assumed UTC by default. Pass ``naive_local=True`` for legacy
+    writers (e.g. pre-UTC ``trajectory.json``) that stored naive *local* wall-clock time.
+    """
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
@@ -92,13 +98,18 @@ def parse_utc_timestamp(raw: Any) -> Optional[datetime]:
         try:
             dt = datetime.fromisoformat(s)
             if dt.tzinfo is None:
+                if naive_local:
+                    return dt.astimezone(timezone.utc)  # naive -> interpreted in host local tz
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             # Handle SQLite "YYYY-MM-DD HH:MM:SS" strings cleanly
             for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
                 try:
-                    return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+                    naive = datetime.strptime(s, fmt)
+                    if naive_local:
+                        return naive.astimezone(timezone.utc)
+                    return naive.replace(tzinfo=timezone.utc)
                 except ValueError:
                     continue
     return None
@@ -466,6 +477,165 @@ def compute_decay_delta_dimension(
     return dim, last_block
 
 
+def _parse_pulse_timestamp(raw: Any, ref_now: datetime) -> Optional[datetime]:
+    """Parses a pulses.db timestamp string and aligns tz-awareness with `ref_now`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt: Optional[datetime] = None
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                dt = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if ref_now.tzinfo is not None:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=ref_now.tzinfo)
+        return dt.astimezone(ref_now.tzinfo)
+    if dt.tzinfo is not None:
+        return dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def collect_pulse_momentum_snapshot(
+    pulses_db_path: Optional[str],
+    now_dt: Optional[datetime] = None,
+    missed_window_hours: float = DEFAULT_MISSED_PULSE_WINDOW_HOURS,
+) -> Dict[str, Any]:
+    """Deterministically reads pending goal-linked pulses and recent missed pulses from `pulses.db`.
+
+    Fail-soft and legacy-safe: returns an empty snapshot if `pulses_db_path` is missing or
+    unreadable, and tolerates legacy `pulses` tables lacking `goal_id`, `task_id`, or
+    `missed_acknowledged` columns via `PRAGMA table_info(pulses)`.
+    """
+    snapshot: Dict[str, Any] = {
+        "has_db": False,
+        "pending_goal_ids": [],
+        "total_pending_pulses": 0,
+        "next_pulse_by_goal": {},
+        "missed_goal_pulses": 0,
+        "missed_pulse_titles": [],
+    }
+    if not pulses_db_path or not os.path.isfile(pulses_db_path):
+        return snapshot
+
+    ref_now = now_dt if isinstance(now_dt, datetime) else datetime.now()
+    try:
+        window_h = float(
+            DEFAULT_MISSED_PULSE_WINDOW_HOURS
+            if missed_window_hours is None
+            else missed_window_hours
+        )
+    except (TypeError, ValueError):
+        window_h = DEFAULT_MISSED_PULSE_WINDOW_HOURS
+    if not math.isfinite(window_h) or window_h <= 0:
+        window_h = DEFAULT_MISSED_PULSE_WINDOW_HOURS
+    missed_cutoff = ref_now - timedelta(hours=window_h)
+
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f"file:{os.path.abspath(pulses_db_path)}?mode=ro",
+            uri=True,
+            timeout=2.0,
+        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(pulses)").fetchall()}
+        if not cols:
+            return snapshot
+        snapshot["has_db"] = True
+        if "scheduled_time" not in cols or "status" not in cols:
+            return snapshot
+
+        title_expr = "COALESCE(title, '')" if "title" in cols else "''"
+        rec_expr = "COALESCE(recurrence, 'none')" if "recurrence" in cols else "'none'"
+        goal_expr = "COALESCE(goal_id, '')" if "goal_id" in cols else "''"
+        id_expr = "id" if "id" in cols else "0"
+        ack_clause = (
+            "AND COALESCE(missed_acknowledged, 0) = 0"
+            if "missed_acknowledged" in cols
+            else ""
+        )
+
+        next_dt_by_goal: Dict[str, datetime] = {}
+        total_pending = 0
+        pending_rows = conn.execute(
+            f"SELECT {title_expr}, scheduled_time, {rec_expr}, {goal_expr} "
+            f"FROM pulses WHERE status='pending'"
+        ).fetchall()
+        for _title, sched_str, recurrence, goal_id in pending_rows:
+            sched = _parse_pulse_timestamp(sched_str, ref_now)
+            if sched is None:
+                continue
+            delta = (ref_now - sched).total_seconds()
+            rec = str(recurrence or "none").strip().lower()
+            if rec == "none" and delta > 900:
+                continue
+            if rec != "none" and delta > 900:
+                step_days = 7 if rec == "weekly" else (30 if rec == "monthly" else 1)
+                steps = max(1, int((ref_now - sched).total_seconds() // (step_days * 86400)) + 1)
+                sched += timedelta(days=step_days * steps)
+                while sched <= ref_now:
+                    sched += timedelta(days=step_days)
+            total_pending += 1
+            g_id = str(goal_id or "").strip()
+            if g_id:
+                prev_dt = next_dt_by_goal.get(g_id)
+                if prev_dt is None or sched < prev_dt:
+                    next_dt_by_goal[g_id] = sched
+
+        missed_items: List[Tuple[datetime, int, str]] = []
+        missed_rows = conn.execute(
+            f"SELECT {id_expr}, {title_expr}, scheduled_time, {goal_expr} "
+            f"FROM pulses WHERE status='missed' {ack_clause}"
+        ).fetchall()
+        for pid, title, sched_str, _goal_id in missed_rows:
+            sched = _parse_pulse_timestamp(sched_str, ref_now)
+            if sched is None:
+                continue
+            if sched >= missed_cutoff:
+                try:
+                    pid_int = int(pid or 0)
+                except (TypeError, ValueError):
+                    pid_int = 0
+                clean_title = " ".join(str(title or "Missed pulse").split())[:60] or "Missed pulse"
+                missed_items.append((sched, pid_int, clean_title))
+
+        missed_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        snapshot["pending_goal_ids"] = sorted(next_dt_by_goal.keys())
+        snapshot["total_pending_pulses"] = total_pending
+        snapshot["next_pulse_by_goal"] = {
+            gid: dt.isoformat() for gid, dt in sorted(next_dt_by_goal.items())
+        }
+        snapshot["missed_goal_pulses"] = len(missed_items)
+        snapshot["missed_pulse_titles"] = [item[2] for item in missed_items[:3]]
+        return snapshot
+    except Exception:
+        return {
+            "has_db": False,
+            "pending_goal_ids": [],
+            "total_pending_pulses": 0,
+            "next_pulse_by_goal": {},
+            "missed_goal_pulses": 0,
+            "missed_pulse_titles": [],
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def compute_stagnation_dimension(
     *,
     duplicate_command_count: int = 0,
@@ -474,20 +644,69 @@ def compute_stagnation_dimension(
     stale_stm_hours: float = DEFAULT_STALE_STM_HOURS,
     stalled_inquiries: int = 0,
     now_utc: Optional[datetime] = None,
+    pulse_momentum: Optional[Mapping[str, Any]] = None,
+    stall_days_default: float = DEFAULT_GOAL_STALL_DAYS,
 ) -> Dict[str, Any]:
-    """Dimension 4: Cognitive stagnation / loop pressure."""
+    """Dimension 4: Cognitive stagnation / loop pressure & trajectory momentum drift."""
     now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
     stale_hours = max(1.0, float(stale_stm_hours or DEFAULT_STALE_STM_HOURS))
+    try:
+        default_stall = float(
+            DEFAULT_GOAL_STALL_DAYS
+            if stall_days_default is None
+            else stall_days_default
+        )
+    except (TypeError, ValueError):
+        default_stall = DEFAULT_GOAL_STALL_DAYS
+    if not math.isfinite(default_stall) or default_stall <= 0:
+        default_stall = DEFAULT_GOAL_STALL_DAYS
+
     dup_cmds = max(0, int(duplicate_command_count or 0))
     deferred_tasks = 0
     orphaned_goals = 0
     stale_stm = 0
+    unpowered_goals = 0
+    stalled_goals = 0
+    missed_goal_pulses = 0
     culprits: List[str] = []
+    momentum_culprits: List[str] = []
 
     if dup_cmds > 0:
         culprits.append(f"dup_cmds:{dup_cmds} repeated tool signature(s)")
 
+    pending_goal_ids: Optional[set[str]] = None
+    if isinstance(pulse_momentum, Mapping):
+        pending_goal_ids = {
+            str(x).strip()
+            for x in (pulse_momentum.get("pending_goal_ids") or [])
+            if str(x or "").strip()
+        }
+        try:
+            missed_goal_pulses = max(
+                0, int(pulse_momentum.get("missed_goal_pulses", 0) or 0)
+            )
+        except (TypeError, ValueError):
+            missed_goal_pulses = 0
+
     if isinstance(trajectory_data, Mapping):
+        aspirations = trajectory_data.get("aspirations") or {}
+        inactive_goal_ids: set[str] = set()
+        if isinstance(aspirations, Mapping):
+            for tier in ("short_term", "medium_term", "long_term"):
+                for g in aspirations.get(tier) or []:
+                    if not isinstance(g, Mapping):
+                        continue
+                    g_status = str(g.get("status", "active") or "active").strip().lower()
+                    if g_status in ("completed", "waiting", "parked"):
+                        gid_inact = str(g.get("id", "")).strip()
+                        if gid_inact:
+                            inactive_goal_ids.add(gid_inact)
+
         tasks = trajectory_data.get("tasks") or []
         active_tasks_by_goal: Dict[str, int] = {}
         for t in tasks:
@@ -496,7 +715,9 @@ def compute_stagnation_dimension(
             status = str(t.get("status", "pending") or "pending").strip().lower()
             if status == "completed":
                 continue
-            gid = str(t.get("aspiration_id") or t.get("goal_id") or "")
+            gid = str(t.get("aspiration_id") or t.get("goal_id") or "").strip()
+            if gid and gid in inactive_goal_ids:
+                continue
             if gid:
                 active_tasks_by_goal[gid] = active_tasks_by_goal.get(gid, 0) + 1
             raw_def = t.get("deferral_count", 0)
@@ -510,7 +731,6 @@ def compute_stagnation_dimension(
                 desc = str(t.get("description", "") or "").strip()[:55]
                 culprits.append(f"deferred:{tid} (x{def_cnt}: {desc})")
 
-        aspirations = trajectory_data.get("aspirations") or {}
         if isinstance(aspirations, Mapping):
             for tier in ("short_term", "medium_term", "long_term"):
                 tier_goals = aspirations.get(tier) or []
@@ -518,13 +738,49 @@ def compute_stagnation_dimension(
                     if not isinstance(g, Mapping):
                         continue
                     g_status = str(g.get("status", "active") or "active").strip().lower()
-                    if g_status == "completed":
+                    if g_status in ("completed", "waiting", "parked"):
                         continue
-                    gid = str(g.get("id", ""))
+                    gid = str(g.get("id", "")).strip()
                     if gid and active_tasks_by_goal.get(gid, 0) == 0:
                         orphaned_goals += 1
                         desc = str(g.get("description", "") or "").strip()[:55]
                         culprits.append(f"orphaned_goal:{gid} ({desc})")
+
+                    if tier == "short_term" and g_status == "active":
+                        if pending_goal_ids is not None and gid and gid not in pending_goal_ids:
+                            unpowered_goals += 1
+                            momentum_culprits.append(f"unpowered_goal:{gid}")
+
+                        raw_prog_ts = g.get("last_progress_at")
+                        if not raw_prog_ts:
+                            raw_prog_ts = g.get("updated_at")
+                        prog_dt = (
+                            parse_utc_timestamp(raw_prog_ts, naive_local=True)
+                            if raw_prog_ts
+                            else None
+                        )
+                        if prog_dt is not None:
+                            raw_g_stall = g.get("stall_days")
+                            try:
+                                g_stall_days = (
+                                    float(raw_g_stall)
+                                    if (
+                                        raw_g_stall is not None
+                                        and not isinstance(raw_g_stall, bool)
+                                        and float(raw_g_stall) > 0
+                                    )
+                                    else default_stall
+                                )
+                            except (TypeError, ValueError):
+                                g_stall_days = default_stall
+                            if not math.isfinite(g_stall_days) or g_stall_days <= 0:
+                                g_stall_days = default_stall
+                            age_days = (now - prog_dt).total_seconds() / 86400.0
+                            if age_days > g_stall_days:
+                                stalled_goals += 1
+                                momentum_culprits.append(
+                                    f"stalled_goal:{gid or 'goal'} ({max(1, int(age_days))}d)"
+                                )
 
     if isinstance(short_term_memories, Sequence):
         for item in short_term_memories:
@@ -549,12 +805,20 @@ def compute_stagnation_dimension(
     if stalled_inq > 0:
         culprits.append(f"stalled_inquiries:{stalled_inq} untouched inquiry/inquiries")
 
+    if missed_goal_pulses > 0:
+        momentum_culprits.append(f"missed_pulses:{missed_goal_pulses}")
+
+    culprits.extend(momentum_culprits)
+
     raw_score = (
         (0.25 * dup_cmds)
         + (0.15 * deferred_tasks)
         + (0.10 * orphaned_goals)
         + (0.12 * stale_stm)
         + (0.08 * stalled_inq)
+        + (0.10 * min(unpowered_goals, 3))
+        + (0.12 * min(stalled_goals, 3))
+        + (0.14 * min(missed_goal_pulses, 3))
     )
     score = round(min(1.0, max(0.0, raw_score)), 4)
 
@@ -575,8 +839,11 @@ def compute_stagnation_dimension(
         "stale_stm": stale_stm,
         "stalled_inquiries": stalled_inq,
         "dup_cmds": dup_cmds,
+        "unpowered_goals": unpowered_goals,
+        "stalled_goals": stalled_goals,
+        "missed_goal_pulses": missed_goal_pulses,
         "stale_stm_hours": stale_hours,
-        "culprits": culprits[:6],
+        "culprits": culprits[:8],
     }
 
 
@@ -674,6 +941,10 @@ def compute_relational_cadence(
 ) -> Dict[str, Any]:
     """Purely neutral descriptive relational cadence (ZERO badness score)."""
     now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
     dt = parse_utc_timestamp(last_relational_turn_utc)
     hours_since: Optional[float] = None
     iso_clean: Optional[str] = None
@@ -730,6 +1001,29 @@ def collect_anomalies(dimensions: Mapping[str, Any]) -> List[str]:
     return anomalies
 
 
+WAKE_EPISTEMIC_TENSION_MIN = 0.30
+
+
+def collect_wake_anomalies(dimensions: Mapping[str, Any]) -> List[str]:
+    """Exception-only subset of `collect_anomalies` used for the Turn 0 wake line.
+
+    Routine informational states (`mention_only_channels` -> `blind_spots`, low epistemic
+    tension < 0.30) are not surfaced at wake; they remain in `Trajectory_get_bearings`.
+    """
+    wake: List[str] = []
+    for name in collect_anomalies(dimensions):
+        if name == "instrument_health":
+            ih = dimensions.get("instrument_health") or {}
+            if str(ih.get("status", "nominal")) != "degraded":
+                continue
+        elif name == "epistemic_tension":
+            et = dimensions.get("epistemic_tension") or {}
+            if float(et.get("score", 0.0) or 0.0) < WAKE_EPISTEMIC_TENSION_MIN:
+                continue
+        wake.append(name)
+    return wake
+
+
 def _extract_wing_rooms(top_drawers: Sequence[Any]) -> str:
     """Extracts concise unique wing/room labels for wake line (no long drawer IDs)."""
     seen: List[str] = []
@@ -768,7 +1062,7 @@ def render_anomaly_wake_summary(
     if not isinstance(dims, Mapping):
         return ""
 
-    anomalous = collect_anomalies(dims)
+    anomalous = collect_wake_anomalies(dims)
     if not anomalous:
         return ""
 
@@ -850,13 +1144,20 @@ def render_anomaly_wake_summary(
         parts = []
         if int(sp.get("dup_cmds", 0) or 0):
             parts.append(f"{sp['dup_cmds']} loop")
+        if int(sp.get("missed_goal_pulses", 0) or 0):
+            n_m = int(sp["missed_goal_pulses"])
+            parts.append(f"{n_m} missed pulse" + ("s" if n_m != 1 else ""))
+        if int(sp.get("stalled_goals", 0) or 0):
+            parts.append(f"{int(sp['stalled_goals'])} stalled")
+        if int(sp.get("unpowered_goals", 0) or 0):
+            parts.append(f"{int(sp['unpowered_goals'])} unpowered")
         if int(sp.get("deferred_tasks", 0) or 0):
             parts.append(f"{sp['deferred_tasks']} deferred")
         if int(sp.get("orphaned_goals", 0) or 0):
             parts.append(f"{sp['orphaned_goals']} orphan")
         if int(sp.get("stale_stm", 0) or 0):
             parts.append(f"{sp['stale_stm']} stale STM")
-        detail = f" ({', '.join(parts[:2])})" if (parts and not compact) else ""
+        detail = f" ({', '.join(parts[:3])})" if (parts and not compact) else ""
         segments.append(f"Stagnation {sc:.2f}{detail}")
 
     if not segments:
@@ -931,16 +1232,22 @@ def format_bearings_interoception_block(signals: Mapping[str, Any]) -> str:
 
     # 4. Stagnation / Loop Pressure
     sp_score = float(sp.get("score", 0.0) or 0.0)
+    sp_unpowered = int(sp.get("unpowered_goals", 0) or 0)
+    sp_stalled = int(sp.get("stalled_goals", 0) or 0)
+    sp_missed = int(sp.get("missed_goal_pulses", 0) or 0)
     lines.append(
         f"4. Stagnation Pressure: {sp_score:.2f} ({sp.get('band', 'nominal')}) | "
         f"deferred_tasks={int(sp.get('deferred_tasks', 0) or 0)}, "
         f"orphaned_goals={int(sp.get('orphaned_goals', 0) or 0)}, "
+        f"unpowered={sp_unpowered}, "
+        f"stalled={sp_stalled}, "
+        f"missed_pulses={sp_missed}, "
         f"stale_stm={int(sp.get('stale_stm', 0) or 0)}, "
         f"dup_cmds={int(sp.get('dup_cmds', 0) or 0)}"
     )
     sp_culprits = sp.get("culprits") or []
     if sp_culprits:
-        lines.append(f"   Stagnation culprits: {'; '.join(str(c) for c in sp_culprits[:4])}")
+        lines.append(f"   Stagnation culprits: {'; '.join(str(c) for c in sp_culprits[:6])}")
 
     # 5. Instrument & Channel Health
     ih_status = str(ih.get("status", "nominal"))

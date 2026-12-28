@@ -7,10 +7,10 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@wppconnect/wa-js": "^4.7.2",
+    "@wppconnect/wa-js": "^4.8.6",
     "express": "^5.3.0",
     "multer": "^2.5.0",
-    "puppeteer": "^25.16.0",
+    "puppeteer": "^26.1.0",
     "qrcode-terminal": "^0.12.0"
   }
 }

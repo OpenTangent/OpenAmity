@@ -310,7 +310,7 @@ def test_pre_turn_interlocutor_surfacing_non_leakage_and_kv_invariance(isolated_
     assert any(normalize_perspective_key(x) == "alice smith" for x in expanded)
     assert not any(normalize_perspective_key(x) == "bob" for x in expanded)
 
-    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime.now(timezone.utc)
     # Seed 2 predictions for Alice (different confidences) and 1 for Bob
     p_alice_hi = ledger.register_prediction(
         perspective="Alice",
@@ -569,7 +569,7 @@ def test_closed_loop_mirror_morpho_telemetry_shadow_audit_and_governance(isolate
     em = EngramManager(auto_reap=False)
     ts = TelemetryStore(agent_id)
 
-    # Verify Tier 0 discovery (49 built-in Engrams, empathic_active_inference forkable)
+    # Verify Tier 0 discovery (48 built-in Engrams, empathic_active_inference forkable)
     t0 = em.discover_tier(EngramTier.SYSTEM)
     assert "empathic_active_inference" in t0
     assert len(t0) == 49

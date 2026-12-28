@@ -30,17 +30,17 @@ if [ -n "$FLATPAK_ID" ]; then
         fi
     fi
 
-    # Redirect Camoufox's fpgen model data to writable XDG cache (read-only /app in Flatpak)
-    export CAMOUFOX_FPGEN_DATA="${CAMOUFOX_FPGEN_DATA:-$XDG_CACHE_HOME/camoufox/fpgen_data}"
-    mkdir -p "$CAMOUFOX_FPGEN_DATA"
+    # Redirect Camoucat's fpgen model data to writable XDG cache (read-only /app in Flatpak)
+    export CAMOUCAT_FPGEN_DATA="${CAMOUCAT_FPGEN_DATA:-${CAMOUFOX_FPGEN_DATA:-$XDG_CACHE_HOME/camoucat/fpgen_data}}"
+    mkdir -p "$CAMOUCAT_FPGEN_DATA"
 
-    # Set Camoufox binary path if bundled
-    if [ -f "/app/share/camoufox/camoufox-bin" ]; then
-        export CAMOUFOX_BINARY_PATH="/app/share/camoufox/camoufox-bin"
-    elif [ -f "/app/share/camoufox/camoufox" ]; then
-        export CAMOUFOX_BINARY_PATH="/app/share/camoufox/camoufox"
-    elif [ -f "/app/share/camoufox/firefox" ]; then
-        export CAMOUFOX_BINARY_PATH="/app/share/camoufox/firefox"
+    # Set Camoucat binary path if bundled
+    if [ -f "/app/share/camoucat/camoucat-bin" ]; then
+        export CAMOUCAT_BINARY_PATH="/app/share/camoucat/camoucat-bin"
+    elif [ -f "/app/share/camoucat/camoucat" ]; then
+        export CAMOUCAT_BINARY_PATH="/app/share/camoucat/camoucat"
+    elif [ -f "/app/share/camoucat/firefox" ]; then
+        export CAMOUCAT_BINARY_PATH="/app/share/camoucat/firefox"
     fi
 else
     # Ensure we are in the project directory for local execution

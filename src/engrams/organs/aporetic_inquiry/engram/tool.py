@@ -270,6 +270,17 @@ class InquiryTool(Tool):
             if not auto_prov and facade.is_sleep_cycle():
                 auto_prov = {"origin": "sleep_beat_3", "peer_uid": None, "message_ref": None}
 
+        # WS4-05: Runtime-verified peer/external provenance is authoritative and cannot be laundered to 'self'.
+        auto_origin = str(auto_prov.get("origin") or "").strip().lower()
+        is_verified_external = bool(auto_prov.get("peer_uid")) or auto_origin not in ("", "self")
+        if is_verified_external:
+            merged = dict(auto_prov)
+            if isinstance(explicit_prov, Mapping):
+                for k, v in explicit_prov.items():
+                    if k not in ("origin", "peer_uid", "message_ref") and v is not None and v != "":
+                        merged.setdefault(k, v)
+            return merged
+
         if isinstance(explicit_prov, Mapping):
             merged = dict(auto_prov)
             for k, v in explicit_prov.items():

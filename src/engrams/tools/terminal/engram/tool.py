@@ -1,5 +1,6 @@
 import subprocess
 import os
+import signal
 import logging
 import threading
 import time
@@ -7,6 +8,51 @@ import tempfile
 from typing import List, Dict, Any
 from core.cerebrum import Tool
 from core.file_ops import format_file_size, read_text_file
+
+
+def _signal_process_group(process, sig) -> bool:
+    """Send ``sig`` to the whole process group led by ``process``.
+
+    Processes are launched with ``start_new_session=True`` so ``pgid == pid``.
+    Falls back to signalling only the top-level PID when the group cannot be
+    signalled (e.g. ``PermissionError`` for root-owned ``sudo`` children).
+    Returns True if a signal was delivered.
+    """
+    pid = getattr(process, "pid", None)
+    if not pid:
+        return False
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        # Leader already reaped; the group id is still the original pid.
+        pgid = pid
+    except OSError:
+        pgid = pid
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        try:
+            process.send_signal(sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+    except OSError:
+        return False
+
+
+def _terminate_process_group(process, grace: float = 2.0) -> None:
+    """SIGTERM the process group, wait ``grace`` seconds, then SIGKILL it."""
+    _signal_process_group(process, signal.SIGTERM)
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        if process.poll() is not None:
+            break
+        time.sleep(0.05)
+    # Always SIGKILL the group: the leader may have exited while children linger.
+    _signal_process_group(process, signal.SIGKILL)
 
 
 class TerminalSkill(Tool):
@@ -207,7 +253,10 @@ class TerminalSkill(Tool):
             if not env_sudo_pass or env_sudo_pass == "your_password_here":
                 raise ValueError(
                     "SUDO_PASSWORD is not configured in the environment. Please add it to the .env file.")
-            return ["sudo", "-S", "bash", "-c", command_str], f"{env_sudo_pass}\n", cwd_path
+            # -k: always ignore the cached sudo timestamp so sudo consumes the
+            # password prompt from stdin itself instead of passing the password
+            # through to the child command's stdin.
+            return ["sudo", "-k", "-S", "bash", "-c", command_str], f"{env_sudo_pass}\n", cwd_path
         else:
             return ["bash", "-c", command_str], None, cwd_path
 
@@ -217,16 +266,28 @@ class TerminalSkill(Tool):
         try:
             full_command, stdin_input, cwd_path = self._get_command_args(
                 command_str, as_sudo)
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 full_command,
-                input=stdin_input,
+                stdin=subprocess.PIPE if stdin_input else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                capture_output=True,
-                check=False,
                 cwd=cwd_path,
-                timeout=30
+                start_new_session=True
             )
-            return self._format_output(result.stdout, result.stderr)
+            try:
+                stdout, stderr = proc.communicate(input=stdin_input, timeout=30)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc)
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                raise
+            except BaseException:
+                _terminate_process_group(proc, grace=0.2)
+                raise
+            return self._format_output(stdout, stderr)
         except subprocess.TimeoutExpired:
             return "Error: Command execution timed out after 30 seconds. For long-running tasks, use Terminal_run_async."
         except Exception as e:
@@ -249,7 +310,8 @@ class TerminalSkill(Tool):
                 stdout=out_file,
                 stderr=err_file,
                 cwd=cwd_path,
-                text=True
+                text=True,
+                start_new_session=True
             )
 
             if stdin_input:
@@ -356,13 +418,7 @@ class TerminalSkill(Tool):
             return f"Task {task_id} has already completed."
 
         try:
-            task["process"].terminate()
-            for _ in range(10):
-                if task["process"].poll() is not None:
-                    break
-                time.sleep(0.1)
-            if task["process"].poll() is None:
-                task["process"].kill()
+            _terminate_process_group(task["process"], grace=1.0)
 
             with self.lock:
                 call_id = task.get("call_id")
@@ -453,16 +509,31 @@ class TerminalSkill(Tool):
         logging.info("TerminalSkill: Shutting down background tasks...")
         finished_call_ids = []
         with self.lock:
+            running = []
             for task_id, task in self.tasks.items():
                 if not task["completed"]:
                     if task.get("call_id"):
                         finished_call_ids.append(task["call_id"])
+                    running.append((task_id, task))
                     try:
-                        task["process"].terminate()
-                        task["process"].kill()
+                        _signal_process_group(task["process"], signal.SIGTERM)
                     except Exception as e:
                         logging.error(
-                            f"Error killing task {task_id} on shutdown: {e}")
+                            f"Error terminating task {task_id} on shutdown: {e}")
+
+            if running:
+                deadline = time.time() + 1.0
+                while time.time() < deadline and any(
+                        t["process"].poll() is None for _, t in running):
+                    time.sleep(0.05)
+            for task_id, task in running:
+                try:
+                    _signal_process_group(task["process"], signal.SIGKILL)
+                except Exception as e:
+                    logging.error(
+                        f"Error killing task {task_id} on shutdown: {e}")
+
+            for task_id, task in self.tasks.items():
 
                 try:
                     task["out_file"].close()

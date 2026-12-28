@@ -723,7 +723,7 @@ def test_whatsapp_message_missing_timestamp_always_included(mock_whatsapp_tool):
     with patch("requests.get", side_effect=fake_get):
         res = tool.execute("unread")
         assert isinstance(res, str)
-        assert "[TIMESTAMP: " in res
+        assert "[TIMESTAMP: Unknown]" in res
         assert "Charlie (+444555666): Message without timestamp field (MsgID: msg_no_ts)" in res
 
 
@@ -755,12 +755,10 @@ def test_whatsapp_format_timestamp_varieties():
     res_dt = WhatsAppSkill._format_timestamp(now_dt)
     assert len(res_dt) == 19
 
-    # 6. Fallback cases (None, empty, negative, invalid text, overflow)
-    for invalid in [None, "", "   ", -100, "invalid-timestamp", 1e30]:
+    # 6. Fallback cases (None, 0, empty, negative, invalid text, overflow) must NOT fabricate now()
+    for invalid in [None, 0, "", "   ", -100, "invalid-timestamp", 1e30]:
         res_fb = WhatsAppSkill._format_timestamp(invalid)
-        assert isinstance(res_fb, str)
-        assert len(res_fb) == 19
-        assert res_fb[4] == "-" and res_fb[7] == "-" and res_fb[10] == " " and res_fb[13] == ":"
+        assert res_fb == "Unknown"
 
 
 def test_whatsapp_unread_poll_creation_message(mock_whatsapp_tool):
@@ -897,6 +895,7 @@ def test_whatsapp_vote_poll_by_option_id_and_text(mock_whatsapp_tool):
             mock_post.assert_called_once_with(
                 "http://127.0.0.1:3000/vote_poll",
                 json={"msgId": "poll_msg_123", "options": ["1"]},
+                headers={},
                 timeout=15,
             )
 
@@ -907,6 +906,7 @@ def test_whatsapp_vote_poll_by_option_id_and_text(mock_whatsapp_tool):
             mock_post.assert_called_once_with(
                 "http://127.0.0.1:3000/vote_poll",
                 json={"msgId": "poll_msg_123", "options": ["Elder Scrolls VI: Sentinel"]},
+                headers={},
                 timeout=15,
             )
 
@@ -917,6 +917,7 @@ def test_whatsapp_vote_poll_by_option_id_and_text(mock_whatsapp_tool):
             mock_post.assert_called_once_with(
                 "http://127.0.0.1:3000/vote_poll",
                 json={"msgId": "poll_msg_123", "options": ["0", "1"]},
+                headers={},
                 timeout=15,
             )
 
@@ -941,6 +942,7 @@ def test_whatsapp_vote_poll_retract_vote(mock_whatsapp_tool):
             mock_post.assert_called_once_with(
                 "http://127.0.0.1:3000/vote_poll",
                 json={"msgId": "poll_msg_123", "options": []},
+                headers={},
                 timeout=15,
             )
 
@@ -987,6 +989,7 @@ def test_get_visible_unread_count_success_and_zero(mock_whatsapp_tool):
                 "stanzaIds": ["M1"],
                 "hasUntracked": False,
             },
+            headers={},
             timeout=10,
         )
 
@@ -1494,3 +1497,78 @@ def test_whatsapp_format_message_line_defensively_strips_leaked_base64(mock_what
         assert f"[Image (Path: {img_file})] {cap} (MsgID: msg_normal_{idx})" in line
 
 
+
+def test_whatsapp_surfaces_message_reactions_in_unread_and_recent_chat(mock_whatsapp_tool):
+    tool, _ = mock_whatsapp_tool
+
+    # Single & multi-sender reactions formatted cleanly before (MsgID: ...)
+    line = tool._format_message_line(
+        {
+            "id": "msg_rx_1",
+            "chatId": "120363000000000001@g.us",
+            "chatName": "Project Team",
+            "senderName": "Sam",
+            "senderNumber": "27820000103",
+            "timestamp": 1776158101,
+            "type": "chat",
+            "content": "Thinking things through..",
+            "reactions": [
+                {"emoji": "👍", "count": 2, "senders": ["Alice", "Bob"], "hasReactionByMe": False},
+                {"emoji": "🎯", "count": 1, "senders": ["You"], "hasReactionByMe": True},
+                {"emoji": "", "count": 0, "senders": []},
+            ],
+        }
+    )
+    assert "Thinking things through.. [Reactions: 👍 (Alice, Bob), 🎯 (You)] (MsgID: msg_rx_1)" in line
+
+    # Messages without reactions keep exact legacy format without a [Reactions:] tag
+    plain_line = tool._format_message_line(
+        {
+            "id": "msg_rx_2",
+            "chatId": "123@c.us",
+            "chatName": "Alice",
+            "senderName": "Alice",
+            "senderNumber": "123",
+            "timestamp": 1776158102,
+            "type": "chat",
+            "content": "Plain message",
+            "reactions": [],
+        }
+    )
+    assert "[Reactions:" not in plain_line
+    assert "Plain message (MsgID: msg_rx_2)" in plain_line
+
+    # Count-only fallback when sender names are omitted
+    count_only = tool._format_reactions_suffix([{"emoji": "🔥", "count": 3, "senders": []}])
+    assert count_only == " [Reactions: 🔥 x3]"
+
+
+def test_whatsapp_resolves_unambiguous_address_book_target_and_skips_oa_uids(mock_whatsapp_tool, tmp_path):
+    tool, mock_orch = mock_whatsapp_tool
+    from core.address_book import AddressBookManager
+
+    ab_file = tmp_path / "address_book.json"
+    mgr = AddressBookManager(filepath=str(ab_file))
+    mgr.add_contact("+27820000101", "Jordan Taylor", "Owner")
+    mgr.add_contact("+OA-1234-5678", "Nova", "Agent")
+    mgr.add_contact("+27820000001", "Chris Alpha", "Friend")
+    mgr.add_contact("+27820000002", "Chris Beta", "Friend")
+
+    with patch("core.address_book.AddressBookManager", return_value=mgr):
+        # Unambiguous partial name resolves to phone
+        assert tool._resolve_target_from_address_book("Jordan") == "+27820000101"
+        # +OA chatroom UID is never mistaken for a WhatsApp target
+        assert tool._resolve_target_from_address_book("Nova") == "Nova"
+        # Ambiguous partial match is left untouched for bridge recency tie-breaking
+        assert tool._resolve_target_from_address_book("Chris") == "Chris"
+        # Explicit JIDs and phone numbers are never rewritten
+        assert tool._resolve_target_from_address_book("100000000000102@lid") == "100000000000102@lid"
+        assert tool._resolve_target_from_address_book("+27820000102") == "+27820000102"
+
+
+def test_whatsapp_format_bridge_error_surfaces_details(mock_whatsapp_tool):
+    tool, _ = mock_whatsapp_tool
+    assert tool._format_bridge_error({"error": "Recent extraction failed", "details": "Chat not found for 123@c.us"}) == (
+        "Error: Recent extraction failed (Chat not found for 123@c.us)"
+    )
+    assert tool._format_bridge_error({"error": "Target not found"}) == "Error: Target not found"

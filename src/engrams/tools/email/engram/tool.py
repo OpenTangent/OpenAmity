@@ -15,6 +15,7 @@ from email.header import decode_header
 from email import policy
 from typing import List, Dict, Any, Optional, Tuple
 
+from config import paths as app_paths
 from core.cerebrum import Tool
 from core.email_auth import OAuth2TokenManager, build_xoauth2_string
 from core.email_archive import EmailArchive, decode_mime_header, html_to_plain_text
@@ -76,8 +77,127 @@ def _parse_imap_fetch_data(msg_data: Any) -> Tuple[Optional[bytes], bool]:
     return raw_bytes, is_seen
 
 
-def _resolve_attachment_path(raw_path: str, agent_name: str = "Agent") -> Optional[str]:
-    """Resolves an attachment path or filename across standard agent locations."""
+_IMAP_DATE_RE = re.compile(
+    r"^(0?[1-9]|[12][0-9]|3[01])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-[0-9]{4}$"
+)
+_IMAP_UID_RE = re.compile(r"^[0-9]+$")
+
+
+def _quote_imap_string(value: Any) -> str:
+    """Return ``value`` as a safe IMAP quoted string (including the quotes).
+
+    Rejects CR/LF/NUL (which could break out of the quoted argument and inject
+    raw IMAP protocol tokens) and escapes ``\\`` and ``"``.
+    """
+    text = "" if value is None else str(value)
+    if "\r" in text or "\n" in text or "\x00" in text:
+        raise ValueError("IMAP string must not contain CR, LF or NUL characters")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _validate_imap_search_date(value: Any) -> str:
+    """Validate a strict IMAP ``DD-Mon-YYYY`` search date and return it."""
+    text = str(value).strip()
+    if not _IMAP_DATE_RE.match(text):
+        raise ValueError("since_date must use the format DD-Mon-YYYY (e.g. 01-Jan-2025)")
+    return text
+
+
+def _validate_imap_uid(value: Any) -> str:
+    """Validate that ``value`` is a single numeric IMAP UID (no ranges / wildcards)."""
+    text = str(value).strip()
+    if not _IMAP_UID_RE.match(text):
+        raise ValueError(f"'{text}' is not a valid numeric IMAP UID")
+    return text
+
+
+# Path components that must never be sent out or written over.
+_SENSITIVE_PATH_NAMES = frozenset({
+    ".env", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".netrc", ".git-credentials",
+    ".docker", ".password-store", "api_keys.json", "credentials",
+    "credentials.json", "token.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "authorized_keys", "known_hosts", "browser_data", "cookies.sqlite",
+})
+
+
+def _safe_agent_dirname(agent_name: Any) -> str:
+    name = os.path.basename(str(agent_name or "Agent").replace("\\", "/").strip())
+    if name in ("", ".", "..") or "\x00" in name:
+        return "Agent"
+    return name
+
+
+def _is_sensitive_relpath(rel_path: str) -> bool:
+    for part in rel_path.replace("\\", "/").split("/"):
+        low = part.lower()
+        if not low or low == ".":
+            continue
+        if low in _SENSITIVE_PATH_NAMES or low.startswith(".env"):
+            return True
+    return False
+
+
+def _realpath_within(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _approved_attachment_roots(agent_name: str = "Agent", agent_id: Optional[str] = None) -> List[str]:
+    """Real paths of directories from which files may be attached to outbound email."""
+    name = _safe_agent_dirname(agent_name)
+    roots = [
+        os.path.expanduser(f"~/Documents/{name}"),
+        os.path.expanduser(f"~/Pictures/{name}"),
+        os.path.expanduser(f"~/Downloads/{name}"),
+    ]
+    if agent_id:
+        try:
+            roots.extend([
+                app_paths.get_browser_screenshot_dir(agent_id),
+                app_paths.get_generated_media_dir(agent_id),
+                app_paths.get_audio_cache_dir(agent_id),
+            ])
+        except Exception:
+            pass
+    try:
+        import tempfile
+        roots.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    return [os.path.realpath(r) for r in roots]
+
+
+def _confine_to_roots(candidate: str, roots: List[str]) -> Optional[str]:
+    """Return the canonical path of ``candidate`` if it is a regular, non-symlink,
+    non-sensitive file inside one of ``roots``; otherwise None."""
+    try:
+        if os.path.islink(candidate):
+            return None
+        real = os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return None
+    for root in roots:
+        if _realpath_within(real, root):
+            rel = os.path.relpath(real, root)
+            if _is_sensitive_relpath(rel):
+                return None
+            return real if os.path.isfile(real) else None
+    return None
+
+
+def _resolve_attachment_path(
+    raw_path: str,
+    agent_name: str = "Agent",
+    agent_id: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves an outbound attachment path or filename within the agent's approved
+    directories (``~/{Documents,Pictures,Downloads}/<agent>``, agent media/cache dirs).
+
+    Paths are canonicalised with ``os.path.realpath``; symlinks, traversal, files
+    outside the approved roots and credential/secret files are rejected (None).
+    """
     if not raw_path:
         return None
 
@@ -89,29 +209,57 @@ def _resolve_attachment_path(raw_path: str, agent_name: str = "Agent") -> Option
     if ".." in norm_parts:
         return None
 
+    roots = _approved_attachment_roots(agent_name, agent_id)
     expanded = os.path.expanduser(raw_path)
-    if os.path.isfile(expanded):
-        return os.path.abspath(expanded)
 
-    # Search in agent standard folders
+    if os.path.isabs(expanded):
+        return _confine_to_roots(expanded, roots)
+
+    # Bare/relative filename: search the agent's standard folders only
+    name = _safe_agent_dirname(agent_name)
     candidate_dirs = [
-        os.path.expanduser(f"~/Downloads/{agent_name}"),
-        os.path.expanduser(f"~/Documents/{agent_name}"),
-        os.path.expanduser(f"~/Pictures/{agent_name}"),
-        os.path.expanduser(f"~/Documents/{agent_name}/.scratch"),
-        os.path.expanduser("~/Downloads"),
-        os.path.expanduser("~/Documents"),
-        os.path.expanduser("~"),
-        os.getcwd()
+        os.path.expanduser(f"~/Downloads/{name}"),
+        os.path.expanduser(f"~/Documents/{name}"),
+        os.path.expanduser(f"~/Pictures/{name}"),
+        os.path.expanduser(f"~/Documents/{name}/.scratch"),
     ]
-
-    filename = os.path.basename(expanded)
     for cdir in candidate_dirs:
-        candidate_path = os.path.join(cdir, filename)
-        if os.path.isfile(candidate_path):
-            return os.path.abspath(candidate_path)
+        found = _confine_to_roots(os.path.join(cdir, expanded), roots)
+        if found:
+            return found
 
     return None
+
+
+def _sanitize_attachment_filename(filename: str, fallback: str) -> str:
+    """Reduce an attacker-controlled attachment name to a safe, non-hidden basename."""
+    name = str(filename or "").replace("\x00", "")
+    name = name.replace("\\", "/").split("/")[-1]
+    name = re.sub(r'[/\\?%*:|"<>\x00-\x1f\x7f]', "_", name).strip()
+    name = name.lstrip(". ").rstrip(". ")
+    if not name or name in (".", ".."):
+        return fallback
+    return name[:200]
+
+
+def _write_attachment_no_overwrite(target_dir: str, filename: str, payload: bytes) -> str:
+    """Write ``payload`` into ``target_dir`` without ever overwriting or following a
+    pre-existing file. Returns the final path (deduplicated with ' (n)' suffixes)."""
+    real_dir = os.path.realpath(target_dir)
+    stem, ext = os.path.splitext(filename)
+    for attempt in range(0, 1000):
+        candidate_name = filename if attempt == 0 else f"{stem} ({attempt}){ext}"
+        target = os.path.join(real_dir, candidate_name)
+        if os.path.dirname(os.path.realpath(target)) != real_dir:
+            raise ValueError("Attachment target escapes the download directory")
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        return target
+    raise FileExistsError(f"Could not find a free filename for '{filename}'")
 
 
 class EmailTool(Tool):
@@ -391,8 +539,13 @@ class EmailTool(Tool):
         except Exception:
             pass
 
-    def _get_imap_connection(self) -> Tuple[bool, Any]:
-        """Establishes an authenticated IMAP client session with transient retry logic."""
+    def _get_imap_connection(self, quiet: bool = False) -> Tuple[bool, Any]:
+        """Establishes an authenticated IMAP client session with transient retry logic.
+
+        When `quiet=True` (used by background `EmailMonitor` polls), transient network/SSL
+        failures are logged at DEBUG so `EmailMonitor` owns rate-limited WARNING/backoff reporting
+        without dumping repetitive stack traces to the console.
+        """
         cfg = self._get_settings()
         if not cfg["imap_host"]:
             logger.error("IMAP connection aborted: EMAIL_IMAP_HOST is not configured.")
@@ -402,7 +555,7 @@ class EmailTool(Tool):
             return False, "Email address is not configured. Please set EMAIL_ADDRESS in settings."
 
         max_attempts = 2
-        timeout = 20
+        timeout = 30
         last_error = ""
 
         for attempt in range(1, max_attempts + 1):
@@ -463,10 +616,14 @@ class EmailTool(Tool):
                 last_error = f"{type(e).__name__}: {str(e)}"
                 self._safe_close_imap(imap)
                 if attempt < max_attempts:
-                    logger.warning(f"Transient IMAP connection failure on attempt {attempt}/{max_attempts} ({last_error}). Retrying in 1s...")
+                    log_fn = logger.debug if quiet else logger.warning
+                    log_fn(f"Transient IMAP connection failure on attempt {attempt}/{max_attempts} ({last_error}). Retrying in 1s...")
                     time.sleep(1.0)
                     continue
-                logger.error(f"IMAP connection failed after {max_attempts} attempts: {last_error}", exc_info=True)
+                if quiet:
+                    logger.debug(f"Background IMAP connection failed after {max_attempts} attempts: {last_error}")
+                else:
+                    logger.error(f"IMAP connection failed after {max_attempts} attempts: {last_error}")
                 return False, f"IMAP connection or authentication error: {last_error}"
             except Exception as e:
                 self._safe_close_imap(imap)
@@ -565,6 +722,44 @@ class EmailTool(Tool):
         os.makedirs(download_dir, exist_ok=True)
         return download_dir
 
+    def _resolve_save_directory(self, save_directory: str, default_dir: str, cfg: Dict[str, Any]) -> Optional[str]:
+        """Confines a caller-supplied attachment save directory to the agent's approved
+        download roots. Returns the directory path, or None if it is not allowed."""
+        raw = str(save_directory).strip()
+        if not raw or "\x00" in raw:
+            return None
+        if ".." in raw.replace("\\", "/").split("/"):
+            return None
+        name = _safe_agent_dirname(cfg.get("agent_name", "Agent"))
+        roots = [
+            os.path.realpath(os.path.expanduser(f"~/Downloads/{name}")),
+            os.path.realpath(os.path.expanduser(f"~/Documents/{name}")),
+            os.path.realpath(default_dir),
+        ]
+        expanded = os.path.expanduser(raw)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(default_dir, expanded)
+        expanded = os.path.abspath(expanded)
+        real = os.path.realpath(expanded)
+        for root in roots:
+            if not _realpath_within(real, root):
+                continue
+            # No symlinked directory components below the approved root
+            probe = expanded
+            while _realpath_within(os.path.realpath(probe), root) and os.path.abspath(probe) != os.path.abspath(root):
+                if os.path.islink(probe):
+                    return None
+                parent = os.path.dirname(probe)
+                if parent == probe:
+                    break
+                probe = parent
+            if _is_sensitive_relpath(os.path.relpath(real, root)):
+                return None
+            if os.path.exists(real) and not os.path.isdir(real):
+                return None
+            return real
+        return None
+
     def _sync_imap_to_archive(self, folder: str = "INBOX") -> Tuple[bool, int, str]:
         """
         Connects to the IMAP server, downloads emails in the specified folder,
@@ -582,7 +777,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            status, _ = imap.select(f'"{folder}"', readonly=not delete_from_server)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=not delete_from_server)
             if status != "OK":
                 imap.logout()
                 return False, 0, f"Error: Mailbox folder '{folder}' could not be selected."
@@ -642,6 +837,12 @@ class EmailTool(Tool):
 
     def execute(self, command: str, *args, **kwargs) -> str:
         logger.debug(f"Executing EmailTool command '{command}' with args: {kwargs}")
+        if kwargs.get("folder") is not None:
+            try:
+                _quote_imap_string(kwargs.get("folder"))
+            except ValueError as e:
+                logger.warning(f"Rejected invalid folder name for '{command}': {e}")
+                return f"Error: Invalid folder name: {e}."
         if command == "send_email":
             return self._execute_send_email(kwargs)
         elif command == "fetch_emails":
@@ -746,10 +947,14 @@ class EmailTool(Tool):
 
             # Pre-validate existence and size limits
             for raw_path in attachments:
-                resolved_path = _resolve_attachment_path(raw_path, cfg.get("agent_name", "Agent"))
+                resolved_path = _resolve_attachment_path(
+                    raw_path,
+                    cfg.get("agent_name", "Agent"),
+                    agent_id=getattr(self.orchestrator, "agent_id", None) if self.orchestrator else None,
+                )
                 if not resolved_path:
                     logger.error(f"send_email failed: attachment file not found for '{raw_path}'")
-                    return f"Error: Attachment file '{raw_path}' not found. Please provide an absolute path or save it in your agent directory (~/Downloads/{cfg.get('agent_name', 'Agent')}/)."
+                    return f"Error: Attachment file '{raw_path}' not found or not allowed. Attachments must be regular files inside your agent directories (~/Documents/{cfg.get('agent_name', 'Agent')}/, ~/Pictures/{cfg.get('agent_name', 'Agent')}/ or ~/Downloads/{cfg.get('agent_name', 'Agent')}/)."
 
                 file_size = os.path.getsize(resolved_path)
                 if file_size > MAX_ATTACHMENT_SIZE_BYTES:
@@ -861,7 +1066,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            status, _ = imap.select(f'"{folder}"', readonly=True)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=True)
             if status != "OK":
                 imap.logout()
                 logger.error(f"fetch_emails failed: Folder '{folder}' could not be selected.")
@@ -983,7 +1188,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            status, _ = imap.select(f'"{folder}"', readonly=True)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=True)
             if status != "OK":
                 imap.logout()
                 logger.error(f"read_email failed: Folder '{folder}' could not be selected.")
@@ -1080,17 +1285,25 @@ class EmailTool(Tool):
         limit = min(int(params.get("limit", 10)), 50)
         cfg = self._get_settings()
 
+        use_archive = cfg.get("archive_local", True)
         criteria_parts = []
-        if query:
-            criteria_parts.append(f'TEXT "{query}"')
-        if sender:
-            criteria_parts.append(f'FROM "{sender}"')
-        if recipient:
-            criteria_parts.append(f'TO "{recipient}"')
-        if subject:
-            criteria_parts.append(f'SUBJECT "{subject}"')
-        if since_date:
-            criteria_parts.append(f'SINCE "{since_date}"')
+        try:
+            if query:
+                criteria_parts.append(f'TEXT {_quote_imap_string(query)}')
+            if sender:
+                criteria_parts.append(f'FROM {_quote_imap_string(sender)}')
+            if recipient:
+                criteria_parts.append(f'TO {_quote_imap_string(recipient)}')
+            if subject:
+                criteria_parts.append(f'SUBJECT {_quote_imap_string(subject)}')
+            if since_date:
+                if use_archive:
+                    criteria_parts.append(f'SINCE {_quote_imap_string(since_date)}')
+                else:
+                    criteria_parts.append(f'SINCE {_quote_imap_string(_validate_imap_search_date(since_date))}')
+        except ValueError as e:
+            logger.warning(f"search_emails rejected invalid search parameter: {e}")
+            return f"Error: Invalid search parameter: {e}."
 
         search_criteria = " ".join(criteria_parts) if criteria_parts else "ALL"
         logger.debug(f"Searching emails in '{folder}' with criteria: {search_criteria} (archive_local={cfg.get('archive_local', True)})")
@@ -1136,7 +1349,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            status, _ = imap.select(f'"{folder}"', readonly=True)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=True)
             if status != "OK":
                 imap.logout()
                 logger.error(f"search_emails failed: Folder '{folder}' could not be selected.")
@@ -1194,7 +1407,18 @@ class EmailTool(Tool):
             logger.error("download_attachment failed: 'email_id' is missing.")
             return "Error: 'email_id' is required to download attachments."
 
-        target_dir = os.path.expanduser(save_directory) if save_directory else self._get_agent_download_dir()
+        default_dir = self._get_agent_download_dir()
+        if save_directory:
+            target_dir = self._resolve_save_directory(str(save_directory), default_dir, cfg)
+            if target_dir is None:
+                logger.warning(f"download_attachment rejected save_directory '{save_directory}'")
+                agent_dirname = _safe_agent_dirname(cfg.get("agent_name", "Agent"))
+                return (
+                    f"Error: save_directory '{save_directory}' is not allowed. Attachments may only be saved inside "
+                    f"~/Downloads/{agent_dirname}/ or ~/Documents/{agent_dirname}/ (symlinks are not permitted)."
+                )
+        else:
+            target_dir = default_dir
         os.makedirs(target_dir, exist_ok=True)
         logger.debug(f"Downloading attachment(s) '{attachment_filename or 'ALL'}' from email UID '{email_id}' in '{folder}' to '{target_dir}' (archive_local={cfg.get('archive_local', True)})")
 
@@ -1259,11 +1483,9 @@ class EmailTool(Tool):
                 return f"Error: Attachment '{attachment_filename}' not found in email '{email_id}'. Available attachments: {avail}"
 
             saved_results = []
-            for fn, payload, ctype in to_save:
-                clean_filename = re.sub(r'[/\\?%*:|"<>]', '_', fn)
-                save_path = os.path.join(target_dir, clean_filename)
-                with open(save_path, "wb") as f:
-                    f.write(payload)
+            for idx, (fn, payload, ctype) in enumerate(to_save, start=1):
+                clean_filename = _sanitize_attachment_filename(fn, f"attachment_{idx}.bin")
+                save_path = _write_attachment_no_overwrite(target_dir, clean_filename, payload)
                 size_kb = len(payload) / 1024
                 logger.info(f"Saved attachment '{fn}' ({len(payload)} bytes) to '{save_path}'")
                 saved_results.append(f"- {fn} ({size_kb:.1f} KB, {ctype}) -> {save_path}")
@@ -1274,6 +1496,10 @@ class EmailTool(Tool):
                 return f"Successfully downloaded {len(saved_results)} attachment(s) to '{target_dir}':\n" + "\n".join(saved_results)
 
         # Fallback to direct IMAP download
+        try:
+            email_id = _validate_imap_uid(email_id)
+        except ValueError as e:
+            return f"Error: {e}."
         success, imap_or_err = self._get_imap_connection()
         if not success:
             logger.error(f"download_attachment IMAP connection failed: {imap_or_err}")
@@ -1281,7 +1507,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            status, _ = imap.select(f'"{folder}"', readonly=True)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=True)
             if status != "OK":
                 imap.logout()
                 logger.error(f"download_attachment failed: Folder '{folder}' could not be selected.")
@@ -1339,11 +1565,9 @@ class EmailTool(Tool):
                 return f"Error: Attachment '{attachment_filename}' not found in email '{email_id}'. Available attachments: {avail}"
 
             saved_results = []
-            for fn, payload, ctype in to_save:
-                clean_filename = re.sub(r'[/\\?%*:|"<>]', '_', fn)
-                save_path = os.path.join(target_dir, clean_filename)
-                with open(save_path, "wb") as f:
-                    f.write(payload)
+            for idx, (fn, payload, ctype) in enumerate(to_save, start=1):
+                clean_filename = _sanitize_attachment_filename(fn, f"attachment_{idx}.bin")
+                save_path = _write_attachment_no_overwrite(target_dir, clean_filename, payload)
                 size_kb = len(payload) / 1024
                 logger.info(f"Saved attachment '{fn}' ({len(payload)} bytes) to '{save_path}'")
                 saved_results.append(f"- {fn} ({size_kb:.1f} KB, {ctype}) -> {save_path}")
@@ -1376,7 +1600,7 @@ class EmailTool(Tool):
                 logger.debug(f"Skipping IMAP \\Seen sync for UID '{server_uid}': {imap_or_err}")
                 return
             imap = imap_or_err
-            status, _ = imap.select(f'"{folder}"', readonly=False)
+            status, _ = imap.select(_quote_imap_string(folder), readonly=False)
             if status == "OK":
                 flag_cmd = "+FLAGS" if read else "-FLAGS"
                 imap.uid("store", str(server_uid).encode("ascii"), flag_cmd, "\\Seen")
@@ -1422,7 +1646,11 @@ class EmailTool(Tool):
             logger.info(f"Updated read flag for email '{email_id}' to {read} in local archive")
             return f"Email '{email_id}' marked as {'read' if read else 'unread'}."
 
-        # Fallback to direct IMAP
+        # Fallback to direct IMAP (email_id is the server UID)
+        try:
+            email_id = _validate_imap_uid(email_id)
+        except ValueError as e:
+            return f"Error: {e}."
         success, imap_or_err = self._get_imap_connection()
         if not success:
             logger.error(f"mark_as_read IMAP connection failed: {imap_or_err}")
@@ -1430,7 +1658,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            sel_status, _ = imap.select(f'"{folder}"', readonly=False)
+            sel_status, _ = imap.select(_quote_imap_string(folder), readonly=False)
             if sel_status != "OK":
                 imap.logout()
                 logger.error(f"mark_as_read failed: Folder '{folder}' could not be selected.")
@@ -1463,23 +1691,50 @@ class EmailTool(Tool):
         logger.debug(f"Deleting email UID '{email_id}' in '{folder}' (expunge={expunge}, archive_local={cfg.get('archive_local', True)})")
 
         if cfg.get("archive_local", True):
-            self.archive.delete_email(email_id, folder=folder)
-            # Also attempt deleting from server if still on server
-            try:
-                success, imap_or_err = self._get_imap_connection()
-                if success:
-                    imap = imap_or_err
-                    imap.select(f'"{folder}"', readonly=False)
-                    imap.uid("store", email_id.encode("ascii"), "+FLAGS", "\\Deleted")
-                    if expunge:
-                        imap.expunge()
-                    imap.logout()
-            except Exception:
-                self._safe_close_imap(locals().get("imap"))
-            logger.info(f"Deleted email UID '{email_id}' from '{folder}'")
-            return f"Email '{email_id}' deleted successfully from folder '{folder}'."
+            # CRITICAL: the ID shown to the agent is the local archive row id, NOT the
+            # IMAP UID. Resolve the stored server_uid/folder BEFORE deleting the row and
+            # never hand the local id to the IMAP server.
+            em = self.archive.get_email(email_id, folder=folder)
+            if not em:
+                logger.warning(f"delete_email: Email '{email_id}' not found in local archive (folder='{folder}').")
+                return f"Error: Email '{email_id}' not found in folder '{folder}'."
 
-        # Fallback to direct IMAP
+            server_uid = str(em.get("server_uid") or "").strip()
+            target_folder = str(em.get("folder") or folder)
+            self.archive.delete_email(str(em["id"]), folder=target_folder)
+
+            server_deleted = False
+            if _IMAP_UID_RE.match(server_uid):
+                imap = None
+                try:
+                    success, imap_or_err = self._get_imap_connection()
+                    if success:
+                        imap = imap_or_err
+                        sel_status, _ = imap.select(_quote_imap_string(target_folder), readonly=False)
+                        if sel_status == "OK":
+                            store_status, _ = imap.uid("store", server_uid.encode("ascii"), "+FLAGS", "\\Deleted")
+                            if store_status == "OK":
+                                server_deleted = True
+                                if expunge:
+                                    imap.expunge()
+                        imap.logout()
+                except Exception as e:
+                    logger.warning(f"delete_email: server-side deletion of UID '{server_uid}' failed: {e}")
+                    self._safe_close_imap(imap)
+
+            logger.info(f"Deleted email '{email_id}' from '{folder}' (server_uid='{server_uid or 'n/a'}', server_deleted={server_deleted})")
+            msg = f"Email '{email_id}' deleted successfully from folder '{folder}'."
+            if not server_uid:
+                msg += " Only the local archive copy was deleted (no server UID on record)."
+            elif not server_deleted:
+                msg += " The local archive copy was deleted; the server copy could not be removed."
+            return msg
+
+        # Fallback to direct IMAP (email_id is the server UID)
+        try:
+            email_id = _validate_imap_uid(email_id)
+        except ValueError as e:
+            return f"Error: {e}."
         success, imap_or_err = self._get_imap_connection()
         if not success:
             logger.error(f"delete_email IMAP connection failed: {imap_or_err}")
@@ -1487,7 +1742,7 @@ class EmailTool(Tool):
 
         imap = imap_or_err
         try:
-            imap.select(f'"{folder}"', readonly=False)
+            imap.select(_quote_imap_string(folder), readonly=False)
             status, _ = imap.uid("store", email_id.encode("ascii"), "+FLAGS", "\\Deleted")
             if expunge and status == "OK":
                 imap.expunge()

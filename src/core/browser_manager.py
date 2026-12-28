@@ -1,18 +1,24 @@
 import asyncio
 import importlib
 import importlib.util
+import json
 import os
 import random
+import re
+import shutil
 import logging
 import sys
 import tempfile
 import threading
+import time
 import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import urlparse
 from PIL import Image
 
 from config import paths
+from core.web_markdown import _validate_url
 
 logger = logging.getLogger("core.BrowserManager")
 
@@ -24,10 +30,11 @@ DOM_SCANNER_SCRIPT = r"""() => {
     const elements = [];
     let currentId = 1;
 
-    // Selector targeting semantic headings, interactive controls, accessible roles, and file inputs
+    // Selector targeting semantic headings, interactive controls, accessible roles, contenteditable, and file inputs
     const selector = [
         'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
         'a[href]', 'button', 'input', 'select', 'textarea',
+        '[contenteditable="true"]', '[contenteditable=""]', '[role="textbox"]',
         '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
         '[role="menuitem"]', '[role="tab"]', '[role="combobox"]', '[role="switch"]',
         '[onclick]', '[tabindex]:not([tabindex="-1"])'
@@ -239,6 +246,53 @@ COOKIE_DISMISS_SCRIPT = r"""() => {
 }"""
 
 
+def _prune_non_linux_fonts(active_dir: Optional[Union[os.PathLike, str]]) -> List[str]:
+    """Prunes macOS/Windows-only font directories from a Camoucat install on Linux.
+
+    Supports both Camoucat's deduplicated ``fonts/groups.json`` layout (removes any
+    group not listed in ``readBy.lin``, e.g. ``M``, ``MW``, ``W`` — saving ~1.18 GB)
+    and legacy ``fonts/macos`` + ``fonts/windows`` directories. Returns names removed.
+    """
+    if not active_dir:
+        return []
+    fonts_dir = os.path.join(str(active_dir), "fonts")
+    if not os.path.isdir(fonts_dir):
+        return []
+
+    to_remove: List[str] = []
+    groups_path = os.path.join(fonts_dir, "groups.json")
+    if os.path.isfile(groups_path):
+        try:
+            with open(groups_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            all_groups = data.get("groups", [])
+            lin_groups = set(data.get("readBy", {}).get("lin", []))
+            if isinstance(all_groups, list) and lin_groups:
+                for g in all_groups:
+                    if isinstance(g, str) and g not in lin_groups and os.sep not in g:
+                        to_remove.append(g)
+        except Exception as e:
+            logger.debug(f"BrowserManager: Could not parse Camoucat fonts/groups.json: {e}")
+
+    for legacy in ("macos", "windows"):
+        if legacy not in to_remove:
+            to_remove.append(legacy)
+
+    removed: List[str] = []
+    for sub in to_remove:
+        fpath = os.path.join(fonts_dir, sub)
+        if os.path.isdir(fpath):
+            try:
+                shutil.rmtree(fpath, ignore_errors=True)
+                if not os.path.exists(fpath):
+                    removed.append(sub)
+            except Exception:
+                pass
+    if removed:
+        logger.info(f"BrowserManager: Pruned non-Linux Camoucat font groups: {removed}")
+    return removed
+
+
 def _is_running_in_flatpak() -> bool:
     """Returns True when running inside a Flatpak sandbox."""
     return bool(os.environ.get("FLATPAK_ID")) or os.path.exists("/.flatpak-info")
@@ -289,7 +343,7 @@ def _is_dir_writable(path: Path) -> bool:
 
 def _should_redirect_fpgen_data_dir() -> bool:
     """Returns True when fpgen model storage must be redirected to a writable cache dir."""
-    if os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip():
+    if os.environ.get("CAMOUCAT_FPGEN_DATA", "").strip() or os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip():
         return True
     if _is_running_in_flatpak():
         return True
@@ -299,8 +353,18 @@ def _should_redirect_fpgen_data_dir() -> bool:
     return False
 
 
+def _import_fpgen_model() -> Any:
+    """Imports fpgen_model from camoucore (camoucat>=0.5.11) or camoucat."""
+    try:
+        import camoucore.fpgen_model as fpgen_model
+        return fpgen_model
+    except ImportError:
+        import camoucat.fpgen_model as fpgen_model
+        return fpgen_model
+
+
 def _is_fpgen_redirected_and_ready(fpgen_model: Any, target_path: Path) -> bool:
-    """Returns True when camoufox.fpgen_model and fpgen.* are already bound to target_path."""
+    """Returns True when camoucore/camoucat fpgen_model and fpgen.* are already bound to target_path."""
     if not getattr(fpgen_model, "_ready", False):
         return False
     try:
@@ -354,10 +418,10 @@ def ensure_writable_fpgen_data_dir(
     *,
     force: bool = False,
 ) -> Optional[Path]:
-    """Redirects Camoufox's pinned fpgen model and fpgen runtime loaders to a writable directory.
+    """Redirects Camoucat's pinned fpgen model and fpgen runtime loaders to a writable directory.
 
     Inside Flatpak (or any read-only site-packages installation), ``fpgen/data`` is
-    read-only, causing ``camoufox.fpgen_model.ensure_fpgen_model()`` and
+    read-only, causing ``camoucore.fpgen_model.ensure_fpgen_model()`` and
     ``fpgen.pkgman.assert_downloaded()`` to fail with ``EROFS`` / ``PermissionError``.
 
     Thread-safe, cross-process-safe (``fcntl.flock`` when available), and idempotent.
@@ -378,12 +442,12 @@ def ensure_writable_fpgen_data_dir(
     cache_dir = paths.get_app_cache_dir()
     try:
         os.makedirs(cache_dir, exist_ok=True)
-        lock_path = os.path.join(cache_dir, ".camoufox_fpgen.lock")
+        lock_path = os.path.join(cache_dir, ".camoucat_fpgen.lock")
     except OSError:
         target_path.mkdir(parents=True, exist_ok=True)
-        lock_path = str(target_path / ".camoufox_fpgen.lock")
+        lock_path = str(target_path / ".camoucat_fpgen.lock")
 
-    with BrowserManager._camoufox_download_lock:
+    with BrowserManager._camoucat_download_lock:
         lock_fd = None
         try:
             if fcntl is not None:
@@ -401,7 +465,7 @@ def ensure_writable_fpgen_data_dir(
                             pass
                         lock_fd = None
 
-            import camoufox.fpgen_model as fpgen_model
+            fpgen_model = _import_fpgen_model()
 
             if not force and _is_fpgen_redirected_and_ready(fpgen_model, target_path):
                 return target_path
@@ -476,9 +540,10 @@ def ensure_writable_fpgen_data_dir(
 
             # Reset cached generator singletons so future calls bind to the redirected network.
             fpgen_generator.GLOBAL_GENERATOR = None
-            camoufox_fp = sys.modules.get("camoufox.fingerprints")
-            if camoufox_fp is not None:
-                camoufox_fp._FP_GENERATOR = None
+            for fp_mod_name in ("camoucat.fingerprints", "camoucore.camoucat.fingerprints"):
+                camoucat_fp = sys.modules.get(fp_mod_name)
+                if camoucat_fp is not None and hasattr(camoucat_fp, "_FP_GENERATOR"):
+                    camoucat_fp._FP_GENERATOR = None
 
             # Mark ready only once both installation and fpgen rebinding succeeded.
             fpgen_model._ready = True
@@ -495,10 +560,16 @@ def ensure_writable_fpgen_data_dir(
 
 class BrowserManager:
     """
-    Central thread-safe manager controlling Camoufox stealth browser instances
+    Central thread-safe manager controlling Camoucat stealth browser instances
     via a dedicated persistent asyncio event loop thread.
     """
-    _camoufox_download_lock = threading.Lock()
+    _camoucat_download_lock = threading.Lock()
+    _download_state_lock = threading.Lock()
+    _download_in_progress: bool = False
+    _download_thread: Optional[threading.Thread] = None
+    _download_started_at: Optional[float] = None
+    _download_last_error: Optional[str] = None
+    _download_waiters: List[Dict[str, Any]] = []
 
     def __init__(self, orchestrator=None):
         self.orchestrator = orchestrator
@@ -510,7 +581,7 @@ class BrowserManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
 
-        self._camoufox = None
+        self._camoucat = None
         self._context = None
         self._active_page = None
         self._tab_history: List[Any] = []
@@ -595,11 +666,11 @@ class BrowserManager:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def _is_camoufox_available(self) -> bool:
+    def _is_camoucat_available(self) -> bool:
         if self._resolve_executable_path():
             return True
         try:
-            from camoufox.multiversion import get_active_path
+            from camoucat.multiversion import get_active_path
             active = get_active_path()
             if active and active.exists():
                 return True
@@ -607,10 +678,215 @@ class BrowserManager:
             pass
         return False
 
-    def _is_fpgen_model_available(self) -> bool:
-        """Fast check for whether Camoufox's pinned fpgen model is already present locally."""
+    def is_camoucat_ready(self) -> bool:
+        """Returns True when Camoucat is installed and not currently downloading."""
+        with BrowserManager._download_state_lock:
+            if BrowserManager._download_in_progress:
+                return False
+        return self._is_camoucat_available()
+
+    @staticmethod
+    def _emit_gui_notice(orchestrator: Any, message: str) -> None:
+        if not orchestrator:
+            return
         try:
-            import camoufox.fpgen_model as fpgen_model
+            if hasattr(orchestrator, "append_to_conversation"):
+                orchestrator.append_to_conversation("System", message)
+            elif hasattr(orchestrator, "on_message_appended"):
+                orchestrator.on_message_appended.emit("System", message)
+        except Exception as e:
+            logger.debug(f"Could not emit browser system notice: {e}")
+
+    @staticmethod
+    def _emit_agent_pulse(orchestrator: Any, prompt: str, purpose: str) -> None:
+        if not orchestrator:
+            return
+        pulse_engine = getattr(orchestrator, "pulse_engine", None)
+        if pulse_engine is None or not hasattr(pulse_engine, "trigger_pulse"):
+            return
+        try:
+            pulse_engine.trigger_pulse.emit(prompt, purpose=purpose)
+        except Exception as e:
+            logger.debug(f"Could not emit browser completion pulse: {e}")
+
+    def _perform_camoucat_download(self) -> Optional[str]:
+        """Downloads Camoucat under thread + cross-process locks and prunes non-Linux fonts."""
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+
+        cache_dir = paths.get_app_cache_dir()
+        os.makedirs(cache_dir, exist_ok=True)
+        lock_path = os.path.join(cache_dir, ".camoucat_download.lock")
+
+        with BrowserManager._camoucat_download_lock:
+            lock_fd = None
+            try:
+                if fcntl is not None:
+                    lock_fd = open(lock_path, "w")
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+
+                if not self._is_camoucat_available():
+                    logger.info("BrowserManager: Camoucat browser engine not installed. Initiating one-time download...")
+                    from camoucat.pkgman import camoucat_path
+                    active_dir = camoucat_path(download_if_missing=True)
+                    # Prune non-Linux fonts (groups.json M/MW/W ~1.18 GB + legacy macos/windows)
+                    _prune_non_linux_fonts(active_dir)
+                    return str(active_dir) if active_dir else None
+                return None
+            finally:
+                if lock_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                        lock_fd.close()
+                    except Exception:
+                        pass
+
+    def _run_background_download_worker(self) -> None:
+        """Background daemon worker that installs Camoucat and notifies waiting agents."""
+        start_ts = time.monotonic()
+        error: Optional[Exception] = None
+        try:
+            self._perform_camoucat_download()
+            # Pre-warm writable fpgen data dir so the agent's retry launch is immediate
+            try:
+                ensure_writable_fpgen_data_dir()
+            except Exception as fp_err:
+                logger.warning(f"BrowserManager: fpgen pre-warm during background setup failed (will retry on launch): {fp_err}")
+        except Exception as e:
+            error = e
+            logger.error(f"BrowserManager: Background Camoucat download failed: {e}")
+
+        elapsed = max(0.0, time.monotonic() - start_ts)
+        with BrowserManager._download_state_lock:
+            BrowserManager._download_in_progress = False
+            BrowserManager._download_started_at = None
+            BrowserManager._download_last_error = str(error) if error is not None else None
+            waiters = list(BrowserManager._download_waiters)
+            BrowserManager._download_waiters.clear()
+
+        for waiter in waiters:
+            orch = waiter.get("orchestrator")
+            actions = waiter.get("actions") or ["Browser command"]
+            actions_str = ", ".join(actions)
+            if error is None:
+                self._emit_gui_notice(orch, "[System: Stealth browser engine ready.]")
+                prompt = (
+                    f"[SYSTEM_NOTIFICATION] Camoucat stealth browser engine one-time download completed "
+                    f"successfully in {elapsed:.1f}s and is now ready for use.\n"
+                    f"You can now retry your deferred browser action: {actions_str}."
+                )
+                self._emit_agent_pulse(orch, prompt, purpose="Browser engine ready")
+            else:
+                self._emit_gui_notice(
+                    orch,
+                    f"[System: Failed to download stealth browser engine: {error}]",
+                )
+                prompt = (
+                    f"[SYSTEM_NOTIFICATION] Camoucat stealth browser engine one-time download failed "
+                    f"after {elapsed:.1f}s.\n"
+                    f"Error: {error}\n"
+                    f"Deferred browser action: {actions_str}. "
+                    f"Please inform the user if relevant, and retry later once network access or disk space is resolved."
+                )
+                self._emit_agent_pulse(orch, prompt, purpose="Browser engine download failed")
+
+    def ensure_camoucat_async_download(
+        self,
+        *,
+        command: str = "navigate",
+        target_summary: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """In live environments (orchestrator with pulse_engine), starts first-time Camoucat
+        download asynchronously and returns an immediate status dict explaining the delay.
+
+        Returns ``None`` when Camoucat is already ready or when no live pulse engine is attached.
+        """
+        if self.orchestrator is None or getattr(self.orchestrator, "pulse_engine", None) is None:
+            return None
+
+        trigger_desc = f"Browser_{command}({target_summary})" if target_summary else f"Browser_{command}"
+        agent_key = str(getattr(self.orchestrator, "agent_id", None) or id(self.orchestrator))
+
+        with BrowserManager._download_state_lock:
+            if not BrowserManager._download_in_progress and self._is_camoucat_available():
+                return None
+
+            existing_waiter = None
+            for w in BrowserManager._download_waiters:
+                if w.get("agent_key") == agent_key:
+                    existing_waiter = w
+                    break
+            if existing_waiter is None:
+                BrowserManager._download_waiters.append(
+                    {
+                        "agent_key": agent_key,
+                        "orchestrator": self.orchestrator,
+                        "actions": [trigger_desc],
+                    }
+                )
+            else:
+                existing_waiter["orchestrator"] = self.orchestrator
+                if trigger_desc not in existing_waiter["actions"]:
+                    existing_waiter["actions"].append(trigger_desc)
+
+            already_running = BrowserManager._download_in_progress
+            if not already_running:
+                BrowserManager._download_in_progress = True
+                BrowserManager._download_started_at = time.monotonic()
+                BrowserManager._download_last_error = None
+                worker = threading.Thread(
+                    target=self._run_background_download_worker,
+                    name="CamoucatDownloadWorker",
+                    daemon=True,
+                )
+                BrowserManager._download_thread = worker
+                worker.start()
+
+            elapsed = max(0.0, time.monotonic() - (BrowserManager._download_started_at or time.monotonic()))
+
+        if not already_running:
+            self._emit_gui_notice(
+                self.orchestrator,
+                "[System: Downloading Camoucat stealth browser engine in the background (one-time ~1.3 GB setup)...]",
+            )
+            return {
+                "status": "downloading",
+                "delayed": True,
+                "deferred_action": trigger_desc,
+                "message": (
+                    "The interactive Camoucat stealth browser engine is not installed yet and requires a "
+                    "one-time ~1.3 GB download (typically 1-4 minutes depending on connection speed; "
+                    "non-Linux fonts are pruned automatically afterward). "
+                    "The download has been started asynchronously in the background so your turn is not blocked. "
+                    f"Your requested action ({trigger_desc}) is delayed until installation finishes. "
+                    "Inform the user about this one-time setup delay if appropriate. You can continue other work "
+                    "or use Browser_search / Browser_view_page for static pages in the meantime. "
+                    "Do not repeatedly poll or retry interactive Browser commands—you will receive an automatic "
+                    "[SYSTEM_NOTIFICATION] pulse as soon as Camoucat is ready so you can retry."
+                ),
+            }
+
+        return {
+            "status": "downloading",
+            "delayed": True,
+            "elapsed_seconds": round(elapsed, 1),
+            "deferred_action": trigger_desc,
+            "message": (
+                f"The Camoucat stealth browser engine is currently downloading in the background "
+                f"(running for {elapsed:.0f}s; one-time ~1.3 GB setup). "
+                f"Your requested action ({trigger_desc}) is delayed until installation finishes. "
+                "Do not repeatedly poll—you will receive an automatic [SYSTEM_NOTIFICATION] pulse "
+                "as soon as Camoucat is ready."
+            ),
+        }
+
+    def _is_fpgen_model_available(self) -> bool:
+        """Fast check for whether Camoucat's pinned fpgen model is already present locally."""
+        try:
+            fpgen_model = _import_fpgen_model()
 
             if getattr(fpgen_model, "_ready", False):
                 return True
@@ -631,7 +907,7 @@ class BrowserManager:
     def _run_async(self, coro, timeout: Optional[float] = None) -> Any:
         """Executes a coroutine on the dedicated background event loop and blocks for result."""
         self._ensure_event_loop()
-        if not self._is_camoufox_available():
+        if not self._is_camoucat_available():
             default_timeout = self.page_timeout_seconds + 300
         elif not self._is_fpgen_model_available():
             default_timeout = self.page_timeout_seconds + 120
@@ -675,15 +951,15 @@ class BrowserManager:
             logger.error(f"BrowserManager: Error closing browser on pause: {e}")
 
     def _resolve_executable_path(self) -> Optional[str]:
-        # 1. Environment variable override
-        env_path = os.environ.get("CAMOUFOX_BINARY_PATH")
+        # 1. Environment variable override (prefer CAMOUCAT_BINARY_PATH, fall back to legacy CAMOUFOX_BINARY_PATH)
+        env_path = os.environ.get("CAMOUCAT_BINARY_PATH") or os.environ.get("CAMOUFOX_BINARY_PATH")
         if env_path and os.path.exists(env_path):
             return env_path
         # 2. Bundled Flatpak location
         flatpak_candidates = [
-            "/app/share/camoufox/camoufox-bin",
-            "/app/share/camoufox/camoufox",
-            "/app/share/camoufox/firefox"
+            "/app/share/camoucat/camoucat-bin",
+            "/app/share/camoucat/camoucat",
+            "/app/share/camoucat/firefox",
         ]
         for p in flatpak_candidates:
             if os.path.exists(p):
@@ -731,7 +1007,7 @@ class BrowserManager:
                     pass
 
     async def _ensure_browser_async(self):
-        """Ensures the Camoufox browser process and active page are running."""
+        """Ensures the Camoucat browser process and active page are running."""
         if self._context is not None:
             # Auto-heal active page if closed or invalid
             if self._active_page is None or self._active_page.is_closed():
@@ -750,95 +1026,33 @@ class BrowserManager:
                 logger.warning("BrowserManager: Active page unresponsive. Rebuilding context...")
                 await self._close_browser_async()
 
-        from camoufox import AsyncCamoufox
+        from camoucat import AsyncCamoucat
 
         data_dir = paths.get_browser_data_dir(self.agent_id)
         os.makedirs(data_dir, exist_ok=True)
 
         exec_path = self._resolve_executable_path()
-        if not exec_path and not self._is_camoufox_available():
+        if not exec_path and not self._is_camoucat_available():
+            self._emit_gui_notice(
+                self.orchestrator,
+                "[System: Downloading stealth browser engine (one-time setup)...]",
+            )
             try:
-                import fcntl
-            except ImportError:
-                fcntl = None
+                self._perform_camoucat_download()
+                self._did_first_time_download = True
+                self._emit_gui_notice(
+                    self.orchestrator,
+                    "[System: Stealth browser engine ready.]",
+                )
+            except Exception as e:
+                logger.error(f"BrowserManager: Failed to download Camoucat: {e}")
+                self._emit_gui_notice(
+                    self.orchestrator,
+                    f"[System: Failed to download stealth browser engine: {e}]",
+                )
+                raise
 
-            cache_dir = paths.get_app_cache_dir()
-            os.makedirs(cache_dir, exist_ok=True)
-            lock_path = os.path.join(cache_dir, ".camoufox_download.lock")
-
-            with BrowserManager._camoufox_download_lock:
-                lock_fd = None
-                try:
-                    if fcntl is not None:
-                        lock_fd = open(lock_path, "w")
-                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-
-                    if not self._is_camoufox_available():
-                        logger.info("BrowserManager: Camoufox browser engine not installed. Initiating one-time download...")
-                        if self.orchestrator:
-                            try:
-                                if hasattr(self.orchestrator, "append_to_conversation"):
-                                    self.orchestrator.append_to_conversation(
-                                        "System", "[System: Downloading stealth browser engine (one-time setup)...]"
-                                    )
-                                elif hasattr(self.orchestrator, "on_message_appended"):
-                                    self.orchestrator.on_message_appended.emit(
-                                        "System", "[System: Downloading stealth browser engine (one-time setup)...]"
-                                    )
-                            except Exception as e:
-                                logger.debug(f"Could not emit download notice: {e}")
-
-                        try:
-                            from camoufox.pkgman import camoufox_path
-                            active_dir = camoufox_path(download_if_missing=True)
-                            # Prune non-Linux fonts (saving 891 MB in user home)
-                            if active_dir and os.path.exists(active_dir):
-                                import shutil
-                                for extra in ["macos", "windows"]:
-                                    fpath = os.path.join(active_dir, "fonts", extra)
-                                    if os.path.exists(fpath):
-                                        try:
-                                            shutil.rmtree(fpath, ignore_errors=True)
-                                        except Exception:
-                                            pass
-                            self._did_first_time_download = True
-                            if self.orchestrator:
-                                try:
-                                    if hasattr(self.orchestrator, "append_to_conversation"):
-                                        self.orchestrator.append_to_conversation(
-                                            "System", "[System: Stealth browser engine ready.]"
-                                        )
-                                    elif hasattr(self.orchestrator, "on_message_appended"):
-                                        self.orchestrator.on_message_appended.emit(
-                                            "System", "[System: Stealth browser engine ready.]"
-                                        )
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            logger.error(f"BrowserManager: Failed to download Camoufox: {e}")
-                            if self.orchestrator:
-                                try:
-                                    if hasattr(self.orchestrator, "append_to_conversation"):
-                                        self.orchestrator.append_to_conversation(
-                                            "System", f"[System: Failed to download stealth browser engine: {e}]"
-                                        )
-                                    elif hasattr(self.orchestrator, "on_message_appended"):
-                                        self.orchestrator.on_message_appended.emit(
-                                            "System", f"[System: Failed to download stealth browser engine: {e}]"
-                                        )
-                                except Exception:
-                                    pass
-                            raise
-                finally:
-                    if lock_fd is not None:
-                        try:
-                            if fcntl is not None:
-                                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                            lock_fd.close()
-                        except Exception:
-                            pass
-
-        # Ensure Camoufox's pinned fpgen model uses a writable directory (e.g. inside Flatpak)
+        # Ensure Camoucat's pinned fpgen model uses a writable directory (e.g. inside Flatpak)
         ensure_writable_fpgen_data_dir()
 
         viewport_w = int(self._get_setting("default-viewport-width", 1280))
@@ -850,14 +1064,22 @@ class BrowserManager:
             "headless": self.is_headless,
             "humanize": self.is_humanize,
             "os": "linux",
+            "telemetry": False,
             "i_know_what_im_doing": True,
         }
         if exec_path:
             launch_kwargs["executable_path"] = exec_path
 
-        logger.info(f"BrowserManager: Launching Camoufox (headless={self.is_headless}, user_data_dir={data_dir})...")
-        self._camoufox = AsyncCamoufox(**launch_kwargs)
-        self._context = await self._camoufox.__aenter__()
+        logger.info(f"BrowserManager: Launching Camoucat (headless={self.is_headless}, user_data_dir={data_dir})...")
+        self._camoucat = AsyncCamoucat(**launch_kwargs)
+        self._context = await self._camoucat.__aenter__()
+
+        # Enforce SSRF/scheme protection across navigations, redirects, and subresources
+        if hasattr(self._context, "route") and callable(self._context.route):
+            try:
+                await self._context.route("**/*", self._handle_route_ssrf)
+            except Exception as route_err:
+                logger.warning(f"BrowserManager: Failed to install context SSRF route guard: {route_err}")
 
         # Register tab/popup listener
         self._context.on("page", self._on_new_page_async)
@@ -910,12 +1132,12 @@ class BrowserManager:
                 self._idle_timer.cancel()
                 self._idle_timer = None
 
-        if self._camoufox:
+        if self._camoucat:
             try:
-                await self._camoufox.__aexit__(None, None, None)
+                await self._camoucat.__aexit__(None, None, None)
             except Exception as e:
                 logger.debug(f"BrowserManager: Error during browser teardown: {e}")
-            self._camoufox = None
+            self._camoucat = None
             self._context = None
             self._active_page = None
             self._tab_history.clear()
@@ -1026,6 +1248,117 @@ class BrowserManager:
         self._current_mouse_pos = (target_x, target_y)
 
     # =========================================================================
+    # SSRF / URL Scheme Guard
+    # =========================================================================
+
+    _EXPLICIT_DISALLOWED_SCHEME_RE = re.compile(
+        r"^(file|data|javascript|vbscript|about|chrome|chrome-extension|moz-extension|"
+        r"edge|brave|opera|view-source|blob|filesystem|ftp|ftps|ws|wss|jar|resource|"
+        r"mailto|tel):",
+        re.IGNORECASE,
+    )
+    _GENERIC_SCHEME_SEP_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):/{2}")
+
+    def _get_ssrf_allowlist(self) -> frozenset[str]:
+        """Return optional user-configured host/IP allowlist for local/private browser targets."""
+        raw = self._get_setting("ssrf-allowlist", [])
+        items: list[str] = []
+        if isinstance(raw, str):
+            items = [part.strip().lower() for part in raw.split(",") if part.strip()]
+        elif isinstance(raw, (list, tuple, set, frozenset)):
+            items = [str(part).strip().lower() for part in raw if isinstance(part, str) and part.strip()]
+        return frozenset(items)
+
+    def validate_navigation_url(self, url: str) -> Tuple[Optional[str], Optional[str]]:
+        """Validate and normalize a navigation URL for ``Browser_navigate``.
+
+        Restricts navigation strictly to ``http://`` and ``https://`` and enforces
+        SSRF IP validation via ``web_markdown._validate_url`` (honoring optional
+        ``core.browser.ssrf-allowlist``). Returns ``(normalized_url, None)`` or
+        ``(None, error_message)``.
+        """
+        if not isinstance(url, str) or not url.strip():
+            return None, "Error: URL must be a non-empty string."
+
+        stripped = url.strip()
+
+        sep_match = self._GENERIC_SCHEME_SEP_RE.match(stripped)
+        if sep_match:
+            scheme = sep_match.group(1).lower()
+            if scheme not in ("http", "https"):
+                return (
+                    None,
+                    f"Error: Blocked disallowed URL scheme '{scheme}://' in Browser_navigate. "
+                    f"Only http:// and https:// are permitted.",
+                )
+            candidate = stripped
+        elif self._EXPLICIT_DISALLOWED_SCHEME_RE.match(stripped):
+            scheme = stripped.split(":", 1)[0].lower()
+            return (
+                None,
+                f"Error: Blocked disallowed URL scheme '{scheme}:' in Browser_navigate. "
+                f"Only http:// and https:// are permitted.",
+            )
+        elif stripped.startswith("//"):
+            candidate = "https:" + stripped
+        else:
+            candidate = "https://" + stripped
+
+        ssrf_err = _validate_url(candidate, allowlisted_hosts=self._get_ssrf_allowlist())
+        if ssrf_err is not None:
+            return None, ssrf_err
+        return candidate, None
+
+    async def _handle_route_ssrf(self, route) -> None:
+        """Playwright route interceptor blocking redirects/subresources to private IPs or unsafe schemes."""
+        try:
+            req = route.request
+            req_url = str(getattr(req, "url", "") or "").strip()
+            parsed = urlparse(req_url)
+            scheme = (parsed.scheme or "").lower()
+
+            is_nav = False
+            is_nav_fn = getattr(req, "is_navigation_request", None)
+            if callable(is_nav_fn):
+                try:
+                    is_nav = bool(is_nav_fn())
+                except Exception:
+                    is_nav = False
+
+            # Allow inline data:/blob: subresources (e.g., CSS icons/canvas) but never navigations
+            if scheme in ("data", "blob"):
+                if is_nav:
+                    logger.warning(f"BrowserManager: Blocked navigation to disallowed scheme URL: {req_url[:120]}")
+                    await route.abort("blockedbyclient")
+                    return
+                await route.continue_()
+                return
+
+            if scheme in ("http", "https", "ws", "wss"):
+                check_url = req_url
+                if scheme == "ws":
+                    check_url = "http" + req_url[2:]
+                elif scheme == "wss":
+                    check_url = "https" + req_url[3:]
+                ssrf_err = _validate_url(check_url, allowlisted_hosts=self._get_ssrf_allowlist())
+                if ssrf_err is not None:
+                    logger.warning(f"BrowserManager: Route SSRF guard blocked '{req_url[:120]}': {ssrf_err}")
+                    await route.abort("blockedbyclient")
+                    return
+                await route.continue_()
+                return
+
+            # Block file://, chrome://, javascript:, about:, ftp://, etc.
+            logger.warning(f"BrowserManager: Route guard blocked disallowed scheme '{scheme}' ({req_url[:120]})")
+            await route.abort("blockedbyclient")
+        except Exception as exc:
+            logger.warning(f"BrowserManager: Route SSRF guard error (failing closed): {exc}")
+            try:
+                await route.abort("blockedbyclient")
+            except Exception:
+                pass
+
+    # =========================================================================
     # Command Implementations
     # =========================================================================
 
@@ -1034,9 +1367,12 @@ class BrowserManager:
         return self._run_async(self._navigate_async(url, screenshot))
 
     async def _navigate_async(self, url: str, screenshot: bool = False) -> Any:
+        safe_url, validation_err = self.validate_navigation_url(url)
+        if validation_err is not None or not safe_url:
+            return {"error": validation_err or "Error: Invalid navigation URL.", "url": url}
+
         await self._ensure_browser_async()
-        if not (url.startswith("http://") or url.startswith("https://") or url.startswith("file://") or url.startswith("about:") or url.startswith("data:")):
-            url = "https://" + url
+        url = safe_url
 
         self._last_download_path = None
         try:
@@ -1171,6 +1507,142 @@ class BrowserManager:
                 "tree": tree_text
             }
 
+    async def _is_contenteditable_locator(self, locator) -> bool:
+        """Return True if *locator* (or a nested editable descendant) is contenteditable."""
+        eval_fn = getattr(locator, "evaluate", None)
+        if not callable(eval_fn):
+            return False
+        try:
+            res = await eval_fn(
+                """el => {
+                    if (!el) return false;
+                    if (el.isContentEditable) return true;
+                    const ce = el.getAttribute && el.getAttribute('contenteditable');
+                    if (ce !== null && ce !== undefined && ['true', '', 'plaintext-only'].includes(ce.toLowerCase())) {
+                        return true;
+                    }
+                    if (el.querySelector && el.querySelector('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')) {
+                        return true;
+                    }
+                    return false;
+                }"""
+            )
+            return res is True
+        except Exception:
+            return False
+
+    async def _fast_fill_contenteditable_async(self, locator, text: str) -> None:
+        """Fast-fill a contenteditable element without slow per-character typing.
+
+        Focuses the editable target, selects any existing text via DOM Range/Selection,
+        inserts *text* in one atomic ``keyboard.insert_text`` call, and falls back to
+        ``document.execCommand('insertText')`` / ``textContent`` + ``InputEvent('input')``
+        + ``Event('change')`` dispatch if the editor does not reflect the insertion.
+        """
+        # Focus the actual editable node and select existing contents so new text replaces it
+        try:
+            await locator.evaluate(
+                """el => {
+                    const target = (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') !== null))
+                        ? el
+                        : (el.querySelector ? el.querySelector('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]') : null) || el;
+                    if (typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                    try {
+                        const range = document.createRange();
+                        range.selectNodeContents(target);
+                        const sel = window.getSelection();
+                        if (sel) {
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
+                    } catch (e) {}
+                }"""
+            )
+        except Exception:
+            pass
+
+        inserted = False
+        keyboard = getattr(self._active_page, "keyboard", None)
+        insert_text_fn = getattr(keyboard, "insert_text", None) if keyboard is not None else None
+        if callable(insert_text_fn):
+            try:
+                if not text:
+                    press_fn = getattr(keyboard, "press", None)
+                    if callable(press_fn):
+                        await press_fn("Backspace")
+                else:
+                    await insert_text_fn(text)
+                inserted = True
+            except Exception as exc:
+                logger.debug(f"BrowserManager: keyboard.insert_text on contenteditable failed, using DOM fallback: {exc}")
+                inserted = False
+
+        # Verify the contenteditable received the text; fall back to execCommand/textContent + input event
+        needs_fallback = not inserted
+        if inserted and text:
+            try:
+                current_text = await locator.evaluate(
+                    """el => {
+                        const target = (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') !== null))
+                            ? el
+                            : (el.querySelector ? el.querySelector('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]') : null) || el;
+                        return (target.innerText || target.textContent || '');
+                    }"""
+                )
+                if isinstance(current_text, str) and not current_text.strip():
+                    needs_fallback = True
+            except Exception:
+                pass
+
+        if needs_fallback:
+            await locator.evaluate(
+                """(el, value) => {
+                    const target = (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') !== null))
+                        ? el
+                        : (el.querySelector ? el.querySelector('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]') : null) || el;
+                    if (typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                    try {
+                        const range = document.createRange();
+                        range.selectNodeContents(target);
+                        const sel = window.getSelection();
+                        if (sel) {
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
+                    } catch (e) {}
+
+                    let ok = false;
+                    try {
+                        if (typeof document.execCommand === 'function') {
+                            ok = document.execCommand('insertText', false, value);
+                        }
+                    } catch (e) {
+                        ok = false;
+                    }
+
+                    if (!ok || (value && !(target.innerText || target.textContent || '').trim())) {
+                        target.textContent = value;
+                    }
+
+                    try {
+                        target.dispatchEvent(new InputEvent('input', {
+                            bubbles: true,
+                            cancelable: true,
+                            data: value,
+                            inputType: 'insertText'
+                        }));
+                    } catch (e) {
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    target.dispatchEvent(new Event('change', { bubbles: true }));
+                }""",
+                text,
+            )
+
     def type_text(self, element_id: int, text: str, press_enter: bool = False, instant: bool = False) -> Any:
         self._reset_idle_watchdog()
         return self._run_async(self._type_text_async(element_id, text, press_enter, instant))
@@ -1193,7 +1665,11 @@ class BrowserManager:
 
             await locator.focus(timeout=self.action_timeout_ms)
 
-            if self.is_humanize and not instant:
+            is_contenteditable = await self._is_contenteditable_locator(locator)
+
+            if is_contenteditable and (instant or not self.is_humanize):
+                await self._fast_fill_contenteditable_async(locator, text)
+            elif self.is_humanize and not instant:
                 # Type with natural keystroke jitter
                 for ch in text:
                     await self._active_page.keyboard.type(ch)
@@ -1220,14 +1696,18 @@ class BrowserManager:
 
     async def _upload_async(self, file_path: str, element_id: Optional[int] = None) -> Any:
         """Uploads a local file directly into a file input or via file chooser dialog."""
+        from core.whatsapp_daemon import validate_outbound_file_path
+
+        real_path, path_err = validate_outbound_file_path(
+            file_path,
+            agent_id=self.agent_id,
+            agent_name=self.agent_name,
+            max_bytes=100 * 1024 * 1024,
+        )
+        if path_err is not None or not real_path:
+            return {"error": path_err or f"Upload denied for '{file_path}'"}
+
         await self._ensure_browser_async()
-
-        expanded_path = os.path.abspath(os.path.expanduser(file_path))
-        if not os.path.exists(expanded_path):
-            return {"error": f"File not found at '{file_path}' (expanded: '{expanded_path}')"}
-
-        if not os.path.isfile(expanded_path):
-            return {"error": f"Path is not a regular file: '{expanded_path}'"}
 
         try:
             if element_id is not None:
@@ -1241,7 +1721,7 @@ class BrowserManager:
                 input_type = await locator.evaluate("el => el.getAttribute('type') || ''")
 
                 if tag_name == "input" and input_type.lower() == "file":
-                    await locator.set_input_files(expanded_path)
+                    await locator.set_input_files(real_path)
                 else:
                     # Target is an upload button or dropzone that triggers native file chooser
                     try:
@@ -1255,12 +1735,12 @@ class BrowserManager:
                             else:
                                 await locator.click(timeout=self.action_timeout_ms)
                         file_chooser = await fc_info.value
-                        await file_chooser.set_files(expanded_path)
+                        await file_chooser.set_files(real_path)
                     except Exception as chooser_err:
                         # Fallback: find any file input on the page
                         file_inputs = self._active_page.locator('input[type="file"]')
                         if await file_inputs.count() > 0:
-                            await file_inputs.first.set_input_files(expanded_path)
+                            await file_inputs.first.set_input_files(real_path)
                         else:
                             raise chooser_err
             else:
@@ -1272,11 +1752,11 @@ class BrowserManager:
                         "error": "No file input (<input type='file'>) found on the page to receive the file. Try targeting an upload button element_id.",
                         "tree": tree_text
                     }
-                await file_inputs.first.set_input_files(expanded_path)
+                await file_inputs.first.set_input_files(real_path)
 
             await asyncio.sleep(0.5)
             tree_text, _ = await self._extract_pruned_tree_async()
-            return f"Successfully uploaded '{os.path.basename(expanded_path)}'. Current page state:\n\n{tree_text}"
+            return f"Successfully uploaded '{os.path.basename(real_path)}'. Current page state:\n\n{tree_text}"
         except Exception as e:
             tree_text, _ = await self._extract_pruned_tree_async()
             return {
@@ -1490,9 +1970,22 @@ class BrowserManager:
     async def _extract_content_async(self, mode: str = "markdown") -> str:
         await self._ensure_browser_async()
         try:
+            html = await self._active_page.content()
             if mode.lower() == "html":
-                return await self._active_page.content()
-            return await self._active_page.evaluate(DOM_MARKDOWN_SCRIPT)
+                return html
+            try:
+                from core.web_markdown import html_to_markdown
+
+                return html_to_markdown(
+                    html,
+                    base_url=self._active_page.url or "",
+                    mode="full",
+                )
+            except Exception as conv_exc:
+                logger.debug(
+                    f"BrowserManager: html_to_markdown fallback to DOM_MARKDOWN_SCRIPT: {conv_exc}"
+                )
+                return await self._active_page.evaluate(DOM_MARKDOWN_SCRIPT)
         except Exception as e:
             return f"Error extracting content: {e}"
 
@@ -1583,7 +2076,7 @@ class BrowserManager:
                     shutil.rmtree(screenshot_dir, ignore_errors=True)
                     os.makedirs(screenshot_dir, exist_ok=True)
 
-                # Clear Camoufox internal HTTP cache and startup cache
+                # Clear Camoucat internal HTTP cache and startup cache
                 data_dir = paths.get_browser_data_dir(self.agent_id)
                 for sub in ["cache2", "startupCache"]:
                     sdir = os.path.join(data_dir, sub)
@@ -1609,7 +2102,7 @@ class BrowserManager:
             if os.path.exists(cache_dir):
                 CacheManager.clear_expired(cache_dir, max_age_days=max_age_days, recursive=True)
 
-            # 3. Prune Camoufox internal HTTP cache and startup cache in browser_data
+            # 3. Prune Camoucat internal HTTP cache and startup cache in browser_data
             data_dir = paths.get_browser_data_dir(self.agent_id)
             for sub_name in ["cache2", "startupCache"]:
                 sub_dir = os.path.join(data_dir, sub_name)

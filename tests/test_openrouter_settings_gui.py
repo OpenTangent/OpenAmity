@@ -123,33 +123,40 @@ def test_openrouter_provider_and_model_dropdown_filter(settings_panel, monkeypat
     sm = SettingsManager(agent_id="test_filter_agent")
     panel.settings = sm
 
+    cached_models = SettingsPanelWidget._load_cached_openrouter_models()
+    expected_google = [m.split("/", 1)[1] for m in cached_models if m.startswith("google/")]
+    expected_anthropic = [m.split("/", 1)[1] for m in cached_models if m.startswith("anthropic/")]
+    assert len(expected_google) >= 2
+    assert len(expected_anthropic) >= 1
+    target_google = "gemini-4-neon" if "gemini-4-neon" in expected_google else expected_google[0]
+
     # 1. Filter primary model by switching provider to google
     panel.ui_openrouter_provider.setCurrentText("google")
     google_models = [panel.ui_openrouter_model.itemText(i) for i in range(panel.ui_openrouter_model.count())]
-    assert "gemini-2.5-flash" in google_models
-    assert "gemini-2.5-pro" in google_models
+    assert target_google in google_models
+    assert expected_google[0] in google_models
     assert "claude-3.7-sonnet" not in google_models
     assert "Custom..." in google_models
 
-    # Select gemini-2.5-flash
-    panel.ui_openrouter_model.setCurrentText("gemini-2.5-flash")
+    # Select target Google model
+    panel.ui_openrouter_model.setCurrentText(target_google)
     assert panel.ui_openrouter_custom_model.isHidden()
 
     # 2. Filter light model by switching provider to anthropic
     panel.ui_openrouter_light_provider.setCurrentText("anthropic")
     anthropic_lights = [panel.ui_openrouter_light_model.itemText(i) for i in range(panel.ui_openrouter_light_model.count())]
-    assert "claude-haiku-4.5" in anthropic_lights or "claude-3.5-haiku" in anthropic_lights
+    target_light = "claude-haiku-4.5" if "claude-haiku-4.5" in anthropic_lights else expected_anthropic[0]
+    assert target_light in anthropic_lights
     assert "gpt-4o-mini" not in anthropic_lights
     assert "Custom..." in anthropic_lights
 
     # Select anthropic light model
-    target_light = "claude-haiku-4.5" if "claude-haiku-4.5" in anthropic_lights else "claude-3.5-haiku"
     panel.ui_openrouter_light_model.setCurrentText(target_light)
     assert panel.ui_openrouter_custom_light_model.isHidden()
 
     # Save settings and verify full slugs are persisted
     panel._save_openrouter_model_controls()
-    assert sm.get("core.openrouter.model") == "google/gemini-2.5-flash"
+    assert sm.get("core.openrouter.model") == f"google/{target_google}"
     assert sm.get("core.openrouter.light-model") == f"anthropic/{target_light}"
 
     # Reload into a freshly-reset panel and verify both dropdowns restore correctly
@@ -158,7 +165,7 @@ def test_openrouter_provider_and_model_dropdown_filter(settings_panel, monkeypat
     panel._load_openrouter_model_controls()
 
     assert panel.ui_openrouter_provider.currentText() == "google"
-    assert panel.ui_openrouter_model.currentText() == "gemini-2.5-flash"
+    assert panel.ui_openrouter_model.currentText() == target_google
     assert panel.ui_openrouter_light_provider.currentText() == "anthropic"
     assert panel.ui_openrouter_light_model.currentText() == target_light
 

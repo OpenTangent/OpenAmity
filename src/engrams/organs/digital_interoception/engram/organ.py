@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 from core.cognitive_organ import InteroceptionProvider, OrganContext
 from core.interoception import (
+    DEFAULT_GOAL_STALL_DAYS,
     DEFAULT_PRED_ERROR_MAX_AGE_DAYS,
     DEFAULT_STALE_STM_HOURS,
     DEFAULT_WAKE_LINE_MAX_CHARS,
@@ -131,12 +132,29 @@ class DigitalInteroceptionOrgan(InteroceptionProvider):
         dup_cmds = rt.get_duplicate_command_count()
         traj_data = rt.get_trajectory_snapshot()
         stm_items = rt.get_short_term_memories()
+        pulse_momentum = None
+        try:
+            if hasattr(rt, "get_pulse_momentum_snapshot"):
+                pm_raw = rt.get_pulse_momentum_snapshot()
+                if isinstance(pm_raw, dict):
+                    pulse_momentum = pm_raw
+        except Exception:
+            pulse_momentum = None
+        raw_stall_days = rt.get_setting("core.trajectory.stall_days", DEFAULT_GOAL_STALL_DAYS)
+        try:
+            stall_days_default = float(
+                DEFAULT_GOAL_STALL_DAYS if raw_stall_days is None else raw_stall_days
+            )
+        except (TypeError, ValueError):
+            stall_days_default = DEFAULT_GOAL_STALL_DAYS
         dim_stagnation = compute_stagnation_dimension(
             duplicate_command_count=dup_cmds,
             trajectory_data=traj_data if isinstance(traj_data, dict) else {},
             short_term_memories=stm_items if isinstance(stm_items, list) else [],
             stale_stm_hours=float(stale_stm_hours or DEFAULT_STALE_STM_HOURS),
             stalled_inquiries=inquiry_telemetry["stalled_count"],
+            pulse_momentum=pulse_momentum,
+            stall_days_default=stall_days_default,
         )
 
         # 5. Instrument & Channel Health

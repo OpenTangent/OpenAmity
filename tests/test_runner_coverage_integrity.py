@@ -59,7 +59,7 @@ def test_all_engram_subtrees_mapped_in_changed_resolver():
         for d in pillar_dir.iterdir()
         if d.is_dir() and d.name != "__pycache__"
     )
-    assert len(engram_dirs) >= 49, f"Expected >= 49 built-in Engrams, found {len(engram_dirs)}"
+    assert len(engram_dirs) >= 48, f"Expected >= 48 built-in Engrams, found {len(engram_dirs)}"
 
     unmapped = []
     for ed in engram_dirs:

@@ -217,6 +217,24 @@ def normalize_gemini_voice_models(voice_models) -> list:
     return normalized
 
 
+def resolve_gemini_voice_models(settings: Any) -> List[str]:
+    """Resolves ordered Gemini TTS model list, honoring explicit `core.tts.gemini.tts-model` first."""
+    raw_voice_models = (
+        settings.get("core.gemini.voice-models", list(DEFAULT_GEMINI_VOICE_MODELS))
+        if settings is not None
+        else list(DEFAULT_GEMINI_VOICE_MODELS)
+    )
+    normalized = normalize_gemini_voice_models(raw_voice_models)
+    preferred = ""
+    if settings is not None:
+        preferred = str(settings.get("core.tts.gemini.tts-model", "") or "").strip()
+    if preferred:
+        preferred = GEMINI_VOICE_MODEL_ALIAS_MAP.get(preferred, preferred)
+        ordered = [preferred] + [m for m in normalized if m != preferred]
+        return ordered
+    return normalized
+
+
 def build_gemini_tts_prompt(settings, agent_id: str, text: str, somatic_text: str = "") -> str:
     """Formats the TTS prompt cleanly using natural positive direction without markdown scaffolding."""
     override_prompt = settings.get("core.tts.gemini.override-prompt", False) if settings else False
@@ -419,12 +437,7 @@ class GeminiTTSWorker(BaseTTSWorker):
         if somatic_text is None:
             somatic_text = read_somatic_demeanor(self.agent_id)
 
-        raw_voice_models = (
-            settings.get("core.gemini.voice-models", list(DEFAULT_GEMINI_VOICE_MODELS))
-            if settings is not None
-            else list(DEFAULT_GEMINI_VOICE_MODELS)
-        )
-        voice_models = normalize_gemini_voice_models(raw_voice_models)
+        voice_models = resolve_gemini_voice_models(settings)
         client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(api_version="v1beta"),
@@ -516,6 +529,23 @@ class GeminiTTSWorker(BaseTTSWorker):
             raise RuntimeError("GEMINI_TTS_API_KEY or GEMINI_API_KEY is not configured.")
         return synthesize_gemini_voice_sample(api_key, voice_name, style=style, text=text)
 
+    @classmethod
+    def fetch_available_models(cls, api_key: str = None) -> List[str]:
+        """Queries Google GenAI's models.list() endpoint for Gemini TTS models."""
+        if not api_key or not str(api_key).strip():
+            raise ValueError("Gemini API key is required to fetch available voice models.")
+        client = genai.Client(api_key=str(api_key).strip())
+        models = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            if "tts" in name.lower():
+                models.append(name)
+        sorted_models = sorted(list(set(models)), key=lambda s: s.lower())
+        logger.info(f"Successfully fetched {len(sorted_models)} TTS models from Gemini catalog.")
+        return sorted_models
+
 
 def synthesize_gemini_voice_sample(api_key: str, voice_name: str, style: str = "", text: str = "") -> bytes:
     """Synthesizes a short audition audio sample using gemini-3.8-flash-tts."""
@@ -562,3 +592,4 @@ def synthesize_gemini_voice_sample(api_key: str, voice_name: str, style: str = "
                             wf.writeframes(raw_data)
                         return buf.getvalue()
     return b""
+

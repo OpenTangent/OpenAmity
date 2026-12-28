@@ -98,10 +98,10 @@ def test_openrouter_worker_start_stop_session(monkeypatch, tmp_path):
         assert worker.running is False
         assert worker.history == []
 
-        # Test low-token model selection (should default to gpt-6-luna)
+        # Test low-token model selection (should default to openai/gpt-6-luna)
         with patch.object(SettingsManager, "get", lambda self, key, default=None: True if key == "core.low-token-mode" else default):
             worker.start_session(system_instruction="Low token session")
-            assert worker.current_model == "gpt-6-luna"
+            assert worker.current_model == "openai/gpt-6-luna"
             worker.stop_session()
 
 
@@ -651,7 +651,7 @@ def test_openrouter_worker_reconcile_tool_calls_spacer_for_pulse_turn(monkeypatc
         # The history should now be: user -> assistant -> tool -> assistant (spacer) -> user (pulse)
         roles = [m["role"] for m in worker.history]
         assert roles == ["user", "assistant", "tool", "assistant", "user"]
-        assert worker.history[3]["content"] == ""
+        assert worker.history[3]["content"] == "(continued)"
         assert worker.history[4]["content"] == "[AGENT_PULSE] Scheduled routine"
 
 
@@ -825,6 +825,719 @@ def test_openrouter_record_unsupported_audio_model():
     # Simulate recording it explicitly
     OpenRouterWorker.record_unsupported_audio_model(model_name)
     assert OpenRouterWorker.model_supports_audio_input(model_name) is False
+
+
+def test_openrouter_normalize_model_name_new_vendor_prefixes():
+    assert _normalize_model_name("glm-4.5") == "z-ai/glm-4.5"
+    assert _normalize_model_name("grok-3") == "x-ai/grok-3"
+    assert _normalize_model_name("kimi-k2") == "moonshotai/kimi-k2"
+    assert _normalize_model_name("minimax-m1") == "minimax/minimax-m1"
+    assert _normalize_model_name("gemma-3-27b") == "google/gemma-3-27b"
+    # Existing mappings preserved
+    assert _normalize_model_name("MiMo-V2.6-Pro") == "xiaomi/mimo-v2.6-pro"
+    assert _normalize_model_name("gpt-6-luna") == "openai/gpt-6-luna"
+    assert _normalize_model_name("claude-opus-5.5") == "anthropic/claude-opus-5.5"
+    assert _normalize_model_name("deepseek-v3.2") == "deepseek/deepseek-v3.2"
+    assert _normalize_model_name("gemini-4-neon") == "google/gemini-4-neon"
+    assert _normalize_model_name("qwen-plus") == "qwen/qwen-plus"
+
+
+def test_openrouter_deterministic_tool_and_schema_sorting(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_sort")
+        tools = [
+            {
+                "name": "Zebra_tool",
+                "description": "Z",
+                "parameters": {
+                    "required": ["b"],
+                    "type": "OBJECT",
+                    "properties": {
+                        "z_prop": {"description": "z", "type": "STRING"},
+                        "a_prop": {"type": "INTEGER", "description": "a"},
+                    },
+                },
+            },
+            {
+                "name": "Alpha_tool",
+                "description": "A",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+        ]
+        worker.start_session(system_instruction="Sys", tools=tools)
+
+        assert [t["function"]["name"] for t in worker.openai_tools] == ["Alpha_tool", "Zebra_tool"]
+        zebra_params = worker.openai_tools[1]["function"]["parameters"]
+        assert list(zebra_params.keys()) == ["properties", "required", "type"]
+        assert list(zebra_params["properties"].keys()) == ["a_prop", "z_prop"]
+        assert list(zebra_params["properties"]["a_prop"].keys()) == ["description", "type"]
+
+
+def test_openrouter_reasoning_details_preserved_across_multiturn_tool_calls(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_rd_roundtrip")
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        def _make_chunk(*, reasoning=None, rd=None, content=None, tool_calls=None):
+            ch = MagicMock()
+            ch.usage = None
+            ch.choices = [MagicMock()]
+            ch.choices[0].message = None
+            ch.choices[0].delta = MagicMock()
+            ch.choices[0].delta.reasoning = reasoning
+            ch.choices[0].delta.reasoning_content = None
+            ch.choices[0].delta.reasoning_details = rd
+            ch.choices[0].delta.content = content
+            ch.choices[0].delta.tool_calls = tool_calls
+            return ch
+
+        tc1 = MagicMock()
+        tc1.index = 0
+        tc1.id = "call_sig_1"
+        tc1.function = MagicMock(name="Status_check", arguments='{"ok": true}')
+
+        # Simulate:
+        # 1) Anthropic text + signature across 2 chunks (plus delta.reasoning also set!)
+        # 2) Gemini/OpenAI encrypted reasoning blob with index=1, id, format, data/encrypted
+        chunks = [
+            _make_chunk(
+                reasoning="Step 1. ",
+                rd=[{"type": "reasoning.text", "index": 0, "format": "anthropic-claude-v1", "text": "Step 1. "}],
+            ),
+            _make_chunk(
+                reasoning="Step 2.",
+                rd=[
+                    {"type": "reasoning.text", "index": 0, "text": "Step 2.", "signature": "sig_abc_123"},
+                    {
+                        "type": "reasoning.encrypted",
+                        "index": 1,
+                        "id": "rs_enc_1",
+                        "format": "google-gemini-v1",
+                        "data": "ENC_BLOB_PART1",
+                        "encrypted": "ENC_RAW",
+                    },
+                ],
+                tool_calls=[tc1],
+            ),
+        ]
+
+        captured_calls = []
+
+        def _fake_create(**kwargs):
+            import copy
+            captured_calls.append(copy.deepcopy(kwargs))
+            if len(captured_calls) == 1:
+                return chunks
+            return [_make_chunk(content="Final answer after tool.")]
+
+        worker.client.chat.completions.create = MagicMock(side_effect=_fake_create)
+
+        worker._process_thought(prompt="Run check")
+        assert len(worker.history) == 2
+        assistant_msg = worker.history[-1]
+        assert assistant_msg["reasoning"] == "Step 1. Step 2."
+        assert "reasoning_details" in assistant_msg
+        assert assistant_msg["reasoning_details"] == [
+            {
+                "type": "reasoning.text",
+                "index": 0,
+                "format": "anthropic-claude-v1",
+                "text": "Step 1. Step 2.",
+                "signature": "sig_abc_123",
+            },
+            {
+                "type": "reasoning.encrypted",
+                "index": 1,
+                "id": "rs_enc_1",
+                "format": "google-gemini-v1",
+                "data": "ENC_BLOB_PART1",
+                "encrypted": "ENC_RAW",
+            },
+        ]
+
+        # Now send tool response and verify reasoning_details round-trips intact in messages
+        def _sync_thread(target, args=(), kwargs=None, daemon=None):
+            m = MagicMock()
+            m.start = lambda: target(*args, **(kwargs or {}))
+            return m
+
+        with patch("threading.Thread", side_effect=_sync_thread):
+            worker.send_function_response("Status_check", {"status": "ok"})
+
+        assert len(captured_calls) == 2
+        sent_messages = captured_calls[1]["messages"]
+        sent_assistant = [m for m in sent_messages if m.get("role") == "assistant"][0]
+        assert sent_assistant["reasoning_details"] == assistant_msg["reasoning_details"]
+        assert sent_assistant["reasoning"] == "Step 1. Step 2."
+
+
+def test_openrouter_multiprovider_prompt_caching(monkeypatch, tmp_path):
+    from core.prompt_context import MEMORY_BEGIN, MEMORY_END
+    import copy
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+    sys_prompt = f"Static Soul Jar\n\n{MEMORY_BEGIN}\nDynamic Mem\n{MEMORY_END}"
+    tools = [
+        {"name": "B_tool", "description": "B", "parameters": {}},
+        {"name": "A_tool", "description": "A", "parameters": {}},
+    ]
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_mp_cache")
+
+        def _run_for(model_slug):
+            worker.settings.set("core.openrouter.model", model_slug)
+            worker.settings.save()
+            worker.start_session(system_instruction=sys_prompt, tools=tools, clear_history=True)
+            captured = {}
+
+            def _fake_create(**kwargs):
+                captured.update(copy.deepcopy(kwargs))
+                ch = MagicMock()
+                ch.usage = None
+                ch.choices = [MagicMock()]
+                ch.choices[0].message = None
+                ch.choices[0].delta = MagicMock(
+                    reasoning=None, reasoning_content=None, reasoning_details=None, content="OK", tool_calls=None
+                )
+                return [ch]
+
+            worker.client.chat.completions.create = MagicMock(side_effect=_fake_create)
+            worker._process_thought(prompt="Hi")
+            return captured
+
+        # 1. Anthropic: 1h static prefix, 1h last tool, top-level cache_control, worker.openai_tools untouched
+        ant = _run_for("anthropic/claude-opus-5.5")
+        assert ant["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+        assert "cache_control" not in ant["messages"][0]["content"][1]
+        assert "cache_control" not in ant["tools"][0]
+        assert ant["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+        assert "cache_control" not in worker.openai_tools[1]
+        assert ant["extra_body"]["cache_control"] == {"type": "ephemeral"}
+
+        # 2. Gemini: first system message has ONLY cached static prefix; dynamic tail is in separate message
+        gem = _run_for("google/gemini-4-neon")
+        assert gem["messages"][0]["role"] == "system"
+        assert isinstance(gem["messages"][0]["content"], list)
+        assert len(gem["messages"][0]["content"]) == 1
+        assert gem["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert MEMORY_BEGIN not in gem["messages"][0]["content"][0]["text"]
+        assert gem["messages"][1]["role"] == "system"
+        assert MEMORY_BEGIN in gem["messages"][1]["content"]
+        assert gem["messages"][2]["role"] == "user"
+        assert "cache_control" not in gem["extra_body"]
+
+        # 3. Qwen explicit-cache models & deepseek/deepseek-v3.2 get cache_control on static prefix
+        for slug in ("qwen/qwen3-max", "qwen/qwen3.6-plus", "qwen/qwen3-coder-flash", "deepseek/deepseek-v3.2"):
+            res = _run_for(slug)
+            assert res["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+            assert "cache_control" not in res["messages"][0]["content"][1]
+
+        # Qwen snapshot endpoints do NOT get cache_control
+        for snap_slug in ("qwen/qwen3-max-02-15", "qwen/qwen3.6-plus-02-23"):
+            res_snap = _run_for(snap_slug)
+            assert isinstance(res_snap["messages"][0]["content"], str)
+
+        # 4. OpenAI: prompt_cache_key for all openai/*, prompt_cache_options only for GPT-5.6+/6.x
+        oai_old = _run_for("openai/gpt-4o")
+        assert oai_old["extra_body"]["prompt_cache_key"] == worker._openrouter_session_id
+        assert oai_old["extra_body"]["session_id"] == worker._openrouter_session_id
+        assert "prompt_cache_options" not in oai_old["extra_body"]
+
+        for slug_56 in ("openai/gpt-5.6-terra", "openai/gpt-6-astra"):
+            oai_new = _run_for(slug_56)
+            assert oai_new["extra_body"]["prompt_cache_key"] == worker._openrouter_session_id
+            assert oai_new["extra_body"]["prompt_cache_options"] == {"mode": "implicit", "ttl": "30m"}
+
+
+def test_openrouter_disable_reasoning_in_main_session_and_ephemeral_calls(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_ephemeral_optout")
+        worker.settings.set("core.openrouter.model", "openai/gpt-6-luna")
+        worker.settings.set("core.openrouter.light-model", "openai/gpt-6-luna")
+        worker.settings.save()
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        # 1. Main session with thinking_level="off" -> reasoning.effort == "none"
+        captured_main = {}
+
+        def _fake_stream(**kwargs):
+            captured_main.update(kwargs)
+            ch = MagicMock()
+            ch.usage = None
+            ch.choices = [MagicMock()]
+            ch.choices[0].message = None
+            ch.choices[0].delta = MagicMock(
+                reasoning=None, reasoning_content=None, reasoning_details=None, content="Done", tool_calls=None
+            )
+            return [ch]
+
+        worker.client.chat.completions.create = MagicMock(side_effect=_fake_stream)
+        for off_level in ("off", "none", "disabled"):
+            with patch(
+                "core.cognitive_tiers.resolve_provider_tier_config",
+                return_value={
+                    "tier": "custom",
+                    "model": "openai/gpt-6-luna",
+                    "light_model": "openai/gpt-6-luna",
+                    "thinking_level": off_level,
+                    "is_low_token": False,
+                },
+            ):
+                worker._process_thought(prompt="Quick reply")
+            assert captured_main["extra_body"]["reasoning"] == {"effort": "none"}
+
+        # 2. run_ephemeral_deliberation on GPT-6 passes mode=explicit, no cache_control, and effort=none for low budget
+        captured_eph = {}
+
+        def _fake_eph(**kwargs):
+            captured_eph.update(kwargs)
+            resp = MagicMock()
+            resp.usage = None
+            resp.choices = [MagicMock(message=MagicMock(content="Brief"))]
+            return resp
+
+        worker.client.chat.completions.create = MagicMock(side_effect=_fake_eph)
+        res = worker.run_ephemeral_deliberation("sys", "usr", model_override="openai/gpt-6-luna", max_tokens=150)
+        assert res["text"] == "Brief"
+        assert captured_eph["extra_body"]["reasoning"] == {"effort": "none"}
+        assert captured_eph["extra_body"]["prompt_cache_options"] == {"mode": "explicit"}
+        assert "cache_control" not in captured_eph["extra_body"]
+
+        # 3. reformulate_query on GPT-6 disables reasoning and opts out of implicit cache writes
+        captured_ref = {}
+
+        def _fake_ref(**kwargs):
+            captured_ref.update(kwargs)
+            resp = MagicMock()
+            resp.choices = [MagicMock(message=MagicMock(content="Standalone query"))]
+            return resp
+
+        worker.client.chat.completions.create = MagicMock(side_effect=_fake_ref)
+        rewritten = worker.reformulate_query("it?", [("User", "Topic")])
+        assert rewritten == "Standalone query"
+        assert captured_ref["extra_body"]["reasoning"] == {"effort": "none"}
+        assert captured_ref["extra_body"]["prompt_cache_options"] == {"mode": "explicit"}
+        assert "cache_control" not in captured_ref["extra_body"]
+
+
+def test_openrouter_reconcile_never_inserts_empty_assistant_content(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_no_empty_spacer")
+        worker.start_session(system_instruction="Sys")
+        worker.history = [
+            {"role": "assistant", "content": None},
+            {"role": "user", "content": [{"type": "text", "text": "Part 1"}]},
+            {"role": "user", "content": "Part 2"},
+        ]
+        worker._reconcile_tool_calls()
+
+        assistant_msgs = [m for m in worker.history if m.get("role") == "assistant"]
+        assert len(assistant_msgs) == 2
+        for m in assistant_msgs:
+            assert isinstance(m.get("content"), str) and m["content"].strip() != ""
+
+
+def test_openrouter_content_filter_zero_tokens_and_reasoning_only_emits_error_not_thought(
+    monkeypatch, tmp_path, caplog
+):
+    from types import SimpleNamespace
+    import logging
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_content_filter")
+        worker.settings.set("core.openrouter.model", "anthropic/claude-opus-4.6")
+        worker.settings.save()
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        # Case 1: 0 output tokens, HTTP 200 SSE ending with finish_reason='content_filter'
+        zero_chunk = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=0, total_tokens=100),
+            choices=[
+                SimpleNamespace(
+                    finish_reason="content_filter",
+                    model_extra={"native_finish_reason": "refusal"},
+                    delta=SimpleNamespace(
+                        reasoning=None, reasoning_content=None, reasoning_details=None, content=None, tool_calls=None
+                    ),
+                )
+            ],
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[zero_chunk])
+
+        thoughts = []
+        errors = []
+        worker.thought_received.connect(lambda t, f: thoughts.append((t, f)))
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        with caplog.at_level(logging.WARNING):
+            worker._process_thought(prompt="Trigger filter with 0 tokens")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "filtered/refused" in errors[0].lower()
+        assert "anthropic/claude-opus-4.6" in errors[0]
+        assert "finish_reason=content_filter" in errors[0]
+        assert "native_finish_reason=refusal" in errors[0]
+        assert worker.is_processing is False
+        assert worker.last_turn_refused is True
+        assert worker.last_finish_reason == "content_filter"
+        assert worker.last_native_finish_reason == "refusal"
+        assert worker.history == []  # rolled back cleanly
+        assert any(
+            "finish_reason=content_filter" in rec.message
+            and "native_finish_reason=refusal" in rec.message
+            and "output_tokens=0" in rec.message
+            for rec in caplog.records
+        )
+
+        # Case 2: ~40 reasoning tokens before filter triggers, 0 content, 0 tool calls
+        caplog.clear()
+        thoughts.clear()
+        errors.clear()
+        r_chunk1 = SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason=None,
+                    delta=SimpleNamespace(
+                        reasoning="Thinking briefly before upstream filter trips...",
+                        reasoning_content=None,
+                        reasoning_details=None,
+                        content=None,
+                        tool_calls=None,
+                    ),
+                )
+            ],
+        )
+        r_chunk2 = SimpleNamespace(
+            usage=SimpleNamespace(
+                prompt_tokens=200,
+                completion_tokens=42,
+                total_tokens=242,
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=42),
+            ),
+            choices=[
+                SimpleNamespace(
+                    finish_reason="content_filter",
+                    delta=SimpleNamespace(
+                        reasoning=None, reasoning_content=None, reasoning_details=None, content="", tool_calls=None
+                    ),
+                )
+            ],
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[r_chunk1, r_chunk2])
+        worker._process_thought(prompt="Trigger filter after short reasoning")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "finish_reason=content_filter" in errors[0]
+        assert worker.is_processing is False
+        assert worker.last_turn_refused is True
+        assert worker.history == []
+        assert any("output_tokens=42" in rec.message for rec in caplog.records)
+
+
+def test_openrouter_content_filter_abrupt_eof_is_settled_not_retried(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_eof_after_filter")
+        worker.settings.set("core.openrouter.model", "anthropic/claude-opus-4.6")
+        worker.settings.set("core.openrouter.light-model", "openai/gpt-6-luna")
+        worker.settings.save()
+        worker.start_session(system_instruction="Sys", clear_history=True)
+        # Seed multimodal content in prior history to verify abrupt EOF after content_filter
+        # does NOT trigger multimodal-strip retry or light-model fallback.
+        worker.history = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Earlier image"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ],
+            },
+            {"role": "assistant", "content": "Noted."},
+        ]
+
+        def _abrupt_eof_stream():
+            yield SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="content_filter",
+                        model_extra={"native_finish_reason": "refusal"},
+                        delta=SimpleNamespace(
+                            reasoning=None, reasoning_content=None, reasoning_details=None, content=None, tool_calls=None
+                        ),
+                    )
+                ],
+            )
+            raise RuntimeError("peer closed connection without sending complete message body")
+
+        create_mock = MagicMock(side_effect=lambda **kwargs: _abrupt_eof_stream())
+        worker.client.chat.completions.create = create_mock
+
+        thoughts = []
+        errors = []
+        worker.thought_received.connect(lambda t, f: thoughts.append((t, f)))
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        worker._process_thought(prompt="Next prompt")
+
+        assert create_mock.call_count == 1  # No retry and no light-model fallback
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "filtered/refused" in errors[0].lower()
+        assert "finish_reason=content_filter" in errors[0]
+        assert worker.current_model == "anthropic/claude-opus-4.6"
+        assert worker.is_processing is False
+        assert len(worker.history) == 2  # Rolled back to snapshot before prompt
+
+
+def test_openrouter_native_refusal_and_delta_or_message_refusal_text(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_refusal_text")
+        worker.settings.set("core.openrouter.model", "openai/gpt-5")
+        worker.settings.save()
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        # Case 1: delta.refusal chunks + native_finish_reason='refusal' (even if finish_reason='stop')
+        chunks = [
+            SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason=None,
+                        delta=SimpleNamespace(
+                            refusal="I cannot assist ",
+                            reasoning=None,
+                            reasoning_content=None,
+                            reasoning_details=None,
+                            content=None,
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        native_finish_reason="refusal",
+                        delta=SimpleNamespace(
+                            refusal="with that request.",
+                            reasoning=None,
+                            reasoning_content=None,
+                            reasoning_details=None,
+                            content=None,
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            ),
+        ]
+        worker.client.chat.completions.create = MagicMock(return_value=chunks)
+
+        thoughts = []
+        errors = []
+        worker.thought_received.connect(lambda t, f: thoughts.append((t, f)))
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        worker._process_thought(prompt="Refused delta prompt")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "native_finish_reason=refusal" in errors[0]
+        assert "I cannot assist with that request." in errors[0]
+        assert worker.last_refusal_text == "I cannot assist with that request."
+        assert worker.last_turn_refused is True
+
+        # Case 2: message.refusal on final choice (no delta.refusal)
+        thoughts.clear()
+        errors.clear()
+        msg_refusal_chunk = SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=None,
+                    message=SimpleNamespace(refusal="Blocked by safety policy."),
+                )
+            ],
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[msg_refusal_chunk])
+        worker._process_thought(prompt="Refused message prompt")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "Blocked by safety policy." in errors[0]
+        assert worker.last_turn_refused is True
+
+
+def test_openrouter_mid_stream_error_on_chunk_and_choice(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-or-test-key-12345"):
+        worker = OpenRouterWorker(agent_id="test_or_midstream_error")
+        worker.settings.set("core.openrouter.model", "anthropic/claude-sonnet-4")
+        worker.settings.save()
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        thoughts = []
+        errors = []
+        worker.thought_received.connect(lambda t, f: thoughts.append((t, f)))
+        worker.error_occurred.connect(lambda e: errors.append(e))
+
+        # Case 1: Top-level chunk.model_extra['error'] with empty choices
+        chunk_err = SimpleNamespace(
+            usage=None,
+            choices=[],
+            model_extra={
+                "error": {
+                    "code": 502,
+                    "message": "Upstream Bedrock stream aborted",
+                    "metadata": {"provider_name": "Amazon Bedrock"},
+                }
+            },
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[chunk_err])
+        worker._process_thought(prompt="Chunk error turn")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "502" in errors[0]
+        assert "Upstream Bedrock stream aborted" in errors[0]
+        assert "Amazon Bedrock" in errors[0]
+        assert worker.is_processing is False
+        assert worker.last_turn_refused is True
+
+        # Case 2: Choice-level error with finish_reason='error'
+        thoughts.clear()
+        errors.clear()
+        choice_err = SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="error",
+                    error={"code": "provider_error", "message": "Crusoe backend disconnected"},
+                    delta=SimpleNamespace(
+                        reasoning=None, reasoning_content=None, reasoning_details=None, content="", tool_calls=None
+                    ),
+                )
+            ],
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[choice_err])
+        worker._process_thought(prompt="Choice error turn")
+
+        assert thoughts == []
+        assert len(errors) == 1
+        assert "finish_reason=error" in errors[0]
+        assert "Crusoe backend disconnected" in errors[0]
+        assert worker.is_processing is False
+        assert worker.last_turn_refused is True
+
+
+def test_orchestrator_skips_auto_nudge_and_resets_busy_on_openrouter_refusal(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from core.orchestrator import AmityOrchestrator
+
+    monkeypatch.setattr("config.paths.get_app_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path / "agents" / (aid or "default")))
+    monkeypatch.setattr(
+        "config.paths.get_mempalace_dir",
+        lambda aid: str(tmp_path / "agents" / (aid or "default") / "mempalace"),
+    )
+
+    with patch("core.audio_input.AudioService.start_initialization"), patch.object(
+        SettingsManager, "get_env", return_value="sk-or-test-key-12345"
+    ):
+        orch = AmityOrchestrator(agent_id="test_or_orch_refusal")
+        orch.settings_manager.set("core.api-provider", "openrouter")
+        orch.settings_manager.set("core.openrouter.model", "anthropic/claude-opus-4.6")
+        orch.settings_manager.save()
+        orch.init_worker()
+
+        worker = orch.cognitive_worker
+        assert isinstance(worker, OpenRouterWorker)
+        worker.start_session(system_instruction="Sys", clear_history=True)
+
+        # Simulate active user turn waiting for response
+        orch._is_user_interaction = True
+        orch._speaker_invoked_in_cycle = False
+        orch._user_turn_nudged = False
+        orch.is_thinking = True
+        orch.set_busy_state(True)
+        worker.is_processing = True
+
+        nudge_spy = MagicMock()
+        worker.send_prompt = nudge_spy
+
+        filtered_chunk = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=50, completion_tokens=15, total_tokens=65),
+            choices=[
+                SimpleNamespace(
+                    finish_reason="content_filter",
+                    model_extra={"native_finish_reason": "refusal"},
+                    delta=SimpleNamespace(
+                        reasoning="Short thought before filter",
+                        reasoning_content=None,
+                        reasoning_details=None,
+                        content=None,
+                        tool_calls=None,
+                    ),
+                )
+            ],
+        )
+        worker.client.chat.completions.create = MagicMock(return_value=[filtered_chunk])
+
+        worker._process_thought(prompt="User turn that triggers upstream filter")
+
+        # Auto-nudge must NOT fire, UI busy/thinking must cleanly reset, and warning must be surfaced
+        nudge_spy.assert_not_called()
+        assert orch._user_turn_nudged is False
+        assert worker.is_processing is False
+        assert orch.is_thinking is False
+        assert orch.is_busy is False
+        assert any(
+            sender == "System Warning" and "content_filter" in text
+            for sender, text in orch.recent_history
+        )
+
+        # Defense-in-depth: even if handle_gemini_thought is directly invoked while worker marks
+        # last_turn_refused / last_finish_reason='content_filter', orchestrator skips auto-nudge.
+        orch._is_user_interaction = True
+        orch._speaker_invoked_in_cycle = False
+        orch._user_turn_nudged = False
+        orch.is_thinking = True
+        orch.set_busy_state(True)
+        orch.handle_gemini_thought("", [])
+
+        nudge_spy.assert_not_called()
+        assert orch._user_turn_nudged is False
+        assert orch.is_thinking is False
+        assert orch.is_busy is False
+
+
 
 
 

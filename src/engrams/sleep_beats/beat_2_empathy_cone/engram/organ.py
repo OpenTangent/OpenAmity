@@ -38,8 +38,8 @@ class EmpathyConeConsolidationBeat(ConsolidationBeat):
             "prediction_error_note if an expectation was contradicted).\n"
             "   - Outer Spheres (S3..S10): If today's work affected a broader community, project, or "
             "long-term horizon, update or create the corresponding outer-sphere mirror entry and ripple_notes.\n"
-            "   - Teleological Trajectory Check: Ensure active goals carry a clear 'why' and 'sphere_level', "
-            "and link important drawers via MemPalace_link_setpoint."
+            "   - Teleological Trajectory Check: Ensure active goals carry a clear 'why', 'sphere_level', "
+            "and honest 'status' ('active'/'waiting'/'parked'), and link important drawers via MemPalace_link_setpoint."
         )
 
     def on_beat_complete(self, ctx: Any, summary: str) -> Optional[OrganOutput]:

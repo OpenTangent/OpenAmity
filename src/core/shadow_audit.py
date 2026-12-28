@@ -364,7 +364,8 @@ def _connect_sqlite_readonly(db_path: str, *, allowed_root: Optional[str] = None
         return None
 
 
-def _parse_timestamp(raw: Any) -> Optional[datetime]:
+def _parse_timestamp(raw: Any, *, naive_local: bool = False) -> Optional[datetime]:
+    """Parses ISO/epoch timestamps to UTC. Naive strings are UTC unless ``naive_local`` (legacy trajectory)."""
     if raw is None:
         return None
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
@@ -382,9 +383,11 @@ def _parse_timestamp(raw: Any) -> Optional[datetime]:
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
+            if naive_local:
+                return dt.astimezone(timezone.utc)  # naive -> interpreted in host local tz
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -935,7 +938,7 @@ def _resolve_task_fatigue(
     # 3. Timestamp proximity to somatic_state.json or telemetry.db sleep_events
     task_dt = None
     for ts_key in ("archived_at", "completed_at", "updated_at"):
-        task_dt = _parse_timestamp(task.get(ts_key))
+        task_dt = _parse_timestamp(task.get(ts_key), naive_local=True)
         if task_dt is not None:
             break
 

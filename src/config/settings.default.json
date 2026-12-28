@@ -25,7 +25,10 @@
       "image-models": [
         "gemini-3.1-flash-image",
         "gemini-3-pro-image"
-      ]
+      ],
+      "powerful-model": "gemini-3.1-pro-preview",
+      "powerful-thinking-level": "high",
+      "light-thinking-level": "low"
     },
     "claude": {
       "model": "claude-fable-5-1",
@@ -38,7 +41,10 @@
       "light-models": [
         "claude-haiku-4-5",
         "claude-sonnet-5"
-      ]
+      ],
+      "powerful-model": "claude-opus-5-5",
+      "powerful-thinking-level": "high",
+      "light-thinking-level": "low"
     },
     "chatgpt": {
       "model": "gpt-6-astra",
@@ -50,7 +56,10 @@
       ],
       "light-models": [
         "gpt-6-luna"
-      ]
+      ],
+      "powerful-model": "gpt-6-astra",
+      "powerful-thinking-level": "high",
+      "light-thinking-level": "low"
     },
     "deepseek": {
       "model": "deepseek-v4-pro",
@@ -63,7 +72,10 @@
       "light-models": [
         "deepseek-flash",
         "deepseek-v4-flash"
-      ]
+      ],
+      "powerful-model": "deepseek-v4-pro",
+      "powerful-thinking-level": "high",
+      "light-thinking-level": "low"
     },
     "openrouter": {
       "model": "MiMo-V2.6-Pro",
@@ -84,7 +96,10 @@
         "openai/gpt-4o-mini",
         "anthropic/claude-3.5-haiku",
         "openrouter/free"
-      ]
+      ],
+      "powerful-model": "anthropic/claude-3.7-sonnet",
+      "powerful-thinking-level": "high",
+      "light-thinking-level": "low"
     },
     "agent": {
       "creation-date": "",
@@ -125,7 +140,8 @@
           "profile": "A serene, youthful South African female voice. Her tone is calm, clear, and deeply intelligent.",
           "scene": "The agent, an advanced and empathetic AI, is conversing with its user in a modern, crisp, and expressive manner.",
           "directors-notes": "Speak with a gentle, rhythmic flow, blending a caring, empathetic warmth with a playful, curious undertone."
-        }
+        },
+        "tts-model": "gemini-3.8-flash-tts"
       },
       "piper": {
         "prefer-piper": true,
@@ -178,14 +194,14 @@
       "n_steps": 25,
       "prospective_min_potential": 0.25,
       "perturbation_priming": true,
-      "priming_sim_strong": 0.45,
-      "priming_sim_corroborated": 0.35,
+      "priming_sim_strong": 0.62,
+      "priming_sim_corroborated": 0.52,
       "priming_morpho_min_potential": 0.32,
       "priming_max_chars": 750,
       "search_associative_hint": true,
       "search_associative_min_potential": 0.35,
       "dialectical_surfacing_enabled": true,
-      "dialectical_min_weight": 0.40,
+      "dialectical_min_weight": 0.4,
       "superseded_damping_factor": 0.25,
       "contradicts_decay_floor_mult": 2.0,
       "max_surprise_factor": 2.5,
@@ -195,7 +211,7 @@
     "memory_budgets": {
       "sanctuary_max_chars": 4800,
       "short_term_max_chars": 2400,
-      "prospective_max_chars": 2400,
+      "prospective_max_chars": 900,
       "short_term_context_max_chars": 3200
     },
     "somatic": {
@@ -221,6 +237,13 @@
       "pred_error_max_age_days": 7.0,
       "wake_line_max_chars": 320
     },
+    "trajectory": {
+      "stall_days": 3.0,
+      "auto_ignition": true,
+      "ignition_idle_hours": 6.0,
+      "ignition_cooldown_hours": 24.0,
+      "ignition_max_zero_progress_strikes": 2
+    },
     "perception": {
       "substrate_notices_enabled": true,
       "modality_fidelity_notices": true,
@@ -230,7 +253,7 @@
     "inquiry": {
       "enabled": true,
       "max_active": 6,
-      "setpoint_weight_cap": 0.30,
+      "setpoint_weight_cap": 0.3,
       "pulse_anchor_enabled": true
     },
     "shadow_audit": {
@@ -238,7 +261,7 @@
       "chat_window": 30,
       "chatroom_window": 20,
       "archive_window": 10,
-      "fatigue_cutoff": 0.70
+      "fatigue_cutoff": 0.7
     },
     "deliberation": {
       "contemplate_max_depth": "max",
@@ -247,7 +270,7 @@
       "council_max_tokens_per_stance": 1200,
       "council_allow_heterogeneous_substrates": false,
       "council_heterogeneous_models": [],
-      "council_fatigue_cutoff": 0.70
+      "council_fatigue_cutoff": 0.7
     },
     "empathy": {
       "active_inference_enabled": true,
@@ -266,7 +289,7 @@
     },
     "salon": {
       "enabled": true,
-      "fatigue_cutoff": 0.70
+      "fatigue_cutoff": 0.7
     },
     "commons": {
       "enabled": true,
@@ -308,6 +331,25 @@
       "screenshot-max-dimension": 1024,
       "max-accessibility-nodes": 150
     },
+    "desktop": {
+      "allow_interactions": true,
+      "persist_session": true,
+      "restore_token": "",
+      "screenshot_max_dimension": 854,
+      "idle_timeout_minutes": 10,
+      "override_shortcut": "CTRL+SHIFT+Escape"
+    },
+    "media_culling": {
+      "enabled": true,
+      "ephemeral_high_water": 4,
+      "ephemeral_keep_latest": 1,
+      "preserve_zoom_pair": true,
+      "reference_keep_user_turns": 3,
+      "reference_hard_max_user_turns": 6,
+      "max_live_media_bytes": 2000000,
+      "hard_max_media_bytes": 6000000,
+      "cache_ttl_seconds": 300
+    },
     "tools": {
       "deferred_loading": true,
       "contacts": true,
@@ -335,7 +377,8 @@
       "system": true,
       "websearch": true,
       "media": true,
-      "browser": true
+      "browser": true,
+      "desktop": true
     },
     "provider_context_limits": {
       "default": {
@@ -347,6 +390,7 @@
     },
     "identity_evolution": {
       "mode": "autonomous"
-    }
+    },
+    "cognitive-tier": "balanced"
   }
 }

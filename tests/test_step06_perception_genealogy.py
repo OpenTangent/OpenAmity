@@ -479,11 +479,14 @@ def test_cull_old_media_emits_qualifier_and_updates_trace(isolated_env):
         {"role": "user", "content": "Turn 2"},
         {"role": "assistant", "content": "Reply 2"},
         {"role": "user", "content": "Turn 3"},
+        {"role": "assistant", "content": "Reply 3"},
+        {"role": "user", "content": "Turn 4"},
     ]
 
     culled = worker._cull_old_media()
     assert culled == 1
-    assert "[Media attachment automatically culled to save tokens/memory]" in worker.history[0]["content"]
+    assert "[Culled image" in worker.history[0]["content"]
+    assert "Media_read" in worker.history[0]["content"]
     assert "[Perceptual Fidelity: 1 older media attachment (image) culled from active history; do not confabulate unseen details]" in worker.history[-1]["content"]
 
     cull_info = worker.consume_media_culling()
@@ -554,10 +557,10 @@ def test_near_miss_inspection_zero_hebbian_side_effects_and_ring_buffer(isolated
     trace = json.loads(raw_json)
     pg = trace["priming_gate"]
     assert pg["fired"] is False
-    assert pg["silence_reason"] == "top_sim_0.41_below_strong_gate_0.45_uncorroborated"
+    assert pg["silence_reason"] == "top_sim_0.41_below_strong_gate_0.62_uncorroborated"
     assert pg["thresholds"] == {
-        "sim_gate_strong": 0.45,
-        "sim_gate_corroborated": 0.35,
+        "sim_gate_strong": 0.62,
+        "sim_gate_corroborated": 0.52,
         "morpho_potential_gate": 0.32,
     }
     assert len(pg["near_misses"]) == 1

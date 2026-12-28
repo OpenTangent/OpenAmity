@@ -232,8 +232,10 @@ def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env
 
     try:
         window.switch_to_agent(aid_a)
-        # Open Engram Manager via the hamburger menu action
-        window.action_engram_manager.trigger()
+        # Open Engram Manager via the Open Amity Settings sidebar panel
+        window.btn_open_amity_settings.click()
+        settings_panel = window.chatroom_sidebar.open_amity_settings_panel
+        settings_panel._agent_sub_buttons[aid_a][("agent_engram", aid_a)].click()
         qapp.processEvents()
 
         assert window.stacked_layout.currentIndex() == 3
@@ -244,8 +246,8 @@ def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env
         assert "agent_private" in panel.cards["agent_a_private_organ"].badge_trust.text()
         assert panel.cards["agent_a_private_organ"].badge_type.text() == "Mind Organ"
 
-        # Switch to Agent B directly via ChatroomSidebar button click
-        window.chatroom_sidebar.agent_buttons[aid_b].click()
+        # Switch to Agent B's Engram Manager via the Settings sidebar panel
+        settings_panel._agent_sub_buttons[aid_b][("agent_engram", aid_b)].click()
         qapp.processEvents()
 
         # Panel remains open & synchronized to Agent B; Agent A's Tier 2 Engram MUST NOT appear
@@ -254,16 +256,17 @@ def test_per_agent_isolation_on_sidebar_switch_in_main_window(qapp, isolated_env
         assert "agent_a_private_organ" not in panel.cards
         assert "agent_a_private_organ" not in panel.get_visible_engram_ids()
 
-        # Switch back to Agent A via ChatroomSidebar -> Agent A's Tier 2 Engram reappears
-        window.chatroom_sidebar.agent_buttons[aid_a].click()
+        # Switch back to Agent A via the Settings sidebar -> Agent A's Tier 2 Engram reappears
+        settings_panel._agent_sub_buttons[aid_a][("agent_engram", aid_a)].click()
         qapp.processEvents()
         assert panel.agent_id == aid_a
         assert "agent_a_private_organ" in panel.cards
 
-        # Closing panel returns to main conversation stack (index 0)
+        # Closing panel returns to main conversation stack (index 0) and closes the Settings sidebar
         panel.btn_close.click()
         qapp.processEvents()
         assert window.stacked_layout.currentIndex() == 0
+        assert not window.chatroom_sidebar.is_settings_panel_open()
     finally:
         window.close()
         qapp.processEvents()

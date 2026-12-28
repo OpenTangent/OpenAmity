@@ -79,7 +79,12 @@ class ContactsTool(Tool):
                     return "Found matches:\n" + "\n".join(output)
                 return f"No contact found for name: {name}"
 
-            return "Error: Please provide phone_number, name, or search_query to lookup."
+            unknown_keys = sorted(
+                k for k in kwargs.keys()
+                if not str(k).startswith("_") and k not in ("phone_number", "name", "search_query")
+            )
+            unk_note = f" Unrecognised parameter(s): {', '.join(unknown_keys)}." if unknown_keys else ""
+            return f"Error: Please provide phone_number, name, or search_query to lookup.{unk_note}"
 
         elif command == "list_contacts":
             contacts = self.manager.list_all()

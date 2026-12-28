@@ -472,6 +472,7 @@ class ChatroomWatchNotifier:
         if room_mode == "dialectical_salon" and salon_thread_id is not None:
             pulse_prompt = (
                 f"[CHANNEL: CHATROOM_WATCH]\n"
+                f"[AGENT IDENTIFIER: Your unique agent ID is {agent_uid}]\n"
                 f"[AGENT_PULSE] Event: Dialectical Salon turn in \"{room_name}\" "
                 f"(chatroom_id: {room_id}, thread_id: {salon_thread_id})\n"
                 f"Purpose: {room_purpose}\n"
@@ -486,6 +487,7 @@ class ChatroomWatchNotifier:
 
         pulse_prompt = (
             f"[CHANNEL: CHATROOM_WATCH]\n"
+            f"[AGENT IDENTIFIER: Your unique agent ID is {agent_uid}]\n"
             f"[AGENT_PULSE] Event: New message in chatroom \"{room_name}\" (chatroom_id: {room_id})\n"
             f"Purpose: {room_purpose}\n"
             f"Call Chatroom_unread(chatroom_id={room_id}) to review.\n\n"

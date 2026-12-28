@@ -81,15 +81,19 @@ class AudioService:
 
     def _record_loop(self):
         logging.debug("Starting recording session...")
-        with sd.InputStream(samplerate=SAMPLE_RATE, blocksize=CHUNK_SIZE, channels=1, dtype='int16', callback=self._audio_callback):
-            # Clear queue before starting
-            while not self.audio_queue.empty():
-                self.audio_queue.get()
+        try:
+            with sd.InputStream(samplerate=SAMPLE_RATE, blocksize=CHUNK_SIZE, channels=1, dtype='int16', callback=self._audio_callback):
+                # Clear queue before starting
+                while not self.audio_queue.empty():
+                    self.audio_queue.get()
 
-            self._record_and_transcribe()
-
-        self.running = False
-        logging.debug("Recording session finished.")
+                self._record_and_transcribe()
+        except Exception as e:
+            logging.error(f"Audio recording stream error: {e}", exc_info=True)
+            self.error_occurred.emit(f"Audio recording failed: {e}")
+        finally:
+            self.running = False
+            logging.debug("Recording session finished.")
 
     def _record_and_transcribe(self):
         self.listening_started.emit()
@@ -151,6 +155,11 @@ class AudioService:
             audio_data_int16 = np.concatenate(frames)
             temp_fd, temp_wav = tempfile.mkstemp(suffix=".wav")
             os.close(temp_fd)
+            try:
+                os.chmod(temp_wav, 0o600)
+            except OSError:
+                pass
+            _emitted_wav = False
             with wave.open(temp_wav, 'wb') as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)  # 16-bit
@@ -162,7 +171,7 @@ class AudioService:
             if is_low_token:
                 from .local_stt import LocalSTT
                 text = LocalSTT().transcribe(temp_wav)
-                if not text or text.startswith("Failed"):
+                if not text or text.startswith("Failed") or text.startswith("[Transcription Failed"):
                     raise Exception(f"Local STT error: {text}")
                 text = self._correct_phonetic_errors(text)
                 self.last_modality_fidelity = LocalSTT.build_fidelity_record(
@@ -173,7 +182,7 @@ class AudioService:
                 logging.info(f"Local STT transcription result: '{text}'")
                 if text and not self.abort_flag:
                     self.transcription_finished.emit(text)
-                    self.audio_prompt_ready.emit(text, temp_wav)
+                    self.audio_prompt_ready.emit(text, temp_wav); _emitted_wav = True
             else:
                 from .perception import ModalityFidelityRecord
                 self.last_modality_fidelity = ModalityFidelityRecord(
@@ -186,11 +195,18 @@ class AudioService:
                 )
                 logging.info(f"Direct multimodal audio ready at '{temp_wav}'. Emitting audio prompt.")
                 if not self.abort_flag:
-                    self.audio_prompt_ready.emit("[Voice Message]", temp_wav)
+                    self.audio_prompt_ready.emit("[Voice Message]", temp_wav); _emitted_wav = True
 
         except Exception as e:
             logging.error(f"Audio processing failed: {e}", exc_info=True)
             self.error_occurred.emit(f"Audio processing failed: {e}")
+        finally:
+            if 'temp_wav' in locals() and temp_wav and not locals().get('_emitted_wav', False):
+                try:
+                    if os.path.exists(temp_wav):
+                        os.remove(temp_wav)
+                except OSError:
+                    pass
 
     def _correct_phonetic_errors(self, text: str) -> str:
         """Fixes common phonetic misinterpretations by the tiny model."""

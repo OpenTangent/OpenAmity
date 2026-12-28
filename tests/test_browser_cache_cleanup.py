@@ -85,7 +85,7 @@ def test_browser_manager_clear_expired_cache(tmp_path):
         stale_cache.write_bytes(b"stale_cache")
         os.utime(stale_cache, (stale_time, stale_time))
 
-        # Setup Camoufox cache2/entries
+        # Setup Camoucat cache2/entries
         cache2_entries = agent_dir / "browser_data" / "cache2" / "entries"
         cache2_entries.mkdir(parents=True, exist_ok=True)
 

@@ -171,6 +171,7 @@ class ToolPipManager(QObject):
         container: QWidget,
         overlay_parent: Optional[QWidget] = None,
         parent: Optional[QObject] = None,
+        hide_sync_pips: bool = False,
     ):
         super().__init__(parent)
         self.container = container
@@ -185,6 +186,7 @@ class ToolPipManager(QObject):
         self.async_pips: List[ToolPip] = []
         self.fading_pips: List[ToolPip] = []
         self.is_active = True
+        self.hide_sync_pips = bool(hide_sync_pips)
 
         self._last_tick = time.monotonic()
         self.animation_timer = QTimer(self)
@@ -211,6 +213,21 @@ class ToolPipManager(QObject):
                 self._recalculate_sync_targets(immediate=True)
         return super().eventFilter(watched, event)
 
+    def set_hide_sync_pips(self, hidden: bool):
+        """Controls whether synchronous (top-left) tool pips are hidden; async pips always remain visible."""
+        self.hide_sync_pips = bool(hidden)
+        if self.hide_sync_pips:
+            sync_fading = [pip for pip in self.fading_pips if not pip.is_async]
+            for pip in self.sync_pips + sync_fading:
+                pip.state = "dead"
+                pip._hide_tooltip()
+                pip.hide()
+                pip.deleteLater()
+            self.sync_pips.clear()
+            if sync_fading:
+                self.fading_pips = [pip for pip in self.fading_pips if pip.is_async]
+            self._ensure_timer_running()
+
     def set_active(self, is_active: bool):
         """Controls visibility based on whether this agent's tab is currently selected."""
         self.is_active = is_active
@@ -236,6 +253,8 @@ class ToolPipManager(QObject):
         call_text: str,
         is_async: bool,
     ):
+        if not is_async and self.hide_sync_pips:
+            return
         parent_widget = self.target_parent
         pip = ToolPip(
             call_id=call_id,

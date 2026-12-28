@@ -2103,7 +2103,9 @@ class EngramManagerPanel(QWidget):
             item = self.cards_layout.takeAt(0)
             w = item.widget()
             if w is not None:
-                w.setParent(None)
+                # Hide and deleteLater without setParent(None) to avoid transient top-level
+                # windows triggering GNOME Mutter's 15s Wayland startup busy cursor.
+                w.hide()
                 w.deleteLater()
         self.cards.clear()
         self._ordered_cards.clear()

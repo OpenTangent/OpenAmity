@@ -3,6 +3,7 @@ from core.base_cognitive_worker import (
     SubstrateSnapshot,
     TurnUsage,
     compute_effective_billed_tokens,
+    get_cache_billing_multipliers,
     safe_nonneg_int,
 )
 from core.media_type import detect_mime_type
@@ -20,7 +21,6 @@ import json
 import base64
 import mimetypes
 import uuid
-from dotenv import load_dotenv
 from core.events import Signal
 from core.settings_manager import SettingsManager
 
@@ -30,13 +30,13 @@ except ImportError:
     openai = None
 
 # Load environment variables
-load_dotenv()
 
 
 def _convert_schema_types(schema):
     if isinstance(schema, dict):
         new_schema = {}
-        for k, v in schema.items():
+        for k in sorted(schema.keys(), key=str):
+            v = schema[k]
             if k == "type" and isinstance(v, str):
                 new_schema[k] = v.lower()
             elif isinstance(v, (dict, list)):
@@ -47,6 +47,20 @@ def _convert_schema_types(schema):
     elif isinstance(schema, list):
         return [_convert_schema_types(item) for item in schema]
     return schema
+
+
+def _is_tool_media_user_message(msg: dict) -> bool:
+    """Returns True for synthetic user messages carrying tool-execution media attachments."""
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.startswith("[Tool media attachments skipped:")
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, dict) and first.get("type") == "text":
+            return str(first.get("text", "")).startswith("[Attached media from tool execution]:")
+    return False
 
 
 def _convert_to_openai_tool(genai_tool):
@@ -111,9 +125,10 @@ def _measure_trailing_tool_input_chars(history: list) -> int:
 
 
 class FunctionCallObject:
-    def __init__(self, name, args):
+    def __init__(self, name, args, parse_error=None):
         self.name = name
         self.args = args
+        self.parse_error = parse_error
 
 
 class DeepSeekWorker(BaseCognitiveWorker):
@@ -153,7 +168,8 @@ class DeepSeekWorker(BaseCognitiveWorker):
             try:
                 self.client = openai.OpenAI(
                     api_key=self.api_key,
-                    base_url="https://api.deepseek.com"
+                    base_url="https://api.deepseek.com",
+                    timeout=180.0,
                 )
                 self.available = True
             except Exception as e:
@@ -164,18 +180,25 @@ class DeepSeekWorker(BaseCognitiveWorker):
         self.running = False
         self.is_processing = False
         self._abort_flag = False
+        self._history_lock = threading.RLock()
         self.sys_instruct = None
         self.tools = None
         self.openai_tools = None
         self.history = []
         self.consumed_tool_call_ids = set()
-        self._uploaded_file_ids = set()
         self.current_model = "deepseek-flash"
         self._pending_tool_input_chars = 0
 
         # Audio STT setup
         from core.local_stt import LocalSTT
         self.local_stt = LocalSTT()
+
+    def _get_history_lock(self) -> threading.RLock:
+        lock = getattr(self, "_history_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._history_lock = lock
+        return lock
 
     def is_running(self):
         return self.running
@@ -196,29 +219,25 @@ class DeepSeekWorker(BaseCognitiveWorker):
         self.tools = tools
         self.openai_tools = []
         if self.tools:
-            for t in self.tools:
-                self.openai_tools.append(_convert_to_openai_tool(t))
+            converted_tools = [_convert_to_openai_tool(t) for t in self.tools]
+            converted_tools.sort(key=lambda item: str((item.get("function") or {}).get("name", "")))
+            self.openai_tools = converted_tools
 
         if clear_history:
-            self.history = []
-            self.consumed_tool_call_ids = set()
+            with self._get_history_lock():
+                self.history = []
+                self.consumed_tool_call_ids = set()
             self._pending_tool_input_chars = 0
+            self._reset_media_culling_state()
 
         # Determine model
-        is_low_token = self.settings.get("core.low-token-mode", False)
-        primary_model = self.settings.get("core.deepseek.model", "")
-        if not primary_model:
-            legacy = self.settings.get("core.deepseek.deepseek-models", ["deepseek-v4-pro"])
-            primary_model = legacy[0] if isinstance(legacy, list) and legacy else "deepseek-v4-pro"
-
-        light_model = self.settings.get("core.deepseek.light-model", "")
-        if not light_model:
-            legacy_l = self.settings.get("core.deepseek.light-models", ["deepseek-flash"])
-            light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "deepseek-flash"
-
-        self.primary_model = primary_model
-        self.light_model = light_model
-        self.current_model = light_model if is_low_token else primary_model
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "deepseek")
+        is_low_token = tier_cfg["is_low_token"]
+        self.active_tier = tier_cfg["tier"]
+        self.primary_model = tier_cfg["model"]
+        self.light_model = tier_cfg["light_model"]
+        self.current_model = tier_cfg["model"]
         self._light_fallback_active = bool(is_low_token)
         self._fallback_reason = "low-token-mode" if is_low_token else ""
 
@@ -228,8 +247,10 @@ class DeepSeekWorker(BaseCognitiveWorker):
 
     def get_session_history(self) -> list:
         """Exports active chat history into a normalized list of turns."""
+        with self._get_history_lock():
+            history_snapshot = list(self.history)
         messages = []
-        for m in self.history:
+        for m in history_snapshot:
             role = m.get("role", "user")
             raw_c = m.get("content", "") or ""
             text_parts = []
@@ -268,23 +289,20 @@ class DeepSeekWorker(BaseCognitiveWorker):
     def set_session_history(self, messages: list):
         """Restores chat history with native tool calls from cached turns."""
         from core.session_cache import restore_openai_session_history
-        self.history, self.consumed_tool_call_ids = restore_openai_session_history(
-            messages, close_trailing_user=True
-        )
+        with self._get_history_lock():
+            self.history, self.consumed_tool_call_ids = restore_openai_session_history(
+                messages, close_trailing_user=True
+            )
+        self._reset_media_culling_state()
 
     def stop_session(self):
         self.running = False
-        self.history = []
-        self.consumed_tool_call_ids = set()
+        with self._get_history_lock():
+            self.history = []
+            self.consumed_tool_call_ids = set()
         self._pending_tool_input_chars = 0
         self._clear_turn_effort_override()
-        if hasattr(self, '_uploaded_file_ids') and self._uploaded_file_ids and self.client:
-            for fid in list(self._uploaded_file_ids):
-                try:
-                    self.client.files.delete(fid)
-                except Exception:
-                    pass
-            self._uploaded_file_ids.clear()
+        self._reset_media_culling_state()
         logging.info("DeepSeek session stopped.")
 
     def abort(self):
@@ -294,10 +312,12 @@ class DeepSeekWorker(BaseCognitiveWorker):
 
     def get_substrate_info(self) -> SubstrateSnapshot:
         is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
-        configured = str(self.settings.get("core.deepseek.thinking-level", "low")).lower() if self.settings else "low"
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "deepseek")
+        configured = tier_cfg["thinking_level"]
         effective_level = self._get_effective_thinking_level(configured)
-        primary = getattr(self, "primary_model", None) or (self.settings.get("core.deepseek.model", "deepseek-v4-pro") if self.settings else "deepseek-v4-pro")
-        light = getattr(self, "light_model", None) or (self.settings.get("core.deepseek.light-model", "deepseek-flash") if self.settings else "deepseek-flash")
+        primary = getattr(self, "primary_model", None) or tier_cfg["model"]
+        light = getattr(self, "light_model", None) or tier_cfg["light_model"]
         active = self.current_model or (light if is_low_token else primary)
         fallback_active = bool(getattr(self, "_light_fallback_active", False) or is_low_token or (active == light and light != primary))
         reason = getattr(self, "_fallback_reason", "")
@@ -446,45 +466,37 @@ class DeepSeekWorker(BaseCognitiveWorker):
         return self._prepare_media_block(image_path, detail=detail)
 
     def _cull_old_media(self) -> int:
-        # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
-        culled_count = 0
-        culled_types = []
-        culled_bytes = 0
-        if len(self.history) > 4:
-            for i in range(len(self.history) - 4):
-                msg = self.history[i]
-                if msg.get("role") == "user" and isinstance(msg.get("content"), list):
-                    new_content = []
-                    modified = False
-                    for part in msg["content"]:
-                        if isinstance(part, dict) and part.get("type") in ("image_url", "file"):
-                            if part.get("type") == "file" and part.get("file_id") and self.client and hasattr(self.client, 'files'):
-                                fid = part.get("file_id")
-                                try:
-                                    self.client.files.delete(fid)
-                                    if hasattr(self, '_uploaded_file_ids'):
-                                        self._uploaded_file_ids.discard(fid)
-                                    logging.debug(f"DeepSeekWorker automatically deleted culled file: {fid}")
-                                except Exception as e:
-                                    logging.debug(f"DeepSeekWorker could not delete culled file {fid}: {e}")
-                            culled_types.append("image" if part.get("type") == "image_url" else "file")
-                            culled_bytes += self._estimate_media_part_bytes(part)
-                            culled_count += 1
-                            new_content.append({
-                                "type": "text",
-                                "text": "[Media attachment automatically culled to save tokens/memory]"
-                            })
-                            modified = True
-                        else:
-                            new_content.append(part)
-                    if modified:
-                        msg["content"] = new_content
-        if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
-        return culled_count
+        """Run unified prompt-cache-aware media culling across active history."""
+        with self._get_history_lock():
+            res = self._run_media_cull_sweep(
+                self.history,
+                history_format="openai",
+                collapse_text_only=False,
+                notify_dict_history=True,
+            )
+        return int(res.culled_count)
 
     def _cull_media_from_history(self):
         return self._cull_old_media()
+
+    def _prune_completed_turn_reasoning_content(self) -> int:
+        """Clears reasoning_content from older completed user turns while keeping the active turn intact."""
+        pruned = 0
+        with self._get_history_lock():
+            last_user_idx = None
+            for idx in range(len(self.history) - 1, -1, -1):
+                msg = self.history[idx]
+                if isinstance(msg, dict) and msg.get("role") == "user" and not _is_tool_media_user_message(msg):
+                    last_user_idx = idx
+                    break
+            if last_user_idx is None or last_user_idx <= 0:
+                return 0
+            for idx in range(last_user_idx):
+                msg = self.history[idx]
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and "reasoning_content" in msg:
+                    msg.pop("reasoning_content", None)
+                    pruned += 1
+        return pruned
 
     def send_function_response(self, name: str, response: dict):
         self.send_function_responses([(name, response)])
@@ -504,35 +516,37 @@ class DeepSeekWorker(BaseCognitiveWorker):
             if 'media' in clean_resp:
                 media_val = clean_resp.pop('media')
                 if isinstance(media_val, list):
-                    attached_media.extend(media_val)
+                    for m_item in media_val:
+                        attached_media.append((name, m_item))
                 elif isinstance(media_val, str):
-                    attached_media.append(media_val)
+                    attached_media.append((name, media_val))
 
             tool_call_id = None
-            for msg in reversed(self.history):
-                if msg.get("role") == "assistant" and "tool_calls" in msg:
-                    for tc in msg["tool_calls"]:
-                        func = tc.get("function", {})
-                        if func.get("name") == name:
-                            tid = tc.get("id")
-                            if tid not in self.consumed_tool_call_ids:
-                                tool_call_id = tid
-                                break
-                if tool_call_id:
-                    break
+            with self._get_history_lock():
+                for msg in reversed(self.history):
+                    if msg.get("role") == "assistant" and "tool_calls" in msg:
+                        for tc in msg["tool_calls"]:
+                            func = tc.get("function", {})
+                            if func.get("name") == name:
+                                tid = tc.get("id")
+                                if tid not in self.consumed_tool_call_ids:
+                                    tool_call_id = tid
+                                    break
+                    if tool_call_id:
+                        break
 
-            if not tool_call_id:
-                tool_call_id = f"call_{name}_{uuid.uuid4().hex[:8]}"
+                if not tool_call_id:
+                    tool_call_id = f"call_{name}_{uuid.uuid4().hex[:8]}"
 
-            self.consumed_tool_call_ids.add(tool_call_id)
+                self.consumed_tool_call_ids.add(tool_call_id)
 
-            serialized_resp = json.dumps(clean_resp)
-            appended_tool_chars += len(serialized_resp)
-            self.history.append({
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": serialized_resp
-            })
+                serialized_resp = json.dumps(clean_resp, default=str)
+                appended_tool_chars += len(serialized_resp)
+                self.history.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": serialized_resp
+                })
 
         # DeepSeek API restricts image inputs to user messages only.
         # If any tool execution produced media attachments, append them in a follow-up user message.
@@ -541,18 +555,25 @@ class DeepSeekWorker(BaseCognitiveWorker):
             if is_low_token:
                 skip_msg = "[Tool media attachments skipped: Low Token Mode is active]"
                 appended_tool_chars += len(skip_msg)
-                self.history.append({
-                    "role": "user",
-                    "content": skip_msg
-                })
+                with self._get_history_lock():
+                    self.history.append({
+                        "role": "user",
+                        "content": skip_msg
+                    })
             else:
                 user_content_blocks = [
                     {"type": "text", "text": "[Attached media from tool execution]:"}
                 ]
-                for m_path in attached_media:
+                for tool_name, m_path in attached_media:
                     try:
                         media_block = self._prepare_media_block(m_path)
                         if media_block:
+                            if isinstance(media_block, dict) and media_block.get("type") in ("image_url", "file", "input_audio"):
+                                self._register_media_attachment(
+                                    media_block,
+                                    path=m_path,
+                                    source_tool=tool_name,
+                                )
                             user_content_blocks.append(media_block)
                     except Exception as e:
                         logging.warning(f"Failed to attach tool media {m_path}: {e}")
@@ -561,10 +582,11 @@ class DeepSeekWorker(BaseCognitiveWorker):
                             "text": f"[Error attaching media {m_path}: {e}]"
                         })
                 appended_tool_chars += _measure_message_content_chars(user_content_blocks)
-                self.history.append({
-                    "role": "user",
-                    "content": user_content_blocks
-                })
+                with self._get_history_lock():
+                    self.history.append({
+                        "role": "user",
+                        "content": user_content_blocks
+                    })
 
         self._pending_tool_input_chars = appended_tool_chars
 
@@ -577,42 +599,43 @@ class DeepSeekWorker(BaseCognitiveWorker):
         'tool' messages responding to each 'tool_call_id' before any subsequent
         user or assistant message, or before the end of history.
         """
-        new_history = []
-        i = 0
-        n = len(self.history)
-        while i < n:
-            msg = self.history[i]
-            if msg.get("role") == "assistant" and not msg.get("tool_calls") and msg.get("content") is None:
-                msg["content"] = ""
-            new_history.append(msg)
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected_ids = [tc.get("id") for tc in msg["tool_calls"] if isinstance(tc, dict) and tc.get("id")]
-                answered_ids = set()
-                j = i + 1
-                while j < n and self.history[j].get("role") == "tool":
-                    tool_msg = self.history[j]
-                    t_id = tool_msg.get("tool_call_id")
-                    if t_id:
-                        answered_ids.add(t_id)
-                    new_history.append(tool_msg)
-                    j += 1
+        with self._get_history_lock():
+            new_history = []
+            i = 0
+            n = len(self.history)
+            while i < n:
+                msg = self.history[i]
+                if msg.get("role") == "assistant" and not msg.get("tool_calls") and msg.get("content") is None:
+                    msg["content"] = ""
+                new_history.append(msg)
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    expected_ids = [tc.get("id") for tc in msg["tool_calls"] if isinstance(tc, dict) and tc.get("id")]
+                    answered_ids = set()
+                    j = i + 1
+                    while j < n and self.history[j].get("role") == "tool":
+                        tool_msg = self.history[j]
+                        t_id = tool_msg.get("tool_call_id")
+                        if t_id:
+                            answered_ids.add(t_id)
+                        new_history.append(tool_msg)
+                        j += 1
 
-                for tid in expected_ids:
-                    if tid not in answered_ids:
-                        dummy_resp = {
-                            "role": "tool",
-                            "tool_call_id": tid,
-                            "content": json.dumps({"result": "[Action cancelled or interrupted by system]"})
-                        }
-                        new_history.append(dummy_resp)
-                        self.consumed_tool_call_ids.add(tid)
-                        logging.warning(
-                            f"DeepSeekWorker synthesized dummy tool response for unfulfilled tool_call_id: {tid}")
+                    for tid in expected_ids:
+                        if tid not in answered_ids:
+                            dummy_resp = {
+                                "role": "tool",
+                                "tool_call_id": tid,
+                                "content": json.dumps({"result": "[Action cancelled or interrupted by system]"})
+                            }
+                            new_history.append(dummy_resp)
+                            self.consumed_tool_call_ids.add(tid)
+                            logging.warning(
+                                f"DeepSeekWorker synthesized dummy tool response for unfulfilled tool_call_id: {tid}")
 
-                i = j - 1
-            i += 1
+                    i = j - 1
+                i += 1
 
-        self.history = new_history
+            self.history = new_history
 
     def _process_thought(self, prompt=None, image_path=None, yolo=False, audio_path=None):
         from core.logger_config import agent_id_var
@@ -630,10 +653,12 @@ class DeepSeekWorker(BaseCognitiveWorker):
 
     def _process_thought_inner(self, prompt=None, image_path=None, yolo=False, audio_path=None):
 
-        history_snapshot_len = len(self.history)
+        with self._get_history_lock():
+            history_snapshot_len = len(self.history)
         is_low_token = self.settings.get("core.low-token-mode", False)
 
         if prompt is not None:
+            turn_num = self._advance_user_turn()
             content_blocks = []
             if isinstance(prompt, list):
                 content_blocks.extend(prompt)
@@ -650,6 +675,13 @@ class DeepSeekWorker(BaseCognitiveWorker):
                     try:
                         img_block = self._prepare_media_block(image_path)
                         if img_block:
+                            if isinstance(img_block, dict) and img_block.get("type") in ("image_url", "file", "input_audio"):
+                                self._register_media_attachment(
+                                    img_block,
+                                    path=image_path,
+                                    source_tool="user",
+                                    user_turn=turn_num,
+                                )
                             content_blocks.append(img_block)
                     except Exception as e:
                         self.error_occurred.emit(f"Image load error: {e}")
@@ -693,7 +725,9 @@ class DeepSeekWorker(BaseCognitiveWorker):
                 user_msg = {"role": "user", "content": content_blocks[0]["text"]}
             else:
                 user_msg = {"role": "user", "content": content_blocks}
-            self.history.append(user_msg)
+            with self._get_history_lock():
+                self.history.append(user_msg)
+                self._prune_completed_turn_reasoning_content()
 
         self._reconcile_tool_calls()
         self._cull_media_from_history()
@@ -704,7 +738,11 @@ class DeepSeekWorker(BaseCognitiveWorker):
         else:
             pending_chars = safe_nonneg_int(getattr(self, "_pending_tool_input_chars", 0))
             self._pending_tool_input_chars = 0
-            est_input_chars = pending_chars if pending_chars > 0 else _measure_trailing_tool_input_chars(self.history)
+            if pending_chars > 0:
+                est_input_chars = pending_chars
+            else:
+                with self._get_history_lock():
+                    est_input_chars = _measure_trailing_tool_input_chars(self.history)
 
         models_to_attempt = [self.current_model]
         if self.current_model != self.light_model:
@@ -712,15 +750,24 @@ class DeepSeekWorker(BaseCognitiveWorker):
 
         for attempt_idx, model_name in enumerate(models_to_attempt):
             try:
+                with self._get_history_lock():
+                    history_snapshot = list(self.history)
                 logging.debug(
-                    f"Calling DeepSeek with message length {len(self.history)} using model {model_name}...")
+                    f"Calling DeepSeek with message length {len(history_snapshot)} using model {model_name}...")
 
-                messages = [{"role": "system", "content": self.sys_instruct or ""}] + self.history
+                messages = [{"role": "system", "content": self.sys_instruct or ""}] + history_snapshot
 
                 effort_override_active = self.get_turn_effort_override() is not None
-                configured_level = str(self.settings.get("core.deepseek.thinking-level", "low")).lower()
+                from core.cognitive_tiers import resolve_provider_tier_config
+                configured_level = resolve_provider_tier_config(self.settings, "deepseek")["thinking_level"]
                 thinking_level = self._get_effective_thinking_level(configured_level)
-                thinking_enabled = thinking_level in ["low", "medium", "high", "max"] or self.settings.get("core.deepseek.thinking", False)
+                norm_thinking = str(thinking_level or "").strip().lower()
+                if norm_thinking in ("off", "none", "disabled"):
+                    thinking_enabled = False
+                elif norm_thinking in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                    thinking_enabled = True
+                else:
+                    thinking_enabled = bool(self.settings.get("core.deepseek.thinking", False)) if self.settings else False
                 thinking_type = "enabled" if thinking_enabled else "disabled"
 
                 if attempt_idx > 0 and model_name == getattr(self, "light_model", None):
@@ -803,7 +850,7 @@ class DeepSeekWorker(BaseCognitiveWorker):
 
                     if getattr(delta, 'tool_calls', None):
                         for tc in delta.tool_calls:
-                            idx = tc.index
+                            idx = tc.index if tc.index is not None else 0
                             if idx not in tool_calls_data:
                                 tool_calls_data[idx] = {
                                     "id": tc.id or "",
@@ -825,21 +872,19 @@ class DeepSeekWorker(BaseCognitiveWorker):
                 for idx in sorted(tool_calls_data.keys()):
                     tc_item = tool_calls_data[idx]
                     call_id = tc_item["id"] or f"call_{tc_item['name']}_{uuid.uuid4().hex[:8]}"
+                    from core.base_cognitive_worker import parse_tool_call_arguments
                     raw_args = tc_item["arguments"]
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args else {}
-                    except Exception:
-                        parsed_args = {}
+                    parsed_args, parse_error = parse_tool_call_arguments(tc_item["name"], raw_args)
 
                     final_tool_calls.append({
                         "id": call_id,
                         "type": "function",
                         "function": {
                             "name": tc_item["name"],
-                            "arguments": raw_args
+                            "arguments": "{}" if parse_error else (raw_args or "{}")
                         }
                     })
-                    function_calls.append(FunctionCallObject(tc_item["name"], parsed_args))
+                    function_calls.append(FunctionCallObject(tc_item["name"], parsed_args, parse_error=parse_error))
 
                 # Build assistant message
                 assistant_msg = {"role": "assistant"}
@@ -853,8 +898,10 @@ class DeepSeekWorker(BaseCognitiveWorker):
                 if full_reasoning:
                     assistant_msg["reasoning_content"] = full_reasoning
 
-                self.history.append(assistant_msg)
+                with self._get_history_lock():
+                    self.history.append(assistant_msg)
                 self.current_model = model_name
+                self._mark_api_call_completed()
 
                 # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
                 turn_input_est = int(est_input_chars / 4)
@@ -880,12 +927,15 @@ class DeepSeekWorker(BaseCognitiveWorker):
                     out_for_total = output_tokens if output_tokens > 0 else reasoning_tokens
                     total_api = total_usage_tokens or (prompt_tokens + out_for_total)
                     if prompt_tokens > 0 or output_tokens > 0 or reasoning_tokens > 0 or cached_read_tokens > 0:
+                        read_mult, write_mult = get_cache_billing_multipliers(self.provider_id, str(model_name or ""))
                         effective_billed = compute_effective_billed_tokens(
                             uncached_input_tokens=uncached_in,
                             cached_read_tokens=cached_read_tokens,
                             cache_write_tokens=0,
                             output_tokens=output_tokens,
                             additive_thoughts_tokens=(0 if output_tokens > 0 else reasoning_tokens),
+                            cache_read_multiplier=read_mult,
+                            cache_write_multiplier=write_mult,
                         )
                     else:
                         effective_billed = total_usage_tokens
@@ -948,10 +998,34 @@ class DeepSeekWorker(BaseCognitiveWorker):
                         f"DeepSeek model {model_name} reached quota/rate limit: {err_str}. Falling back to light model {self.light_model}...")
                     continue
                 logging.error(f"DeepSeek API Error: {err_str}", exc_info=True)
-                self.history = self.history[:history_snapshot_len]
+                with self._get_history_lock():
+                    self.history = self.history[:history_snapshot_len]
                 self.error_occurred.emit(f"DeepSeek API Error: {err_str}")
                 self.is_processing = False
                 return
+
+    def _create_ephemeral_completion(self, req_kwargs: dict):
+        """Calls chat.completions.create and falls back cleanly if an endpoint rejects extra_body."""
+        try:
+            return self.client.chat.completions.create(**req_kwargs)
+        except TypeError as exc:
+            if "extra_body" in req_kwargs and "extra_body" in str(exc):
+                fallback_kwargs = dict(req_kwargs)
+                fallback_kwargs.pop("extra_body", None)
+                return self.client.chat.completions.create(**fallback_kwargs)
+            raise
+        except Exception as exc:
+            if "extra_body" in req_kwargs:
+                err_lower = str(exc).lower()
+                reject_markers = ("unknown", "unrecognized", "unsupported", "invalid", "unexpected", "not allowed", "400")
+                if "extra_body" in err_lower or (
+                    "thinking" in err_lower and any(m in err_lower for m in reject_markers)
+                ):
+                    logging.debug(f"DeepSeek ephemeral call retrying without extra_body after rejection: {exc}")
+                    fallback_kwargs = dict(req_kwargs)
+                    fallback_kwargs.pop("extra_body", None)
+                    return self.client.chat.completions.create(**fallback_kwargs)
+            raise
 
     def run_ephemeral_deliberation(
         self,
@@ -1006,15 +1080,17 @@ class DeepSeekWorker(BaseCognitiveWorker):
             return max(0, int(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
 
         try:
-            response = self.client.chat.completions.create(
-                model=eff_model,
-                messages=[
+            req_kwargs = {
+                "model": eff_model,
+                "messages": [
                     {"role": "system", "content": str(system_prompt or "")},
                     {"role": "user", "content": str(user_prompt or "")},
                 ],
-                max_tokens=max(64, int(max_tokens or 1200)),
-                timeout=max(0.1, float(timeout_s or 30.0)),
-            )
+                "max_tokens": max(64, int(max_tokens or 1200)),
+                "timeout": max(0.1, float(timeout_s or 30.0)),
+                "extra_body": {"thinking": {"type": "disabled"}},
+            }
+            response = self._create_ephemeral_completion(req_kwargs)
             text = ""
             if getattr(response, "choices", None) and getattr(response.choices[0], "message", None):
                 c = getattr(response.choices[0].message, "content", None)
@@ -1069,14 +1145,16 @@ class DeepSeekWorker(BaseCognitiveWorker):
                 legacy_l = self.settings.get("core.deepseek.light-models", ["deepseek-flash"])
                 light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "deepseek-flash"
 
-            response = self.client.chat.completions.create(
-                model=light_model,
-                messages=[
+            req_kwargs = {
+                "model": light_model,
+                "messages": [
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": prompt}
                 ],
-                max_tokens=100
-            )
+                "max_tokens": 100,
+                "extra_body": {"thinking": {"type": "disabled"}},
+            }
+            response = self._create_ephemeral_completion(req_kwargs)
             if response.choices and response.choices[0].message and response.choices[0].message.content:
                 return response.choices[0].message.content.strip()
             return user_prompt
@@ -1093,7 +1171,7 @@ class DeepSeekWorker(BaseCognitiveWorker):
         if not api_key:
             raise ValueError("DeepSeek API key is required to fetch available models.")
         import openai
-        client = openai.OpenAI(api_key=api_key.strip(), base_url="https://api.deepseek.com")
+        client = openai.OpenAI(api_key=api_key.strip(), base_url="https://api.deepseek.com", timeout=30.0)
         models = []
         for m in client.models.list():
             m_id = getattr(m, "id", "")

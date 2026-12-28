@@ -82,7 +82,7 @@ class PiperTTSWorker(BaseTTSWorker):
                 return True
         except Exception:
             pass
-        return True
+        return False
 
     def list_voices(self, settings: Any = None) -> List[Dict[str, Any]]:
         voices: Dict[str, Dict[str, Any]] = {
@@ -176,3 +176,30 @@ class PiperTTSWorker(BaseTTSWorker):
             wf.setframerate(self.get_sample_rate())
             wf.writeframes(bytes(pcm))
         return buf.getvalue()
+
+    @classmethod
+    def fetch_available_models(cls) -> List[str]:
+        """Fetches the official Piper voices catalog from HuggingFace and merges local ONNX voices."""
+        import requests
+
+        voices: set[str] = {vp.voice_id for vp in DEFAULT_PIPER_VOICES}
+        try:
+            from config import paths
+            piper_dir = Path(paths.get_app_data_dir()) / "piper_voices"
+            if piper_dir.is_dir():
+                for onnx_file in piper_dir.glob("*.onnx"):
+                    voices.add(onnx_file.stem)
+        except Exception:
+            pass
+
+        url = "https://huggingface.co/rhasspy/piper-voices/raw/main/voices.json"
+        resp = requests.get(url, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict):
+            for key in data.keys():
+                if isinstance(key, str) and key.strip():
+                    voices.add(key.strip())
+        sorted_voices = sorted(voices, key=lambda s: s.lower())
+        logger.info(f"Successfully fetched {len(sorted_voices)} Piper voice models.")
+        return sorted_voices

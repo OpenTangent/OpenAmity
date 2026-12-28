@@ -87,11 +87,24 @@ class OpenRouterMediaWorker(BaseMediaWorker):
                 if "b64_json" in first and first["b64_json"]:
                     image_bytes = base64.b64decode(first["b64_json"])
                 elif "url" in first and first["url"]:
+                    from urllib.parse import urlparse
+                    import ipaddress, socket
+                    img_url = str(first["url"]).strip()
+                    parsed_img = urlparse(img_url)
+                    if parsed_img.scheme.lower() not in ("http", "https") or not parsed_img.hostname:
+                        raise ValueError(f"Blocked disallowed image URL scheme: {parsed_img.scheme!r}")
+                    for fam, _, _, _, sockaddr in socket.getaddrinfo(parsed_img.hostname, parsed_img.port or (443 if parsed_img.scheme == "https" else 80)):
+                        ip_obj = ipaddress.ip_address(sockaddr[0].split("%")[0])
+                        if not ip_obj.is_global:
+                            raise ValueError(f"Blocked non-public image URL target IP: {ip_obj}")
                     img_req = urllib.request.Request(
-                        first["url"], headers={"User-Agent": "OpenAmity"}
+                        img_url, headers={"User-Agent": "OpenAmity"}
                     )
+                    max_img_bytes = 25 * 1024 * 1024
                     with urllib.request.urlopen(img_req, timeout=30) as img_resp:
-                        image_bytes = img_resp.read()
+                        image_bytes = img_resp.read(max_img_bytes + 1)
+                        if len(image_bytes) > max_img_bytes:
+                            raise ValueError("Generated image download exceeds 25 MiB safety limit.")
 
                 if not image_bytes:
                     raise ValueError(

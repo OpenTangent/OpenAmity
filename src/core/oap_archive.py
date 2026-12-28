@@ -14,12 +14,12 @@ Reuses streaming ZIP I/O and archive security patterns from src/core/backup_mana
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import base64
 import hashlib
 import hmac
 import json
 import os
 import re
-import shutil
 import stat
 import uuid
 import zipfile
@@ -31,6 +31,16 @@ from core.uid_generator import is_valid_agent_uid
 from core.version import __version__ as CORE_VERSION
 
 MANIFEST_VERSION = 1
+
+# Decompression-bomb and archive resource ceilings (WS2-05 / WS3-17 / WS7-15)
+MAX_OAP_ARCHIVE_BYTES = 50 * 1024 * 1024        # 50 MiB compressed archive
+MAX_OAP_ENTRIES = 2000                          # Max ZIP directory entries
+MAX_OAP_METADATA_BYTES = 2 * 1024 * 1024        # 2 MiB for manifest.json / CHECKSUMS.sha256 / RATIONALE.md
+MAX_OAP_MEMBER_BYTES = 50 * 1024 * 1024         # 50 MiB max single decompressed member
+MAX_OAP_TOTAL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MiB cumulative decompressed ceiling
+MAX_OAP_COMPRESSION_RATIO = 100.0               # Applied to members > _RATIO_CHECK_MIN_BYTES
+_RATIO_CHECK_MIN_BYTES = 1024 * 1024            # 1 MiB threshold before ratio check applies
+_ED25519_HEX_REGEX = re.compile(r"^[0-9a-fA-F]{128}$")
 
 VALID_TRUST_TIERS: frozenset[str] = frozenset(
     {"official", "verified", "local_user", "agent_private"}
@@ -239,6 +249,20 @@ def validate_manifest_dict(data: Any) -> Tuple[bool, List[str]]:
     ed25519_sig = data.get("ed25519_signature", "")
     if not isinstance(ed25519_sig, str):
         errors.append("ed25519_signature must be a string")
+    elif ed25519_sig:
+        sig_clean = ed25519_sig.strip()
+        is_valid_hex = bool(_ED25519_HEX_REGEX.match(sig_clean))
+        is_valid_b64 = False
+        if not is_valid_hex:
+            try:
+                decoded = base64.b64decode(sig_clean, validate=True)
+                is_valid_b64 = len(decoded) == 64
+            except Exception:
+                is_valid_b64 = False
+        if not (is_valid_hex or is_valid_b64):
+            errors.append(
+                "ed25519_signature must be empty or a valid 64-byte Ed25519 hex/base64 signature"
+            )
 
     # required_capabilities
     req_caps = data.get("required_capabilities")
@@ -504,19 +528,88 @@ def pack_oap_archive(
     }
 
 
-def _stream_zip_member_sha256(
+def _check_compression_ratio(
+    member_name: str,
+    uncompressed_bytes: int,
+    compressed_bytes: int,
+    max_ratio: float,
+) -> Optional[str]:
+    """Returns an error message if a member exceeds the allowed compression ratio."""
+    if uncompressed_bytes <= _RATIO_CHECK_MIN_BYTES:
+        return None
+    if compressed_bytes <= 0:
+        return (
+            f"Decompression bomb rejected in '{member_name}': "
+            f"uncompressed size ({uncompressed_bytes} bytes) with zero compressed size"
+        )
+    ratio = uncompressed_bytes / float(compressed_bytes)
+    if ratio > max_ratio:
+        return (
+            f"Decompression bomb rejected in '{member_name}': "
+            f"compression ratio {ratio:.1f}x exceeds limit {max_ratio:.1f}x"
+        )
+    return None
+
+
+def read_oap_member_bounded(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
+    max_bytes: int = MAX_OAP_METADATA_BYTES,
+    *,
     chunk_size: int = 65536,
-) -> str:
-    hasher = hashlib.sha256()
+) -> bytes:
+    """Reads a ZIP member into memory while strictly bounding actual decompressed bytes."""
+    chunks: List[bytes] = []
+    total = 0
     with zf.open(info, mode="r") as src:
         while True:
             chunk = src.read(chunk_size)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OapValidationError(
+                    f"Archive member '{info.filename}' exceeds maximum allowed size "
+                    f"({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _stream_zip_member_sha256(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    chunk_size: int = 65536,
+    *,
+    max_member_bytes: int = MAX_OAP_MEMBER_BYTES,
+    remaining_total_bytes: Optional[int] = None,
+    max_ratio: float = MAX_OAP_COMPRESSION_RATIO,
+) -> Tuple[str, int]:
+    """Streams a ZIP member to compute SHA-256 and validate CRC under strict byte limits."""
+    hasher = hashlib.sha256()
+    actual_bytes = 0
+    with zf.open(info, mode="r") as src:
+        while True:
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            actual_bytes += len(chunk)
+            if actual_bytes > max_member_bytes:
+                raise OapValidationError(
+                    f"Archive member '{info.filename}' decompressed size exceeds "
+                    f"per-member limit ({max_member_bytes} bytes)"
+                )
+            if remaining_total_bytes is not None and actual_bytes > remaining_total_bytes:
+                raise OapValidationError(
+                    f"Archive cumulative decompressed size exceeds maximum allowed limit"
+                )
             hasher.update(chunk)
-    return hasher.hexdigest()
+    ratio_err = _check_compression_ratio(
+        info.filename, actual_bytes, info.compress_size, max_ratio
+    )
+    if ratio_err:
+        raise OapValidationError(ratio_err)
+    return hasher.hexdigest(), actual_bytes
 
 
 def verify_oap_archive(
@@ -525,11 +618,19 @@ def verify_oap_archive(
     require_rationale: bool = False,
     check_core_version: bool = True,
     current_core_version: Optional[str] = None,
+    max_archive_bytes: int = MAX_OAP_ARCHIVE_BYTES,
+    max_entries: int = MAX_OAP_ENTRIES,
+    max_metadata_bytes: int = MAX_OAP_METADATA_BYTES,
+    max_member_bytes: int = MAX_OAP_MEMBER_BYTES,
+    max_total_bytes: int = MAX_OAP_TOTAL_UNCOMPRESSED_BYTES,
+    max_ratio: float = MAX_OAP_COMPRESSION_RATIO,
 ) -> OapVerifyResult:
     """Verifies an .oap archive without extracting any files to disk.
 
     Enforces:
-      - Valid ZIP structure & CRC integrity (testzip)
+      - Bounded compressed archive size, entry count, member size, total decompressed size, and ratio
+      - Header inspection BEFORE any decompression (protects against ZIP bombs)
+      - Bounded streaming CRC & SHA-256 verification (protects against spoofed ZIP headers)
       - Zip-Slip / absolute / backslash / traversal path rejection
       - Symlink member rejection
       - Duplicate member rejection
@@ -545,21 +646,35 @@ def verify_oap_archive(
         )
 
     archive_size = os.path.getsize(archive_path)
+    if archive_size > max_archive_bytes:
+        err = (
+            f"Archive compressed size ({archive_size} bytes) exceeds maximum allowed "
+            f"limit ({max_archive_bytes} bytes)"
+        )
+        return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
+
     if not zipfile.is_zipfile(archive_path):
         err = "File is not a valid ZIP/.oap archive"
         return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
 
     try:
         with zipfile.ZipFile(archive_path, mode="r") as zf:
-            bad_crc = zf.testzip()
-            if bad_crc:
-                err = f"Corrupt ZIP CRC in member: {bad_crc}"
-                return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
+            infolist = zf.infolist()
+            if len(infolist) > max_entries:
+                err = (
+                    f"Archive entry count ({len(infolist)}) exceeds maximum allowed "
+                    f"limit ({max_entries})"
+                )
+                return OapVerifyResult(
+                    valid=False, archive_size=archive_size, error=err, errors=(err,)
+                )
 
             seen_entries = set()
             file_infos: Dict[str, zipfile.ZipInfo] = {}
+            declared_total_bytes = 0
 
-            for info in zf.infolist():
+            # Pre-decompression header & resource inspection (BEFORE reading any member)
+            for info in infolist:
                 raw_name = info.filename
                 ok_path, path_err = is_safe_archive_relpath(raw_name)
                 if not ok_path:
@@ -591,6 +706,33 @@ def verify_oap_archive(
                         valid=False, archive_size=archive_size, error=err, errors=(err,)
                     )
 
+                if info.file_size > max_member_bytes:
+                    err = (
+                        f"Archive member '{norm_key}' declared size ({info.file_size} bytes) "
+                        f"exceeds per-member limit ({max_member_bytes} bytes)"
+                    )
+                    return OapVerifyResult(
+                        valid=False, archive_size=archive_size, error=err, errors=(err,)
+                    )
+
+                ratio_err = _check_compression_ratio(
+                    norm_key, info.file_size, info.compress_size, max_ratio
+                )
+                if ratio_err:
+                    return OapVerifyResult(
+                        valid=False, archive_size=archive_size, error=ratio_err, errors=(ratio_err,)
+                    )
+
+                declared_total_bytes += info.file_size
+                if declared_total_bytes > max_total_bytes:
+                    err = (
+                        f"Archive declared uncompressed size ({declared_total_bytes} bytes) "
+                        f"exceeds total limit ({max_total_bytes} bytes)"
+                    )
+                    return OapVerifyResult(
+                        valid=False, archive_size=archive_size, error=err, errors=(err,)
+                    )
+
                 file_infos[norm_key] = info
 
             if not file_infos:
@@ -605,10 +747,15 @@ def verify_oap_archive(
                 err = "Archive is missing required CHECKSUMS.sha256"
                 return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
 
-            # Parse & validate manifest.json
+            # Parse & validate manifest.json with bounded read (protects against spoofed headers)
             try:
-                manifest_raw = zf.read(file_infos["manifest.json"]).decode("utf-8")
-                manifest = json.loads(manifest_raw)
+                manifest_bytes = read_oap_member_bounded(
+                    zf, file_infos["manifest.json"], max_bytes=max_metadata_bytes
+                )
+                manifest = json.loads(manifest_bytes.decode("utf-8"))
+            except zipfile.BadZipFile as exc:
+                err = f"Corrupt ZIP CRC in member: manifest.json ({exc})"
+                return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
             except Exception as exc:
                 err = f"Invalid manifest.json: {exc}"
                 return OapVerifyResult(valid=False, archive_size=archive_size, error=err, errors=(err,))
@@ -655,10 +802,21 @@ def verify_oap_archive(
                     errors=(err,),
                 )
 
-            # Parse & verify CHECKSUMS.sha256
+            # Parse & verify CHECKSUMS.sha256 with bounded read (validates CRC as well)
             try:
-                checksums_raw = zf.read(file_infos["CHECKSUMS.sha256"]).decode("utf-8")
-                expected_checksums = parse_checksums(checksums_raw)
+                checksums_bytes = read_oap_member_bounded(
+                    zf, file_infos["CHECKSUMS.sha256"], max_bytes=max_metadata_bytes
+                )
+                expected_checksums = parse_checksums(checksums_bytes.decode("utf-8"))
+            except zipfile.BadZipFile as exc:
+                err = f"Corrupt ZIP CRC in member: CHECKSUMS.sha256 ({exc})"
+                return OapVerifyResult(
+                    valid=False,
+                    manifest=manifest,
+                    archive_size=archive_size,
+                    error=err,
+                    errors=(err,),
+                )
             except Exception as exc:
                 err = f"Invalid CHECKSUMS.sha256: {exc}"
                 return OapVerifyResult(
@@ -688,8 +846,53 @@ def verify_oap_archive(
                     errors=(err,),
                 )
 
+            # Stream-verify every member's CRC-32 and SHA-256 under strict actual-byte budget
+            actual_total_bytes = len(checksums_bytes)
+            rationale_actual_size = 0
             for relpath in sorted(actual_members):
-                actual_sha = _stream_zip_member_sha256(zf, file_infos[relpath])
+                remaining = max_total_bytes - actual_total_bytes
+                if remaining < 0:
+                    err = (
+                        f"Archive cumulative decompressed size exceeds maximum allowed "
+                        f"limit ({max_total_bytes} bytes)"
+                    )
+                    return OapVerifyResult(
+                        valid=False,
+                        manifest=manifest,
+                        archive_size=archive_size,
+                        error=err,
+                        errors=(err,),
+                    )
+                try:
+                    actual_sha, bytes_read = _stream_zip_member_sha256(
+                        zf,
+                        file_infos[relpath],
+                        max_member_bytes=max_member_bytes,
+                        remaining_total_bytes=remaining,
+                        max_ratio=max_ratio,
+                    )
+                except zipfile.BadZipFile as crc_exc:
+                    err = f"Corrupt ZIP CRC in member '{relpath}': {crc_exc}"
+                    return OapVerifyResult(
+                        valid=False,
+                        manifest=manifest,
+                        archive_size=archive_size,
+                        error=err,
+                        errors=(err,),
+                    )
+                except OapValidationError as lim_exc:
+                    err = str(lim_exc)
+                    return OapVerifyResult(
+                        valid=False,
+                        manifest=manifest,
+                        archive_size=archive_size,
+                        error=err,
+                        errors=(err,),
+                    )
+
+                actual_total_bytes += bytes_read
+                if relpath == "RATIONALE.md":
+                    rationale_actual_size = bytes_read
                 expected_sha = expected_checksums[relpath]
                 if not hmac.compare_digest(actual_sha, expected_sha):
                     err = f"SHA-256 checksum mismatch for '{relpath}'"
@@ -704,7 +907,7 @@ def verify_oap_archive(
             has_tests = any(name.startswith("tests/") for name in actual_members)
             has_rationale = "RATIONALE.md" in actual_members
             if require_rationale:
-                if not has_rationale or file_infos["RATIONALE.md"].file_size == 0:
+                if not has_rationale or rationale_actual_size == 0:
                     err = "RATIONALE.md is required and must be non-empty"
                     return OapVerifyResult(
                         valid=False,
@@ -772,22 +975,36 @@ def unpack_oap_archive(
     require_rationale: bool = False,
     check_core_version: bool = True,
     current_core_version: Optional[str] = None,
+    max_archive_bytes: int = MAX_OAP_ARCHIVE_BYTES,
+    max_entries: int = MAX_OAP_ENTRIES,
+    max_metadata_bytes: int = MAX_OAP_METADATA_BYTES,
+    max_member_bytes: int = MAX_OAP_MEMBER_BYTES,
+    max_total_bytes: int = MAX_OAP_TOTAL_UNCOMPRESSED_BYTES,
+    max_ratio: float = MAX_OAP_COMPRESSION_RATIO,
 ) -> OapVerifyResult:
     """Verifies an .oap archive first and safely stream-extracts it into dest_dir.
 
-    Raises OapValidationError if verification fails; never extracts partial unsafe files.
+    Raises OapValidationError if verification fails or actual extracted bytes exceed limits;
+    never extracts partial unsafe files.
     """
     res = verify_oap_archive(
         archive_path,
         require_rationale=require_rationale,
         check_core_version=check_core_version,
         current_core_version=current_core_version,
+        max_archive_bytes=max_archive_bytes,
+        max_entries=max_entries,
+        max_metadata_bytes=max_metadata_bytes,
+        max_member_bytes=max_member_bytes,
+        max_total_bytes=max_total_bytes,
+        max_ratio=max_ratio,
     )
     if not res.valid:
         raise OapValidationError(res.error or "Invalid .oap archive")
 
     os.makedirs(dest_dir, exist_ok=True)
     real_dest = os.path.realpath(dest_dir)
+    total_extracted_bytes = 0
 
     with zipfile.ZipFile(archive_path, mode="r") as zf:
         for info in zf.infolist():
@@ -799,16 +1016,38 @@ def unpack_oap_archive(
                 raise OapValidationError(f"Archive path escapes destination directory: {rel}")
 
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with zf.open(info, mode="r") as src, open(target_path, "wb") as dst:
-                shutil.copyfileobj(src, dst, length=65536)
+            member_written = 0
+            try:
+                with zf.open(info, mode="r") as src, open(target_path, "wb") as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        member_written += len(chunk)
+                        total_extracted_bytes += len(chunk)
+                        if member_written > max_member_bytes:
+                            raise OapValidationError(
+                                f"Extracted member '{rel}' exceeds per-member limit ({max_member_bytes} bytes)"
+                            )
+                        if total_extracted_bytes > max_total_bytes:
+                            raise OapValidationError(
+                                f"Cumulative extracted size exceeds maximum limit ({max_total_bytes} bytes)"
+                            )
+                        dst.write(chunk)
+            except Exception:
+                if os.path.exists(target_path):
+                    try:
+                        os.remove(target_path)
+                    except OSError:
+                        pass
+                raise
 
-            # Restore regular POSIX permissions without setuid/setgid/sticky bits,
+            # Restore regular POSIX permissions without setuid/setgid/sticky or world-write bits,
             # guaranteeing owner read/write bits even if packed from read-only /app files.
-            perm = ((info.external_attr >> 16) & 0o777)
-            if perm:
-                try:
-                    os.chmod(target_path, perm | 0o600)
-                except OSError:
-                    pass
+            perm = (info.external_attr >> 16) & 0o775
+            try:
+                os.chmod(target_path, perm | 0o600)
+            except OSError:
+                pass
 
     return res

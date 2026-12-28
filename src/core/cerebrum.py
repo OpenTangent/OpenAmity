@@ -275,8 +275,13 @@ MANUAL_TOPICS: Dict[str, Dict[str, Any]] = {
     },
     "browser": {
         "file": "browser.md",
-        "summary": "WebSearch vs Browser, ephemeral element IDs, Set-of-Marks screenshots, uploads, tabs, 4s waits, downloads, and 24h cache.",
-        "tools": ("Browser", "WebSearch"),
+        "summary": "3-step Browser workflow (Browser_search, Browser_view_page, Browser_navigate), ephemeral IDs, SoM screenshots, uploads, tabs, 4s waits, and 24h cache.",
+        "tools": ("Browser",),
+    },
+    "desktop": {
+        "file": "desktop.md",
+        "summary": "Linux Desktop GUI control: 0..1000 coords, SoM vs grid, Desktop_zoom, straight/SVG vector drags, virtual monitor, and [USER_INTERRUPT] respect.",
+        "tools": ("Desktop",),
     },
     "terminal_files": {
         "file": "terminal_files.md",
@@ -314,6 +319,12 @@ MANUAL_TOPIC_ALIASES: Dict[str, str] = {
     "websearch": "browser",
     "browsing": "browser",
     "som": "browser",
+    "gui": "desktop",
+    "screen": "desktop",
+    "mouse": "desktop",
+    "keyboard": "desktop",
+    "drag": "desktop",
+    "virtual_monitor": "desktop",
     "terminal": "terminal_files",
     "files": "terminal_files",
     "shell": "terminal_files",
@@ -2650,39 +2661,10 @@ class Cerebrum:
         if not cold_entries:
             return ""
 
-        by_domain: Dict[str, Dict[str, Any]] = {}
-        for entry in cold_entries:
-            domain = entry["skill_name"]
-            bucket = by_domain.get(domain)
-            if bucket is None:
-                bucket = {
-                    "count": 0,
-                    "summary": entry["directory_summary"],
-                    "fallback_desc": entry["fallback_desc"],
-                    "cmds": [],
-                }
-                by_domain[domain] = bucket
-            bucket["count"] += 1
-            dname = entry["name"]
-            suffix = dname.split("_", 1)[1] if "_" in dname else dname
-            bucket["cmds"].append(suffix)
-
-        lines = [
-            "## On-Demand Tools (`Tools_discover` + `Tools_invoke`)",
-            "Call `Tools_discover(domain=...)` or `Tools_discover(query=...)` for schemas, then `Tools_invoke(tool_name, arguments)`.",
-        ]
-        for domain in sorted(by_domain.keys(), key=lambda s: (s.lower(), s)):
-            info = by_domain[domain]
-            summary = info["summary"]
-            if not summary:
-                fb = info["fallback_desc"]
-                if fb:
-                    first_sentence = fb.split(". ", 1)[0].strip().rstrip(".")
-                    summary = first_sentence[:88]
-                else:
-                    summary = ", ".join(info["cmds"])[:88]
-            lines.append(f"- **{domain}** ({info['count']}): {summary}")
-        return "\n".join(lines) + "\n"
+        return (
+            "For additional tools beyond your core set, call `Tools_discover()` "
+            "(no args lists all domains) and `Tools_invoke(tool_name, arguments)`.\n"
+        )
 
     def get_agent_manual(self, include_tool_entries: bool = False) -> str:
         """Generates the static-prefix-safe Agent Manual from `agent_manual.md`."""

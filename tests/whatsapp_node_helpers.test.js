@@ -193,3 +193,306 @@ test('browserMessageVisibilityHelper filters system/revoked events and counts vi
     ctx.removeTrackedVisibleUnreadInBrowser('false_2782111@c.us_STANZA101', 'STANZA101');
     ctx.clearTrackedVisibleUnreadForChatInBrowser('2782111@c.us');
 });
+
+test('browserSerializeMessage surfaces message reactions with resolved sender labels', async () => {
+    const mockWindow = {
+        WPP: {
+            conn: {
+                getMyUserId: () => ({ _serialized: '27820000000@c.us' }),
+                getMyUserLid: () => ({ _serialized: '111111@lid' }),
+            },
+            contact: {
+                getPnLidEntry: async (sid) => {
+                    if (sid === '27821111111@c.us') return { contact: { name: 'Alice' } };
+                    if (sid === '222222@lid') return { contact: { pushname: 'Bob' } };
+                    return null;
+                },
+                get: async (sid) => {
+                    if (sid === '27823333333@c.us') return { shortName: 'Carol' };
+                    return null;
+                },
+            },
+            chat: {
+                getReactions: async (msgId) => {
+                    assert.equal(msgId, 'false_123@g.us_MSG999');
+                    return {
+                        reactionByMe: { reactionText: '🎯', senderUserJid: '27820000000@c.us' },
+                        reactions: [
+                            {
+                                aggregateEmoji: '👍',
+                                hasReactionByMe: false,
+                                senders: [
+                                    { reactionText: '👍', sender: { _serialized: '27821111111@c.us' } },
+                                    { reactionText: '👍', sender: { _serialized: '222222@lid' } },
+                                    { reactionText: '', sender: { _serialized: '27829999999@c.us' } },
+                                ],
+                            },
+                            {
+                                aggregateEmoji: '❤️',
+                                hasReactionByMe: false,
+                                senders: [
+                                    { reactionText: '❤️', sender: { _serialized: '27823333333@c.us' } },
+                                ],
+                            },
+                        ],
+                    };
+                },
+            },
+        },
+    };
+
+    const ctx = loadBrowserHelper(bridge.browserSerializeMessage, { window: mockWindow });
+    const serialized = await ctx.serializeMsgInBrowser(
+        {
+            id: { _serialized: 'false_123@g.us_MSG999', fromMe: false },
+            chatId: { _serialized: '123@g.us' },
+            from: { _serialized: '123@g.us' },
+            author: { _serialized: '27821111111@c.us' },
+            notifyName: 'Alice',
+            type: 'chat',
+            body: 'Great insight!',
+            t: 1776158101,
+        },
+        { id: { _serialized: '123@g.us' }, name: 'Project Team' }
+    );
+
+    assert.equal(Array.isArray(serialized.reactions), true);
+    assert.equal(serialized.reactions.length, 3);
+    const reactionsPlain = JSON.parse(JSON.stringify(serialized.reactions));
+    const byEmoji = new Map(reactionsPlain.map((r) => [r.emoji, r]));
+    assert.deepEqual(byEmoji.get('👍'), {
+        emoji: '👍',
+        senders: ['Alice', 'Bob'],
+        hasReactionByMe: false,
+        count: 2,
+    });
+    assert.deepEqual(byEmoji.get('❤️'), {
+        emoji: '❤️',
+        senders: ['Carol'],
+        hasReactionByMe: false,
+        count: 1,
+    });
+    assert.deepEqual(byEmoji.get('🎯'), {
+        emoji: '🎯',
+        senders: ['You'],
+        hasReactionByMe: true,
+        count: 1,
+    });
+});
+
+test('browserSerializeMessage does not fabricate Date.now() when timestamp is missing', async () => {
+    const mockWindow = { WPP: { conn: {}, contact: {}, chat: {} } };
+    const ctx = loadBrowserHelper(bridge.browserSerializeMessage, { window: mockWindow });
+
+    const missingTs = await ctx.serializeMsgInBrowser(
+        {
+            id: { _serialized: 'false_100000000000105@lid_MSG1', fromMe: false },
+            chatId: { _serialized: '100000000000105@lid' },
+            from: { _serialized: '100000000000105@lid' },
+            type: 'chat',
+            body: 'What are the pricing?',
+        },
+        { id: { _serialized: '100000000000105@lid' }, name: 'Taylor' }
+    );
+    assert.equal(missingTs.timestamp, null);
+
+    const fromFallbackField = await ctx.serializeMsgInBrowser(
+        {
+            id: { _serialized: 'false_100000000000105@lid_MSG2', fromMe: false },
+            chatId: { _serialized: '100000000000105@lid' },
+            from: { _serialized: '100000000000105@lid' },
+            __x_t: 1796815000,
+            type: 'chat',
+            body: 'Has __x_t',
+        },
+        { id: { _serialized: '100000000000105@lid' }, name: 'Taylor' }
+    );
+    assert.equal(fromFallbackField.timestamp, 1796815000);
+});
+
+test('browserResolveTarget maps @c.us/phone/name targets to existing @lid chats and prefers active chats over non-chat contacts', async () => {
+    const chats = [
+        { id: { _serialized: '100000000000102@lid', user: '100000000000102' }, name: '100000000000102', t: 1797325000 },
+        { id: { _serialized: '100000000000101@lid', user: '100000000000101' }, name: '100000000000101', t: 1797320867 },
+        { id: { _serialized: '120363000000000002@g.us', user: '120363000000000002' }, name: 'Research Guild', t: 1797324000 },
+    ];
+    const chatMap = new Map(chats.map((c) => [c.id._serialized, c]));
+
+    const mockWindow = {
+        WPP: {
+            chat: {
+                get: async (cid) => chatMap.get(typeof cid === 'string' ? cid : (cid && cid._serialized)) || null,
+                list: async () => chats,
+            },
+            contact: {
+                list: async () => [
+                    // Empty user contact (regression guard for cleanInput.endsWith(''))
+                    { id: { _serialized: 'broken@c.us', user: '' }, name: 'Broken' },
+                    // Group member named exact "Jordan" with NO DM chat
+                    { id: { _serialized: '100000000000109@lid', user: '100000000000109' }, pushname: 'Jordan' },
+                    // Actual Jordan Taylor with an active @lid DM chat
+                    { id: { _serialized: '100000000000101@lid', user: '100000000000101' }, name: 'Jordan Taylor', phoneNumber: { user: '27820000101' } },
+                    // Alex stored in contacts under @c.us while actual chat is @lid
+                    { id: { _serialized: '27820000102@c.us', user: '27820000102' }, pushname: 'Alex' },
+                ],
+                getPnLidEntry: async (id) => {
+                    if (id === '27820000102@c.us' || id === '100000000000102@lid') {
+                        return {
+                            lid: { id: '100000000000102', server: 'lid', _serialized: '100000000000102@lid' },
+                            phoneNumber: { id: '27820000102', server: 'c.us', _serialized: '27820000102@c.us' },
+                        };
+                    }
+                    if (id === '27820000101@c.us' || id === '100000000000101@lid') {
+                        return {
+                            lid: { id: '100000000000101', server: 'lid', _serialized: '100000000000101@lid' },
+                            phoneNumber: { id: '27820000101', server: 'c.us', _serialized: '27820000101@c.us' },
+                        };
+                    }
+                    return null;
+                },
+                queryExists: async (wid) => {
+                    if (wid === '27820000999@c.us') {
+                        return { wid: { _serialized: '27820000999@c.us' } };
+                    }
+                    return null;
+                },
+            },
+        },
+    };
+
+    const ctx = loadBrowserHelper(bridge.browserResolveTarget, { window: mockWindow });
+
+    // 1. Alex phone number resolves directly to existing @lid chat (not @c.us)
+    assert.equal(await ctx.resolveTargetInBrowser('+27 82 000 0102'), '100000000000102@lid');
+    assert.equal(await ctx.resolveTargetInBrowser('27820000102'), '100000000000102@lid');
+    assert.equal(await ctx.resolveTargetInBrowser('27820000102@c.us'), '100000000000102@lid');
+    assert.equal(await ctx.resolveTargetInBrowser('27820000102@s.whatsapp.net'), '100000000000102@lid');
+
+    // 2. Explicit @lid passes through intact (not mangled into @c.us)
+    assert.equal(await ctx.resolveTargetInBrowser('100000000000102@lid'), '100000000000102@lid');
+
+    // 3. Alex by name resolves to existing @lid chat via getPnLidEntry
+    assert.equal(await ctx.resolveTargetInBrowser('Alex'), '100000000000102@lid');
+
+    // 4. "Jordan" prefers Jordan Taylor's existing DM chat over exact-pushname group member with no chat
+    assert.equal(await ctx.resolveTargetInBrowser('Jordan'), '100000000000101@lid');
+
+    // 5. Group lookup by name
+    assert.equal(await ctx.resolveTargetInBrowser('Research Guild'), '120363000000000002@g.us');
+
+    // 6. Brand-new phone number with no existing chat still resolves for /send
+    assert.equal(await ctx.resolveTargetInBrowser('0820000999'), '27820000999@c.us');
+    assert.equal(await ctx.resolveExistingChatIdInBrowser('27820000999@c.us'), null);
+});
+
+test('WS5-01: loopback Host/Origin/Bearer auth middleware and bridge hardening', async () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const http = require('node:http');
+    const express = require(path.join(__dirname, '..', 'src', 'tools', 'whatsapp_node', 'node_modules', 'express'));
+
+    // 1. Host validation
+    assert.equal(bridge.isAllowedLoopbackHost('localhost:3000', 3000), true);
+    assert.equal(bridge.isAllowedLoopbackHost('127.0.0.1:3000', 3000), true);
+    assert.equal(bridge.isAllowedLoopbackHost('[::1]:3000', 3000), true);
+    assert.equal(bridge.isAllowedLoopbackHost('localhost', 3000), true);
+    assert.equal(bridge.isAllowedLoopbackHost('localhost:9999', 3000), false);
+    assert.equal(bridge.isAllowedLoopbackHost('evil.com:3000', 3000), false);
+    assert.equal(bridge.isAllowedLoopbackHost('192.168.1.5:3000', 3000), false);
+    assert.equal(bridge.isAllowedLoopbackHost('', 3000), false);
+
+    // 2. Origin validation
+    assert.equal(bridge.isAllowedLoopbackOrigin(undefined), true);
+    assert.equal(bridge.isAllowedLoopbackOrigin(''), true);
+    assert.equal(bridge.isAllowedLoopbackOrigin('http://localhost:3000'), true);
+    assert.equal(bridge.isAllowedLoopbackOrigin('http://127.0.0.1:3000'), true);
+    assert.equal(bridge.isAllowedLoopbackOrigin('https://evil.example'), false);
+    assert.equal(bridge.isAllowedLoopbackOrigin('null'), false);
+
+    // 3. Constant-time bearer token verification
+    const secret = 's3cr3t-per-launch-token-1234567890';
+    assert.equal(bridge.verifyBearerToken(`Bearer ${secret}`, secret), true);
+    assert.equal(bridge.verifyBearerToken(`bearer ${secret}`, secret), true);
+    assert.equal(bridge.verifyBearerToken('Bearer wrong', secret), false);
+    assert.equal(bridge.verifyBearerToken(secret, secret), false);
+    assert.equal(bridge.verifyBearerToken('', secret), false);
+    assert.equal(bridge.verifyBearerToken(`Bearer ${secret}`, ''), false);
+
+    // 4. Live HTTP middleware tests on 127.0.0.1 ephemeral port
+    let activeToken = secret;
+    const testApp = express();
+    testApp.use(bridge.createAuthMiddleware(() => activeToken, 0));
+    testApp.get('/status', (req, res) => res.json({ ok: true }));
+
+    const srv = await new Promise((resolve) => {
+        const s = testApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = srv.address();
+
+    function reqJson(reqPath, headers = {}) {
+        return new Promise((resolve, reject) => {
+            const req = http.request(
+                { host: '127.0.0.1', port: addr.port, path: reqPath, method: 'GET', headers },
+                (res) => {
+                    let body = '';
+                    res.on('data', (chunk) => { body += chunk; });
+                    res.on('end', () => resolve({ status: res.statusCode, body }));
+                }
+            );
+            req.on('error', reject);
+            req.end();
+        });
+    }
+
+    try {
+        // Missing token -> 401
+        const noAuth = await reqJson('/status');
+        assert.equal(noAuth.status, 401);
+
+        // Wrong token -> 401
+        const badAuth = await reqJson('/status', { Authorization: 'Bearer nope' });
+        assert.equal(badAuth.status, 401);
+
+        // Non-loopback Host -> 403 (DNS rebinding guard)
+        const badHost = await reqJson('/status', {
+            Host: 'attacker.example:3000',
+            Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(badHost.status, 403);
+
+        // Cross-origin Origin -> 403
+        const badOrigin = await reqJson('/status', {
+            Origin: 'https://evil.example',
+            Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(badOrigin.status, 403);
+
+        // Unset token -> 503 fail-closed
+        activeToken = '';
+        const noTokenConfigured = await reqJson('/status', {
+            Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(noTokenConfigured.status, 503);
+
+        // Valid token -> 200
+        activeToken = secret;
+        const okRes = await reqJson('/status', {
+            Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(okRes.status, 200);
+        assert.deepEqual(JSON.parse(okRes.body), { ok: true });
+    } finally {
+        await new Promise((resolve) => srv.close(resolve));
+    }
+
+    // 5. Static hardening invariants on server.js
+    const serverSrc = fs.readFileSync(
+        path.join(__dirname, '..', 'src', 'tools', 'whatsapp_node', 'server.js'),
+        'utf8'
+    );
+    assert.equal(/app\.post\(\s*['"]\/eval['"]/.test(serverSrc), false, '/eval route must be removed');
+    assert.equal(serverSrc.includes('--disable-web-security'), false, '--disable-web-security must be removed');
+    assert.equal(serverSrc.includes('setBypassCSP(true)'), false, 'setBypassCSP(true) must be removed');
+    assert.equal(serverSrc.includes('IsolateOrigins'), false, 'site-per-process bypass must be removed');
+    assert.match(serverSrc, /app\.listen\(\s*port\s*,\s*['"]127\.0\.0\.1['"]/, 'must bind strictly to 127.0.0.1');
+});

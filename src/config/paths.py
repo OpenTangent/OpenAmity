@@ -276,15 +276,18 @@ def get_browser_download_dir(agent_name: str) -> str:
 
 
 def get_fpgen_data_dir() -> str:
-    """Returns the writable directory for Camoufox's pinned fpgen model data.
+    """Returns the writable directory for Camoucat's pinned fpgen model data.
 
-    Respects the ``CAMOUFOX_FPGEN_DATA`` environment variable if set and non-empty;
-    otherwise defaults to ``$XDG_CACHE_HOME/camoufox/fpgen_data``.
+    Respects ``CAMOUCAT_FPGEN_DATA`` (or legacy ``CAMOUFOX_FPGEN_DATA``) if set
+    and non-empty; otherwise defaults to ``$XDG_CACHE_HOME/camoucat/fpgen_data``.
     """
-    env_dir = os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip()
+    env_dir = (
+        os.environ.get("CAMOUCAT_FPGEN_DATA", "").strip()
+        or os.environ.get("CAMOUFOX_FPGEN_DATA", "").strip()
+    )
     if env_dir:
         return os.path.expanduser(env_dir)
-    return os.path.join(get_app_cache_dir(), "camoufox", "fpgen_data")
+    return os.path.join(get_app_cache_dir(), "camoucat", "fpgen_data")
 
 
 def get_audio_cache_dir(agent_id: str = None) -> str:

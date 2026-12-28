@@ -792,9 +792,12 @@ def test_browser_manager_headless_async_interactions(isolated_agent_env, tmp_pat
         assert selected_opts[-1] == (None, "opt_val")
 
         # 5. upload: missing path, direct input[type=file], button file-chooser, implicit file input
-        err_missing = await bm._upload_async(str(tmp_path / "missing.txt"))
+        from config import paths as _oa_paths
+        approved_dir = Path(_oa_paths.get_browser_cache_dir(isolated_agent_env["agent_id"]))
+        approved_dir.mkdir(parents=True, exist_ok=True)
+        err_missing = await bm._upload_async(str(approved_dir / "missing.txt"))
         assert "error" in err_missing
-        sample_file = tmp_path / "report.txt"
+        sample_file = approved_dir / "report.txt"
         sample_file.write_text("hello", encoding="utf-8")
         res_direct = await bm._upload_async(str(sample_file), element_id=2)
         assert "Successfully uploaded" in res_direct
@@ -818,7 +821,7 @@ def test_browser_manager_headless_async_interactions(isolated_agent_env, tmp_pat
         assert second_dl.endswith("archive_1.zip")
 
     asyncio.run(_run_all())
-    assert any(str(tmp_path / "report.txt") in u for u in uploaded_files)
+    assert any("report.txt" in u for u in uploaded_files)
 
 
 # =============================================================================

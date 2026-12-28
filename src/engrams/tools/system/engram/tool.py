@@ -128,7 +128,7 @@ class SystemTool(Tool):
         "platform_info (Returns host OS, uptime, CPU/RAM usage, and version.)",
         "settings (Inspects current agent configuration and voice settings.)",
         "get_external_ip (Queries current public IP address.)",
-        "create_backup [target] [backup_location] (Starts .oaa snapshot for 'self' or 'all' agents in a background thread.)",
+        "create_backup [target] [backup_location] (Starts .oaa snapshot for 'self' in a background thread within the approved backup directory.)",
         "check_backup_status [backup_id] (Checks the progress and status of a background backup task.)",
         "kill_backup [backup_id] (Terminates a running background backup task if it freezes.)",
         "set_custom_voice <custom_prompt> [voice_model] (Sets custom directorial voice delivery style and optional base voice or custom Voice ID.)",
@@ -147,6 +147,7 @@ class SystemTool(Tool):
             "index",
             "memory",
             "browser",
+            "desktop",
             "terminal_files",
             "channels",
             "agency_pulses",
@@ -188,17 +189,17 @@ class SystemTool(Tool):
             },
             {
                 "name": "System_create_backup",
-                "description": "Start async .oaa backup; returns backup_id (see manual 'backups_api').",
+                "description": "Start async .oaa self-backup within the approved backup dir; returns backup_id (see manual 'backups_api').",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "target": {
                             "type": "STRING",
-                            "description": "'self' (default) or 'all'."
+                            "description": "Must be 'self' (multi-agent backups require GUI)."
                         },
                         "backup_location": {
                             "type": "STRING",
-                            "description": "Output dir (omit for default)."
+                            "description": "Optional subdirectory inside approved backup root (omit for default)."
                         }
                     }
                 }
@@ -523,20 +524,36 @@ class SystemTool(Tool):
         else:
             target = "self"
 
+        # WS1-01: Runtime LLM calls are strictly restricted to target="self".
+        # Multi-agent backups ("all") are reserved for authenticated GUI actions.
+        if target != "self":
+            return (
+                f"Error: System_create_backup only permits target='self' from runtime agent calls "
+                f"(got target='{target}'). Multi-agent backups must be initiated from the GUI Settings panel."
+            )
+
         custom_dest = kwargs.get("backup_location")
         if custom_dest and isinstance(custom_dest, str):
             custom_dest = custom_dest.strip()
             if not custom_dest:
                 custom_dest = None
+        else:
+            custom_dest = None
 
         from core.backup_manager import (
             create_agent_backup,
-            create_all_backups,
             get_default_backup_location,
-            BackupTaskManager
+            is_within_approved_backup_root,
+            BackupTaskManager,
         )
 
-        dest_dir = custom_dest or get_default_backup_location()
+        # WS1-01: Validate destination_dir via realpath containment against approved backup root
+        candidate_dest = custom_dest or get_default_backup_location()
+        ok_dest, dest_or_err = is_within_approved_backup_root(candidate_dest)
+        if not ok_dest:
+            return f"Error: {dest_or_err}"
+        dest_dir = dest_or_err
+
         call_id = kwargs.get("_call_id")
         wait = kwargs.get("wait", False)
 
@@ -554,7 +571,7 @@ class SystemTool(Tool):
         agent_id = None
         if self.orchestrator:
             agent_id = getattr(self.orchestrator, "agent_id", None)
-        if target != "all" and not agent_id:
+        if not agent_id:
             return "Error: Agent ID is not available from orchestrator to perform self backup."
 
         task = task_mgr.create_task(
@@ -574,29 +591,15 @@ class SystemTool(Tool):
 
             try:
                 task.status = "in_progress"
-                if target == "all":
-                    paths_created = create_all_backups(
-                        destination_dir=dest_dir,
-                        progress_callback=on_progress,
-                        cancel_event=task.cancel_event
-                    )
-                    task.created_paths = paths_created
-                    if task.cancel_event.is_set():
-                        task.status = "cancelled"
-                    elif paths_created:
-                        task.status = "completed"
-                    else:
-                        task.status = "failed"
-                        task.error = "No backups could be created."
-                else:
-                    path_created = create_agent_backup(
-                        agent_id,
-                        destination_dir=dest_dir,
-                        progress_callback=on_progress,
-                        cancel_event=task.cancel_event
-                    )
-                    task.created_paths = [path_created]
-                    task.status = "completed"
+                path_created = create_agent_backup(
+                    agent_id,
+                    destination_dir=dest_dir,
+                    progress_callback=on_progress,
+                    cancel_event=task.cancel_event,
+                    agent_initiated=True,
+                )
+                task.created_paths = [path_created]
+                task.status = "completed"
                 task.end_time = time.time()
                 if task.total_files > 0:
                     task.percent = 100.0
@@ -648,16 +651,9 @@ class SystemTool(Tool):
         if wait:
             thread.join()
             if task.status == "completed":
-                if target == "all":
-                    lines = [f"Successfully created backup(s) for all agents in '{dest_dir}':"]
-                    for p in task.created_paths:
-                        sz = format_bytes(os.path.getsize(p)) if os.path.exists(p) else "0 B"
-                        lines.append(f"- {os.path.basename(p)} ({sz}) -> {p}")
-                    return "\n".join(lines)
-                else:
-                    path_created = task.created_paths[0] if task.created_paths else ""
-                    sz = format_bytes(os.path.getsize(path_created)) if os.path.exists(path_created) else "0 B"
-                    return f"Successfully created backup snapshot:\n- {os.path.basename(path_created)} ({sz})\nPath: {path_created}"
+                path_created = task.created_paths[0] if task.created_paths else ""
+                sz = format_bytes(os.path.getsize(path_created)) if os.path.exists(path_created) else "0 B"
+                return f"Successfully created backup snapshot:\n- {os.path.basename(path_created)} ({sz})\nPath: {path_created}"
             elif task.status == "cancelled":
                 return f"Backup task '{task.task_id}' was cancelled."
             else:

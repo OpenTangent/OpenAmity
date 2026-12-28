@@ -1,202 +1,141 @@
-import os
-import sys
+"""Unit tests for unified BrowserSkill lightweight commands, primp log rebinding, and deprecation shim."""
+
+import io
 import logging
-import pytest
-import requests
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-
-from tools.web_search_tool import WebSearchSkill
-from core.logger_config import (
-    agent_id_var,
-    set_active_websearch_agent_id,
-    get_active_websearch_agent_id,
-    ColorFormatter,
-    FileFormatter,
-    BaseFormatter,
-    VerbosityFilter,
-    AgentDispatchingHandler,
-)
-import concurrent.futures
-
-try:
-    from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
-except ImportError:
-    class DDGSException(Exception):
-        pass
-    class RatelimitException(DDGSException):
-        pass
-    class TimeoutException(DDGSException):
-        pass
+from core import logger_config
+from engrams.tools.browser.engram.tool import BrowserSkill
 
 
-class MockOrchestrator:
-    def __init__(self, agent_id="agent-search-test"):
-        self.agent_id = agent_id
+def _make_browser_skill():
+    orchestrator = MagicMock()
+    orchestrator.agent_id = "test_agent"
+    orchestrator.agent_name = "TestAgent"
+    orchestrator.settings_manager = None
+    return BrowserSkill(orchestrator=orchestrator)
 
 
-@pytest.fixture
-def mock_orch():
-    return MockOrchestrator()
+def test_primp_log_filter_rebinds_to_tool_browser():
+    """PrimpLogFilter should rebind primp logger records to tool.Browser."""
+    record = logging.LogRecord(
+        name="primp",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="GET https://example.com",
+        args=(),
+        exc_info=None,
+    )
+    filt = logger_config.PrimpLogFilter()
+    assert filt.filter(record) is True
+    assert record.name == "tool.Browser"
 
 
-def test_web_search_zero_results_empty_list(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
+def test_color_formatter_renders_primp_as_browser_blue():
+    """ColorFormatter should render primp logs as [Browser] with #3B82F6 (59;130;246)."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(logger_config.PrimpLogFilter())
+    handler.setFormatter(logger_config.ColorFormatter())
 
-    with patch("tools.web_search_tool.DDGS") as mock_ddgs:
-        instance = MagicMock()
-        instance.__enter__.return_value = instance
-        instance.text.return_value = iter([])
-        mock_ddgs.return_value = instance
+    test_logger = logging.getLogger("primp_test_browser_color")
+    test_logger.handlers = [handler]
+    test_logger.setLevel(logging.INFO)
+    test_logger.propagate = False
 
-        result = tool.execute("search", query="nonexistent query")
-        assert result == "No results found for query: nonexistent query"
-
-        # Check caplog for NO ERROR logs
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-
-        # Verify info log was recorded
-        info_records = [r for r in caplog.records if "No results found" in r.message]
-        assert len(info_records) > 0
-
-
-def test_web_search_zero_results_ddgs_exception(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
-
-    with patch("tools.web_search_tool.DDGS") as mock_ddgs:
-        instance = MagicMock()
-        instance.__enter__.return_value = instance
-        instance.text.side_effect = DDGSException("No results found.")
-        mock_ddgs.return_value = instance
-
-        result = tool.execute("search", query="obscure search term")
-        assert result == "No results found for query: obscure search term"
-
-        # Check caplog for NO ERROR logs
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-
-        # Verify info log was recorded
-        info_records = [r for r in caplog.records if "No results found" in r.message]
-        assert len(info_records) > 0
+    record = logging.LogRecord(
+        name="primp",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="response 200",
+        args=(),
+        exc_info=None,
+    )
+    handler.handle(record)
+    output = stream.getvalue()
+    assert "Browser" in output
+    assert "59;130;246" in output
 
 
-def test_web_search_rate_limit_handling(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
+def test_browser_skill_color_and_deprecation_shim():
+    """BrowserSkill declares #3B82F6 and tools.web_search_tool.WebSearchSkill aliases it."""
+    from tools.web_search_tool import WebSearchSkill
 
-    with patch("tools.web_search_tool.DDGS") as mock_ddgs:
-        instance = MagicMock()
-        instance.__enter__.return_value = instance
-        instance.text.side_effect = RatelimitException("Rate limit 429 exceeded")
-        mock_ddgs.return_value = instance
-
-        result = tool.execute("search", query="test query")
-        assert "rate limit reached" in result.lower()
-
-        # Should be a warning, not an error
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warning_records) > 0
+    assert BrowserSkill.name == "Browser"
+    assert BrowserSkill.color == "#3B82F6"
+    assert WebSearchSkill is BrowserSkill
 
 
-def test_web_search_timeout_handling(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
+def test_browser_search_offline_mock():
+    """BrowserSkill.search formats DDGS results without live network calls."""
+    skill = _make_browser_skill()
+    fake_ddgs = MagicMock()
+    fake_ddgs.__enter__.return_value = fake_ddgs
+    fake_ddgs.text.return_value = [
+        {"title": "OpenAmity", "href": "https://openamity.ai", "body": "Sovereign AI"}
+    ]
 
-    with patch("tools.web_search_tool.DDGS") as mock_ddgs:
-        instance = MagicMock()
-        instance.__enter__.return_value = instance
-        instance.text.side_effect = TimeoutException("Connection timed out after 10s")
-        mock_ddgs.return_value = instance
+    with patch("engrams.tools.browser.engram.tool.DDGS", return_value=fake_ddgs):
+        result = skill.execute("search", query="openamity")
 
-        result = tool.execute("search", query="slow query")
-        assert "timed out" in result.lower()
-
-        # Should be a warning, not an error
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warning_records) > 0
+    assert "OpenAmity" in result
+    assert "https://openamity.ai" in result
+    assert "Sovereign AI" in result
 
 
-def test_primp_log_rebinding_and_formatting():
-    agent_id_var.set("agent-search-test")
+def test_browser_view_page_offline_mock():
+    """BrowserSkill.view_page delegates to fetch_page_as_markdown cleanly offline."""
+    skill = _make_browser_skill()
 
-    primp_logger = logging.getLogger("primp")
-    record = primp_logger.makeRecord(
-        "primp", logging.INFO, "test.py", 10, "response: https://example.com 200", (), None
+    with patch(
+        "engrams.tools.browser.engram.tool.fetch_page_as_markdown",
+        return_value="Title: Example\n\nMarkdown Content:\nHello world",
+    ) as mock_fetch:
+        result = skill.execute("view_page", url="https://example.com", mode="reader", max_chars=5000)
+
+    assert "Hello world" in result
+    mock_fetch.assert_called_once_with("https://example.com", mode="reader", max_chars=5000)
+
+
+def test_browser_view_page_uses_core_web_markdown_http_get_offline():
+    """End-to-end view_page through core.web_markdown works with _http_get mocked offline."""
+    skill = _make_browser_skill()
+    html = b"<html><head><title>Offline Page</title></head><body><article><p>Local converter works.</p></article></body></html>"
+
+    fake_http_res = SimpleNamespace(
+        content=html,
+        headers={"content-type": "text/html; charset=utf-8"},
+        encoding="utf-8",
+        final_url="https://example.com/",
+        error=None,
     )
 
-    # VerbosityFilter and PrimpLogFilter rebind name
-    vf = VerbosityFilter()
-    vf.filter(record)
-    assert record.name == "tool.WebSearch"
+    with patch("core.web_markdown._validate_url", return_value=None), \
+         patch("core.web_markdown._http_get", return_value=fake_http_res):
+        result = skill.execute("view_page", url="https://example.com/")
 
-    # BaseFormatter maps it to tool.WebSearch
-    bf = BaseFormatter()
-    source = bf.get_source(record)
-    assert source == "tool.WebSearch"
-
-    # ColorFormatter colors it and includes agent name
-    cf = ColorFormatter()
-    formatted = cf.format(record)
-    assert "[tool.WebSearch]" in formatted
-    # Cyan tool color code for WebSearch (#00BCD4 -> 0;188;212)
-    assert "\x1b[38;2;0;188;212m" in formatted
-
-    # FileFormatter formats with agent and tool
-    ff = FileFormatter()
-    file_formatted = ff.format(record)
-    assert "[tool.WebSearch]" in file_formatted
+    assert "Title: Offline Page" in result
+    assert "Local converter works." in result
 
 
-def test_thread_pool_executor_context_propagation():
-    test_id = "agent-threadpool-test"
-    agent_id_var.set(test_id)
+def test_browser_download_image_offline_mock(tmp_path, monkeypatch):
+    """BrowserSkill.download_image saves image bytes with requests.get mocked offline."""
+    skill = _make_browser_skill()
+    monkeypatch.setattr(skill, "_get_cache_dir", lambda: str(tmp_path))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        future = executor.submit(lambda: agent_id_var.get())
-        result = future.result()
-        assert result == test_id
+    fake_resp = MagicMock()
+    fake_resp.headers = {"Content-Type": "image/jpeg"}
+    fake_resp.iter_content.return_value = [b"\xff\xd8\xff\xe0test"]
+    fake_resp.raise_for_status.return_value = None
 
+    with patch("engrams.tools.browser.engram.tool._validate_url", return_value=None), \
+         patch("engrams.tools.browser.engram.tool.requests.get", return_value=fake_resp) as mock_get:
+        result = skill.execute("download_image", url="https://example.com/pic.jpg", filename="pic.jpg")
 
-def test_view_page_request_exception_is_warning(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
-
-    with patch("requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status.side_effect = requests.exceptions.HTTPError("422 Client Error: Unprocessable Entity")
-        mock_get.return_value = mock_resp
-
-        result = tool.execute("view_page", url="https://example.com/deadlink")
-        assert "Failed to fetch page" in result
-
-        # Must not be logged as ERROR
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warning_records) > 0
-
-
-def test_download_image_request_exception_is_warning(mock_orch, caplog):
-    tool = WebSearchSkill(orchestrator=mock_orch)
-    caplog.set_level(logging.DEBUG)
-
-    with patch("requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status.side_effect = requests.exceptions.ConnectionError("Connection failed")
-        mock_get.return_value = mock_resp
-
-        result = tool.execute("download_image", url="https://example.com/bad.png")
-        assert "Failed to download image" in result
-
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(error_records) == 0
-        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warning_records) > 0
+    assert "Image downloaded successfully" in result["result"]
+    assert len(result["media"]) == 1
+    mock_get.assert_called_once()

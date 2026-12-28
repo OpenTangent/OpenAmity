@@ -79,6 +79,6 @@ def test_desktop_app_id_dev_entry_escaping_and_openrouter_cache_seeding(tmp_path
     # Agent base dir requires non-empty agent_id
     with pytest.raises(ValueError):
         paths.get_base_dir_for("")
-    assert paths.get_fpgen_data_dir().endswith(os.path.join("camoufox", "fpgen_data"))
-    monkeypatch.setenv("CAMOUFOX_FPGEN_DATA", str(tmp_path / "custom_fpgen"))
+    assert paths.get_fpgen_data_dir().endswith(os.path.join("camoucat", "fpgen_data"))
+    monkeypatch.setenv("CAMOUCAT_FPGEN_DATA", str(tmp_path / "custom_fpgen"))
     assert paths.get_fpgen_data_dir() == str(tmp_path / "custom_fpgen")

@@ -157,10 +157,13 @@ def test_openrouter_anthropic_prompt_caching_and_sticky_session(monkeypatch, tmp
             assert len(sys_msg["content"]) == 2
             assert sys_msg["content"][0]["type"] == "text"
             assert "Static Soul Jar & Manual" in sys_msg["content"][0]["text"]
-            assert sys_msg["content"][0]["cache_control"] == {"type": "ephemeral"}
+            assert sys_msg["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
             assert sys_msg["content"][1]["type"] == "text"
             assert MEMORY_BEGIN in sys_msg["content"][1]["text"]
             assert "cache_control" not in sys_msg["content"][1]
+
+            # Verify last tool carries 1h cache_control without mutating worker.openai_tools
+            assert call_kwargs["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
             # Verify extra_body carries both automatic cache_control and stable session_id
             eb = call_kwargs["extra_body"]
@@ -190,7 +193,7 @@ def test_openrouter_anthropic_prompt_caching_and_sticky_session(monkeypatch, tmp
         assert len(session_id_2) <= 256
 
 
-@pytest.mark.parametrize("model_slug", ["google/gemini-2.5-flash", "openai/gpt-4o", "xiaomi/mimo-v2.6-pro"])
+@pytest.mark.parametrize("model_slug", ["meta-llama/llama-3.3-70b", "openai/gpt-4o", "xiaomi/mimo-v2.6-pro"])
 def test_openrouter_non_anthropic_models_omit_cache_control_keep_session_id(monkeypatch, tmp_path, model_slug):
     monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
 
@@ -352,15 +355,15 @@ def test_claude_worker_three_breakpoints_and_cache_debug_log(monkeypatch, tmp_pa
         with caplog.at_level(logging.DEBUG):
             worker._process_thought(prompt="Second question", image_path=None, yolo=False)
 
-        # Breakpoint 1: system static prefix cached, dynamic uncached
-        assert captured_kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+        # Breakpoint 1: system static prefix cached (1h TTL), dynamic uncached
+        assert captured_kwargs["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert "Immutable Soul Jar" in captured_kwargs["system"][0]["text"]
         assert len(captured_kwargs["system"]) == 2
         assert "cache_control" not in captured_kwargs["system"][1]
 
-        # Breakpoint 2: tools[-1] cached, original worker.anthropic_tools untouched
+        # Breakpoint 2: tools[-1] cached (1h TTL), original worker.anthropic_tools untouched
         assert "cache_control" not in captured_kwargs["tools"][0]
-        assert captured_kwargs["tools"][1]["cache_control"] == {"type": "ephemeral"}
+        assert captured_kwargs["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert "cache_control" not in worker.anthropic_tools[1]
 
         # Breakpoint 3: penultimate message (index 1, prior assistant) has cache_control on text block, NOT thinking block
@@ -568,6 +571,8 @@ def test_media_culling_records_accurate_dropped_bytes_end_to_end(monkeypatch, tm
         {"role": "user", "content": "Turn 2"},
         {"role": "assistant", "content": "Reply 2"},
         {"role": "user", "content": "Turn 3"},
+        {"role": "assistant", "content": "Reply 3"},
+        {"role": "user", "content": "Turn 4"},
     ]
 
     culled = worker._cull_old_media()
@@ -621,6 +626,8 @@ def test_media_culling_records_accurate_dropped_bytes_end_to_end(monkeypatch, tm
         {"role": "user", "content": "T2"},
         {"role": "assistant", "content": "R2"},
         {"role": "user", "content": "T3"},
+        {"role": "assistant", "content": "R3"},
+        {"role": "user", "content": "T4"},
     ]
     assert c_worker._cull_old_media() == 1
     c_info = c_worker.consume_media_culling()
@@ -765,8 +772,8 @@ def test_openrouter_tool_result_input_cache_telemetry_and_no_deliberation_double
         assert u.output_tokens == 180
         assert u.thoughts_tokens == 70
         assert u.total_api_tokens == 20180
-        # 4000 + round(1.25*1000)=1250 + round(0.10*15000)=1500 + 180 = 6930
-        assert u.effective_billed_tokens == 6930
+        # anthropic/claude-sonnet-4 (1h static TTL): 4000 + round(2.0*1000)=2000 + round(0.10*15000)=1500 + 180 = 7680
+        assert u.effective_billed_tokens == 7680
         # 4KB tool output -> >= 1024 input + 180 output -> >= 1200 (NOT 180!)
         assert u.fatigue_delta_tokens >= 1200
         assert fatigues == [u.fatigue_delta_tokens]

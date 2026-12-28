@@ -487,7 +487,8 @@ class ChatroomEditorPanel(QWidget):
             item = self.members_layout.takeAt(0)
             w = item.widget()
             if w:
-                w.setParent(None)
+                w.hide()
+                w.deleteLater()
 
         self.agent_rows.clear()
 

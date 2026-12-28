@@ -70,18 +70,50 @@ ALLOWED_TAGS = {
 }
 
 _TAG_PATTERN = re.compile(r"<\s*(/)?\s*([a-zA-Z0-9]+)([^>]*)>")
+_HREF_ATTR_RE = re.compile(r'''(\bhref\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))''', re.IGNORECASE)
+_ALLOWED_HREF_SCHEMES = ("http://", "https://", "mailto:", "thought:toggle:")
+
+
+def _sanitize_anchor_attrs(attrs_str: str) -> str:
+    def _check_href(m):
+        prefix = m.group(1)
+        raw_val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+        unescaped = html.unescape(raw_val).strip()
+        lowered = unescaped.lower()
+        if any(lowered.startswith(sch) for sch in _ALLOWED_HREF_SCHEMES) or lowered.startswith("#"):
+            return m.group(0)
+        return ""
+    return _HREF_ATTR_RE.sub(_check_href, attrs_str)
 
 
 def sanitize_disallowed_html_tags(html_str: str) -> str:
-    """Escapes any HTML tags that are not in the allowed text-formatting whitelist."""
+    """Escapes disallowed HTML tags, strips unsafe href schemes (WS7-01), and prevents unbalanced tag breakouts (WS7-02)."""
     if not html_str:
         return ""
 
+    open_stack = []
+
     def tag_replacer(match):
         full_tag = match.group(0)
+        is_closing = bool(match.group(1))
         tag_name = match.group(2).lower()
+        attrs_str = match.group(3) or ""
         if tag_name not in ALLOWED_TAGS:
             return html.escape(full_tag)
+        if is_closing:
+            # Escape unmatched closing tags (e.g., stray </td></tr></table> attempting card breakout)
+            if tag_name not in open_stack:
+                return html.escape(full_tag)
+            while open_stack:
+                popped = open_stack.pop()
+                if popped == tag_name:
+                    break
+            return f"</{tag_name}>"
+        if tag_name not in HtmlTagBalancer.VOID_TAGS and not attrs_str.rstrip().endswith("/"):
+            open_stack.append(tag_name)
+        if tag_name == "a" and attrs_str:
+            clean_attrs = _sanitize_anchor_attrs(attrs_str)
+            return f"<a{clean_attrs}>"
         return full_tag
 
     return _TAG_PATTERN.sub(tag_replacer, html_str)

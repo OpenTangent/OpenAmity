@@ -203,6 +203,11 @@ def read_text_file(
 
     if file_size == 0:
         return f"=== File: {file_path_str} (Empty file, 0 B) ==="
+    max_text_file_bytes = 25 * 1024 * 1024  # 25 MiB OOM guard (WS2-13)
+    if file_size > max_text_file_bytes:
+        return (
+            f"Error: File '{full_path}' ({format_file_size(file_size)}) exceeds the 25 MiB safe text-read limit."
+        )
 
     perm_suffix = f" {permission_hint.strip()}" if permission_hint and permission_hint.strip() else ""
     bin_suffix = f" {binary_hint.strip()}" if binary_hint and binary_hint.strip() else ""

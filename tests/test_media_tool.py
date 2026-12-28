@@ -293,7 +293,9 @@ def test_media_generate_openrouter_success_url(media_tool_fixture):
             return mock_img_resp
         raise ValueError(f"Unexpected URL: {url}")
 
-    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+    import socket
+    fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen), patch("socket.getaddrinfo", return_value=fake_addrinfo):
         res = tool.execute("generate", prompt="A sunset on Mars")
         assert "Successfully generated and saved image to" in res["result"]
         assert len(res["media"]) == 1

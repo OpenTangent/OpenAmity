@@ -14,7 +14,26 @@ from .subagent_file_tools import SubagentFilePolicy, SubagentFileToolset
 
 load_dotenv()
 
-SUBAGENT_ALLOWED_CEREBRUM_TOOLS = frozenset({"DateTime", "WebSearch"})
+SUBAGENT_ALLOWED_CEREBRUM_TOOLS = frozenset({"DateTime"})
+SUBAGENT_ALLOWED_CEREBRUM_COMMANDS = frozenset(
+    {"Browser_search", "Browser_view_page", "Browser_download_image"}
+)
+
+
+def is_subagent_cerebrum_command_allowed(function_name: str) -> bool:
+    """Return True if *function_name* is permitted for subagent execution."""
+    if not function_name or "_" not in function_name:
+        return False
+    fn_lower = function_name.lower()
+    if fn_lower in {c.lower() for c in SUBAGENT_ALLOWED_CEREBRUM_COMMANDS}:
+        return True
+    skill_prefix = function_name.split("_", 1)[0].lower()
+    allowed_tools_lower = {t.lower() for t in SUBAGENT_ALLOWED_CEREBRUM_TOOLS}
+    if skill_prefix in allowed_tools_lower:
+        return True
+    if skill_prefix.endswith("tool") and skill_prefix[:-4] in allowed_tools_lower:
+        return True
+    return False
 
 
 class SubagentWorker:
@@ -91,9 +110,10 @@ class SubagentWorker:
         cerebrum = getattr(self.orchestrator, "cerebrum", None)
         tools_map = getattr(cerebrum, "tools", None)
         if tools_map is not None and hasattr(tools_map, "items"):
-            for name, tool in tools_map.items():
-                if name in SUBAGENT_ALLOWED_CEREBRUM_TOOLS:
-                    tool_declarations.extend(tool.get_tool_declarations())
+            for _name, tool in tools_map.items():
+                for decl in tool.get_tool_declarations():
+                    if is_subagent_cerebrum_command_allowed(decl.get("name", "")):
+                        tool_declarations.append(decl)
 
         tool_declarations.extend(self.file_toolset.get_tool_declarations())
 

@@ -329,11 +329,12 @@ def test_deepseek_worker_intelligent_media_culling(monkeypatch, tmp_path):
 
         worker._cull_media_from_history()
 
-        # Turn 1 should have been culled (older than last 4 turns)
+        # Turn 1 should have been culled (age >= reference_keep_user_turns)
         culled_turn1 = worker.history[0]
         assert culled_turn1["content"][0]["text"] == "Turn 1: here is an image"
         assert culled_turn1["content"][1]["type"] == "text"
-        assert "[Media attachment automatically culled to save tokens/memory]" in culled_turn1["content"][1]["text"]
+        assert "[Culled image" in culled_turn1["content"][1]["text"]
+        assert "Media_read" in culled_turn1["content"][1]["text"]
 
         # Turn 4 is in the recent 4 turns and must NOT be culled
         recent_turn = worker.history[5]
@@ -791,5 +792,281 @@ def test_deepseek_run_ephemeral_deliberation_no_reasoning_double_count(monkeypat
         worker.client.chat.completions.create = MagicMock(return_value=resp2)
         res2 = worker.run_ephemeral_deliberation("sys", "user")
         assert res2["tokens"] == 170
+
+
+def test_deepseek_thinking_off_overrides_legacy_setting(monkeypatch, tmp_path):
+    """Explicit thinking-level off/none/disabled must disable thinking even if core.deepseek.thinking=True."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_thinking_prec")
+        worker.start_session(system_instruction="Test prompt")
+
+        captured = {}
+
+        def mock_create(**kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return []
+
+        worker.client.chat.completions.create = mock_create
+
+        for off_val in ("off", "none", "disabled"):
+            with patch.object(
+                SettingsManager,
+                "get",
+                lambda self, key, default=None, _v=off_val: (
+                    _v if "thinking-level" in key else (True if key == "core.deepseek.thinking" else default)
+                ),
+            ):
+                worker._process_thought(prompt=f"Turn {off_val}")
+                assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+
+        # Unset/empty thinking_level falls back to legacy core.deepseek.thinking=True
+        with patch(
+            "core.cognitive_tiers.resolve_provider_tier_config",
+            return_value={"thinking_level": "", "model": "deepseek-v4-pro", "light_model": "deepseek-flash", "tier": "balanced", "is_low_token": False},
+        ), patch.object(
+            SettingsManager,
+            "get",
+            lambda self, key, default=None: True if key == "core.deepseek.thinking" else default,
+        ):
+            worker._process_thought(prompt="Legacy fallback")
+            assert captured["extra_body"] == {"thinking": {"type": "enabled"}}
+
+
+def test_deepseek_ephemeral_calls_disable_thinking_and_fallback(monkeypatch, tmp_path):
+    """run_ephemeral_deliberation and reformulate_query disable thinking and fall back cleanly if rejected."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_ephem")
+        worker.start_session(system_instruction="Test")
+
+        # 1. Both methods pass extra_body={"thinking": {"type": "disabled"}}
+        delib_calls = []
+
+        def mock_delib(**kwargs):
+            delib_calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+        worker.client.chat.completions.create = mock_delib
+        res = worker.run_ephemeral_deliberation("sys", "user")
+        assert res["text"] == "OK"
+        assert delib_calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+        ref_calls = []
+
+        def mock_ref(**kwargs):
+            ref_calls.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Rewritten"))])
+
+        worker.client.chat.completions.create = mock_ref
+        rewritten = worker.reformulate_query("it?", [("User", "Paris")])
+        assert rewritten == "Rewritten"
+        assert ref_calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+        # 2. TypeError on extra_body triggers clean retry without extra_body
+        type_err_calls = []
+
+        def mock_type_err(**kwargs):
+            type_err_calls.append(kwargs)
+            if "extra_body" in kwargs:
+                raise TypeError("create() got an unexpected keyword argument 'extra_body'")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Fallback OK"))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+        worker.client.chat.completions.create = mock_type_err
+        res_te = worker.run_ephemeral_deliberation("sys", "user")
+        assert res_te["text"] == "Fallback OK"
+        assert len(type_err_calls) == 2
+        assert "extra_body" in type_err_calls[0]
+        assert "extra_body" not in type_err_calls[1]
+
+        # 3. Endpoint 400 rejecting thinking parameter triggers clean retry without extra_body
+        reject_calls = []
+
+        def mock_reject(**kwargs):
+            reject_calls.append(kwargs)
+            if "extra_body" in kwargs:
+                raise Exception("Error code: 400 - Unknown parameter: thinking")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Rewritten fallback"))])
+
+        worker.client.chat.completions.create = mock_reject
+        rewritten_fb = worker.reformulate_query("it?", [("User", "Paris")])
+        assert rewritten_fb == "Rewritten fallback"
+        assert len(reject_calls) == 2
+        assert "extra_body" not in reject_calls[1]
+
+        # 4. Unrelated 500 error must NOT retry
+        err500_calls = []
+
+        def mock_500(**kwargs):
+            err500_calls.append(kwargs)
+            raise RuntimeError("500 Internal Server Error")
+
+        worker.client.chat.completions.create = mock_500
+        res_500 = worker.run_ephemeral_deliberation("sys", "user")
+        assert "500 Internal Server Error" in res_500["error"]
+        assert len(err500_calls) == 1
+
+
+def test_deepseek_prune_completed_turn_reasoning_content(monkeypatch, tmp_path):
+    """reasoning_content is preserved during active tool loops and pruned from completed turns on new user prompt."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_deepseek_prune")
+        worker.start_session(system_instruction="Test")
+
+        sent_messages = []
+
+        def make_chunk(text, reasoning="", tool_call=None):
+            c = MagicMock()
+            c.choices = [MagicMock()]
+            c.choices[0].delta = MagicMock(
+                content=text,
+                reasoning_content=reasoning or None,
+                tool_calls=[tool_call] if tool_call else None,
+            )
+            c.usage = None
+            return c
+
+        tc = MagicMock()
+        tc.index = 0
+        tc.id = "call_tool_1"
+        tc.function.name = "Weather_check"
+        tc.function.arguments = '{"city": "Oslo"}'
+
+        def mock_create(**kwargs):
+            sent_messages.append([dict(m) for m in kwargs["messages"]])
+            if len(sent_messages) == 1:
+                return [make_chunk("Checking", reasoning="Turn 1 step 1 reasoning", tool_call=tc)]
+            if len(sent_messages) == 2:
+                return [make_chunk("It is sunny.", reasoning="Turn 1 final reasoning")]
+            return [make_chunk("You're welcome.", reasoning="Turn 2 reasoning")]
+
+        worker.client.chat.completions.create = mock_create
+
+        # Turn 1 step 1: user prompt -> assistant with tool call + reasoning_content
+        worker._process_thought(prompt="Weather in Oslo?")
+        assert worker.history[1]["reasoning_content"] == "Turn 1 step 1 reasoning"
+
+        # Turn 1 step 2: tool response (active tool loop, including synthetic tool-media user msg)
+        def sync_thread(target, args=(), kwargs=None, daemon=None):
+            m = MagicMock()
+            m.start = lambda: target(*args, **(kwargs or {}))
+            return m
+
+        with patch.object(SettingsManager, "get", lambda self, key, default=None: True if key == "core.low-token-mode" else default), \
+             patch("threading.Thread", side_effect=sync_thread):
+            worker.send_function_responses([("Weather_check", {"temp": 20, "media": ["fake.png"]})])
+
+        # Active turn's step-1 reasoning_content MUST have been sent in step 2
+        step2_assistant = next(m for m in sent_messages[1] if m.get("role") == "assistant")
+        assert step2_assistant["reasoning_content"] == "Turn 1 step 1 reasoning"
+        assert worker.history[1]["reasoning_content"] == "Turn 1 step 1 reasoning"
+        assert worker.history[4]["reasoning_content"] == "Turn 1 final reasoning"
+
+        # Turn 2: fresh user prompt arrives -> completed Turn 1 reasoning_content pruned
+        worker._process_thought(prompt="Thanks!")
+        assert "reasoning_content" not in worker.history[1]
+        assert "reasoning_content" not in worker.history[4]
+        assert worker.history[-1]["reasoning_content"] == "Turn 2 reasoning"
+
+        # Outbound messages for Turn 2 also had completed Turn 1 reasoning_content stripped
+        turn2_sent_assistants = [m for m in sent_messages[2] if m.get("role") == "assistant"]
+        assert all("reasoning_content" not in m for m in turn2_sent_assistants)
+
+        # Direct helper return count check
+        worker.history[1]["reasoning_content"] = "restored"
+        assert worker._prune_completed_turn_reasoning_content() == 1
+        assert "reasoning_content" not in worker.history[1]
+
+
+def test_deepseek_deterministic_tool_and_schema_ordering(monkeypatch, tmp_path):
+    """Tools are sorted by function name and nested schema dict keys are recursively sorted."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    schema = {
+        "required": ["b", "a"],
+        "properties": {
+            "zebra": {"description": "z", "type": "STRING"},
+            "alpha": {"type": "OBJECT", "properties": {"y": {"type": "INTEGER"}, "x": {"type": "BOOLEAN"}}},
+        },
+        "type": "OBJECT",
+    }
+    converted = _convert_schema_types(schema)
+    assert list(converted.keys()) == ["properties", "required", "type"]
+    assert list(converted["properties"].keys()) == ["alpha", "zebra"]
+    assert list(converted["properties"]["alpha"].keys()) == ["properties", "type"]
+    assert list(converted["properties"]["alpha"]["properties"].keys()) == ["x", "y"]
+    assert converted["type"] == "object"
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        w1 = DeepSeekWorker(agent_id="test_ds_sort_1")
+        w2 = DeepSeekWorker(agent_id="test_ds_sort_2")
+        tools_a = [
+            {"name": "Zeta_tool", "description": "z", "parameters": {"type": "OBJECT", "properties": {"b": {"type": "STRING"}, "a": {"type": "STRING"}}}},
+            {"name": "Alpha_tool", "description": "a", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "Mid_tool", "description": "m", "parameters": {"type": "OBJECT", "properties": {}}},
+        ]
+        tools_b = list(reversed(tools_a))
+        w1.start_session(system_instruction="Sys", tools=tools_a)
+        w2.start_session(system_instruction="Sys", tools=tools_b)
+
+        names1 = [t["function"]["name"] for t in w1.openai_tools]
+        names2 = [t["function"]["name"] for t in w2.openai_tools]
+        assert names1 == ["Alpha_tool", "Mid_tool", "Zeta_tool"]
+        assert names2 == names1
+        assert json.dumps(w1.openai_tools) == json.dumps(w2.openai_tools)
+
+
+def test_deepseek_no_files_delete_and_history_lock(monkeypatch, tmp_path):
+    """Dead files.delete calls are removed and _history_lock / _get_history_lock works reentrantly."""
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-deepseek-test-key-12345"):
+        worker = DeepSeekWorker(agent_id="test_ds_lock")
+        assert not hasattr(worker, "_uploaded_file_ids")
+        assert hasattr(worker, "_history_lock")
+
+        # Reentrant acquisition works
+        with worker._get_history_lock():
+            with worker._get_history_lock():
+                worker.history.append({"role": "user", "content": "hi"})
+
+        worker.start_session(system_instruction="Test")
+        worker.client.files = MagicMock()
+        worker.history = [
+            {"role": "user", "content": [{"type": "file", "file_id": "file_123"}]},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+            {"role": "user", "content": "u4"},
+        ]
+        culled = worker._cull_old_media()
+        assert culled == 1
+        worker.client.files.delete.assert_not_called()
+
+        worker.stop_session()
+        worker.client.files.delete.assert_not_called()
+        assert worker.history == []
+
+        # Lazy fallback when constructed via __new__
+        bare = DeepSeekWorker.__new__(DeepSeekWorker)
+        lock = bare._get_history_lock()
+        assert lock is bare._history_lock
+        with lock:
+            pass
 
 

@@ -41,6 +41,7 @@ _GUI_EXACT_NAMES: FrozenSet[str] = frozenset(
 
 _WORKER_EXTRA_NAMES: FrozenSet[str] = frozenset(
     {
+        "test_media_culling.py",
         "test_subagent_tool.py",
         "test_v041_m0_caching_and_telemetry.py",
     }
@@ -74,6 +75,7 @@ _CORE_MULTI_DOMAIN_NAMES: FrozenSet[str] = frozenset(
         "test_chatroom.py",
         "test_deferred_tool_loading.py",
         "test_email_pulse_routing.py",
+        "test_media_culling.py",
         "test_pause_agent.py",
         "test_session_cache.py",
         "test_speech_card_playback.py",
@@ -84,7 +86,7 @@ _CORE_MULTI_DOMAIN_NAMES: FrozenSet[str] = frozenset(
     }
 )
 
-# Nested-pytest subprocess tests in Forge & CIP tagged `slow` alongside Camoufox browser tests.
+# Nested-pytest subprocess tests in Forge & CIP tagged `slow` alongside Camoucat browser tests.
 _SLOW_FORGE_TESTS: FrozenSet[str] = frozenset(
     {
         "test_end_to_end_autonomous_lifecycle_memory_lens_and_tool",

@@ -88,10 +88,10 @@ def test_claude_worker_start_stop_session(monkeypatch, tmp_path):
         assert worker.history == []
         assert len(worker.consumed_tool_use_ids) == 0
 
-        # Test low-token model selection (should default to claude-haiku-4-5)
+        # Test low-token model selection (should default to claude-haiku-5-5)
         with patch.object(SettingsManager, "get", lambda self, key, default=None: True if key == "core.low-token-mode" else default):
             worker.start_session(system_instruction="Low token session")
-            assert worker.current_model == "claude-haiku-4-5"
+            assert worker.current_model == "claude-haiku-5-5"
             worker.stop_session()
 
 
@@ -160,17 +160,18 @@ def test_claude_worker_streaming_thought_thinking_and_tool_calls(monkeypatch, tm
         assert captured_kwargs["model"] == "claude-fable-5-1"
         assert captured_kwargs["max_tokens"] == 16384
         assert isinstance(captured_kwargs["system"], list)
-        assert captured_kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert captured_kwargs["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert "Test system prompt" in captured_kwargs["system"][0]["text"]
 
-        # Verify thinking defaults to "low" effort
+        # Verify adaptive thinking defaults to "low" effort with summarized display
+        assert captured_kwargs.get("thinking") == {"type": "adaptive", "display": "summarized"}
         assert captured_kwargs.get("output_config") == {"effort": "low"}
 
-        # Verify tools payload has ephemeral cache control on the last tool
+        # Verify tools payload has 1h ephemeral cache control on the last tool
         assert "tools" in captured_kwargs
         assert len(captured_kwargs["tools"]) == 2
         assert "cache_control" not in captured_kwargs["tools"][0]
-        assert captured_kwargs["tools"][1]["cache_control"] == {"type": "ephemeral"}
+        assert captured_kwargs["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
         # Verify emitted thoughts combine thinking blocks and text blocks
         assert len(received_thought) == 1
@@ -713,8 +714,10 @@ def test_claude_worker_media_culling(monkeypatch, tmp_path):
 
         culled_blocks = worker.history[0]["content"]
         assert culled_blocks[0]["text"] == "Turn 0"
-        assert "[Media attachment automatically culled" in culled_blocks[1]["text"]
-        assert "[Media attachment automatically culled" in culled_blocks[2]["text"]
+        assert "[Culled " in culled_blocks[1]["text"]
+        assert "Media_read" in culled_blocks[1]["text"]
+        assert "[Culled " in culled_blocks[2]["text"]
+        assert "Media_read" in culled_blocks[2]["text"]
 
         recent_blocks = worker.history[5]["content"]
         assert recent_blocks[1]["type"] == "document"
@@ -765,8 +768,8 @@ def test_claude_worker_usage_reported_cache_and_429_only_fallback(monkeypatch, t
         assert u.prompt_tokens == 9600
         assert u.output_tokens == 250
         assert u.total_api_tokens == 9850
-        # 1200 + round(1.25*400)=500 + round(0.10*8000)=800 + 250 = 2750
-        assert u.effective_billed_tokens == 2750
+        # claude-fable-5-1 (1h static TTL): 1200 + round(2.0*400)=800 + round(0.025*8000)=200 + 250 = 2450
+        assert u.effective_billed_tokens == 2450
         assert u.estimated is False
         assert fatigues == [u.fatigue_delta_tokens]
         assert u.fatigue_delta_tokens > 250
@@ -817,5 +820,237 @@ def test_claude_worker_usage_reported_cache_and_429_only_fallback(monkeypatch, t
 
         assert attempted_429 == [worker.primary_model, worker.light_model]
         assert worker.current_model == worker.light_model
+
+
+# ============================================================================
+# Sprint 1: Adaptive Thinking, Lowest Mode, 1h Cache, Sorting & Safety Fixes
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected_thinking,expected_output_config",
+    [
+        # Adaptive-thinking models (4.6+/4.7+/5.x) with effort in low/medium/high/max
+        ("claude-opus-4-6", "low", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        ("claude-sonnet-4-6", "medium", {"type": "adaptive", "display": "summarized"}, {"effort": "medium"}),
+        ("claude-opus-4-7", "high", {"type": "adaptive", "display": "summarized"}, {"effort": "high"}),
+        ("claude-opus-4-8", "max", {"type": "adaptive", "display": "summarized"}, {"effort": "max"}),
+        ("claude-haiku-5-5", "low", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        ("claude-opus-5", "medium", {"type": "adaptive", "display": "summarized"}, {"effort": "medium"}),
+        ("claude-sonnet-5", "high", {"type": "adaptive", "display": "summarized"}, {"effort": "high"}),
+        ("claude-fable-5-1", "max", {"type": "adaptive", "display": "summarized"}, {"effort": "max"}),
+        ("claude-mythos-5", "low", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        # Legacy extended-thinking-only models (4.5 and earlier)
+        ("claude-haiku-4-5", "low", None, {"effort": "low"}),
+        ("claude-sonnet-4-5", "medium", None, {"effort": "medium"}),
+        ("claude-opus-4-5", "high", None, {"effort": "high"}),
+        ("claude-3-7-sonnet-20250219", "low", None, {"effort": "low"}),
+        # Lowest mode when effort is off/none/disabled
+        ("claude-sonnet-5-5", "off", {"type": "between_tools"}, None),
+        ("claude-opus-5-5", "off", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        ("claude-fable-5-1", "none", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        ("claude-mythos-5", "disabled", {"type": "adaptive", "display": "summarized"}, {"effort": "low"}),
+        # Models that DO allow thinking={"type": "disabled"}
+        ("claude-opus-5", "off", {"type": "disabled"}, None),
+        ("claude-sonnet-5", "off", {"type": "disabled"}, None),
+        ("claude-haiku-5-5", "off", {"type": "disabled"}, None),
+        ("claude-opus-4-8", "off", {"type": "disabled"}, None),
+        ("claude-sonnet-4-6", "none", {"type": "disabled"}, None),
+        ("claude-haiku-4-5", "disabled", {"type": "disabled"}, None),
+    ],
+)
+def test_claude_adaptive_thinking_and_lowest_mode_matrix(
+    monkeypatch, tmp_path, model_name, effort, expected_thinking, expected_output_config
+):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_matrix")
+        worker.settings.set("core.claude.model", model_name)
+        worker.settings.set("core.claude.thinking-level", effort)
+        worker.settings.save()
+        worker.start_session(system_instruction="Matrix test")
+
+        final_msg = MagicMock()
+        final_msg.content = [MagicMock(type="text", text="OK")]
+        final_msg.usage = MagicMock(
+            input_tokens=50, output_tokens=10,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0,
+        )
+        stream = MagicMock()
+        stream.text_stream = ["OK"]
+        stream.get_final_message.return_value = final_msg
+        stream.__enter__.return_value = stream
+        stream.__exit__.return_value = None
+
+        captured_kwargs = {}
+        worker.client.messages.stream = MagicMock(
+            side_effect=lambda **kw: (captured_kwargs.update(kw), stream)[1]
+        )
+
+        worker._process_thought(prompt="Ping", image_path=None, yolo=False)
+
+        assert captured_kwargs.get("thinking") == expected_thinking
+        assert captured_kwargs.get("output_config") == expected_output_config
+        expected_max_tokens = 32768 if effort in ("high", "max") else 16384
+        assert captured_kwargs["max_tokens"] == expected_max_tokens
+
+
+def test_claude_deterministic_tool_and_schema_sorting(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    nested = _convert_schema_types({
+        "properties": {
+            "z_key": {"type": "STRING"},
+            "a_key": {"type": "INTEGER"},
+        },
+        "type": "OBJECT",
+        "required": ["z_key"],
+    })
+    assert list(nested.keys()) == ["properties", "required", "type"]
+    assert list(nested["properties"].keys()) == ["a_key", "z_key"]
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_sort")
+        tools = [
+            {"name": "Zeta_tool", "description": "Z", "parameters": {"type": "OBJECT", "properties": {"b": {"type": "STRING"}, "a": {"type": "STRING"}}}},
+            {"name": "Alpha_tool", "description": "A", "parameters": {}},
+            {"name": "Mid_tool", "description": "M", "parameters": {}},
+        ]
+        worker.start_session(system_instruction="Sort tools", tools=tools)
+        assert [t["name"] for t in worker.anthropic_tools] == ["Alpha_tool", "Mid_tool", "Zeta_tool"]
+        zeta = worker.anthropic_tools[2]
+        assert list(zeta["input_schema"]["properties"].keys()) == ["a", "b"]
+
+
+def test_claude_reformulate_query_skips_thinking_block_and_uses_safe_thinking(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_reformulate")
+
+        # 1. Leading ThinkingBlock must not raise AttributeError
+        from types import SimpleNamespace
+        worker.client.messages.create = MagicMock(
+            return_value=SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="Internal reasoning"),
+                    SimpleNamespace(type="redacted_thinking", data="opaque"),
+                    SimpleNamespace(type="text", text="  Standalone query  "),
+                ]
+            )
+        )
+        worker.settings.set("core.claude.light-model", "claude-fable-5-1")
+        worker.settings.save()
+        out = worker.reformulate_query("it?", [("User", "Tell me about Mars")])
+        assert out == "Standalone query"
+        kw = worker.client.messages.create.call_args.kwargs
+        assert kw["thinking"] == {"type": "adaptive"}
+        assert kw["output_config"] == {"effort": "low"}
+        assert kw["max_tokens"] >= 1024
+
+        # 2. Legacy light model uses thinking={"type": "disabled"} and max_tokens=100
+        worker.settings.set("core.claude.light-model", "claude-haiku-4-5")
+        worker.settings.save()
+        out2 = worker.reformulate_query("it?", [("User", "Mars")])
+        assert out2 == "Standalone query"
+        kw2 = worker.client.messages.create.call_args.kwargs
+        assert kw2["thinking"] == {"type": "disabled"}
+        assert kw2["max_tokens"] == 100
+
+
+def test_claude_get_session_history_skips_sdk_thinking_blocks(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_hist")
+        worker.history = [
+            {
+                "role": "assistant",
+                "content": [
+                    SimpleNamespace(type="thinking", thinking="SECRET CHAIN OF THOUGHT"),
+                    SimpleNamespace(type="redacted_thinking", data="opaque_blob"),
+                    SimpleNamespace(type="text", text="Visible reply"),
+                ],
+            }
+        ]
+        exported = worker.get_session_history()
+        assert len(exported) == 1
+        assert exported[0]["content"] == "Visible reply"
+        assert "SECRET CHAIN OF THOUGHT" not in exported[0]["content"]
+
+
+def test_claude_fake_tool_sanitization_preserves_thinking_history(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_faketool")
+        worker.start_session(system_instruction="Fake tool test")
+
+        fake_txt = '[Tool invocation: Terminal_run({"cmd": "ls"})]'
+        th_blk = SimpleNamespace(type="thinking", thinking="Thinking...")
+        txt_blk = SimpleNamespace(type="text", text=fake_txt)
+        orig_blocks = [th_blk, txt_blk]
+
+        final_msg = MagicMock()
+        final_msg.content = orig_blocks
+        final_msg.usage = MagicMock(
+            input_tokens=50, output_tokens=20,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0,
+        )
+        stream = MagicMock()
+        stream.text_stream = [fake_txt]
+        stream.get_final_message.return_value = final_msg
+        stream.__enter__.return_value = stream
+        stream.__exit__.return_value = None
+        worker.client.messages.stream = MagicMock(return_value=stream)
+
+        # Case 1: ThinkingBlock present -> self.history[-1]["content"] must NOT be mutated
+        worker._process_thought(prompt="Run ls", image_path=None, yolo=False)
+        assert worker.history[-1]["content"] is orig_blocks
+
+        # Case 2: No ThinkingBlock -> self.history[-1]["content"] IS sanitized
+        no_th_blocks = [SimpleNamespace(type="text", text=fake_txt)]
+        final_msg.content = no_th_blocks
+        worker._process_thought(prompt="Run ls again", image_path=None, yolo=False)
+        assert worker.history[-1]["content"] is not no_th_blocks
+        assert worker.history[-1]["content"][0]["type"] == "text"
+        assert "[Tool invocation:" not in worker.history[-1]["content"][0]["text"]
+
+
+def test_claude_ephemeral_deliberation_always_thinking_headroom_and_no_cache_control(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-ant-test-key-12345"):
+        worker = ClaudeWorker(agent_id="test_claude_ephemeral")
+        worker.client.messages.create = MagicMock(
+            return_value=SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="Hidden deliberation thought"),
+                    SimpleNamespace(type="redacted_thinking", data="opaque"),
+                    SimpleNamespace(type="text", text="Final verdict."),
+                ],
+                usage=SimpleNamespace(input_tokens=100, output_tokens=30, thinking_tokens=50),
+            )
+        )
+
+        res = worker.run_ephemeral_deliberation(
+            "System",
+            "User",
+            model_override="claude-opus-5-5",
+            max_tokens=500,
+        )
+        assert res["error"] == ""
+        assert res["text"] == "Final verdict."
+        kw = worker.client.messages.create.call_args.kwargs
+        assert kw["thinking"] == {"type": "adaptive"}
+        assert kw["output_config"] == {"effort": "low"}
+        assert kw["max_tokens"] >= 2048
+        assert isinstance(kw["system"], str)
+        assert isinstance(kw["messages"][0]["content"], str)
+
 
 

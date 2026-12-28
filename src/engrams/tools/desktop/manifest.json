@@ -1,16 +1,16 @@
 {
   "manifest_version": 1,
-  "engram_id": "web_search",
-  "version": "0.4.0",
+  "engram_id": "desktop",
+  "version": "0.4.2",
   "min_core_version": "0.4.0",
   "trust_tier": "official",
   "system_protected": false,
   "author_uid": "",
   "ed25519_signature": "",
-  "display_name": "WebSearchSkill",
-  "description": "Web search, page extraction, and image download",
+  "display_name": "DesktopSkill",
+  "description": "Linux desktop GUI automation via XDG Portal + PipeWire capture with normalized 0-1000 coordinates, Set-of-Marks grounding, and smooth/SVG vector drags",
   "required_capabilities": [
-    "network",
+    "gui",
     "filesystem_agent"
   ],
   "vendored_wheels": [],
@@ -18,7 +18,7 @@
   "pillars": {
     "cognitive_workers": [],
     "tools": [
-      "engram.tool:WebSearchSkill"
+      "engram.tool:DesktopSkill"
     ],
     "voice_workers": [],
     "media_workers": [],
@@ -28,8 +28,8 @@
   },
   "loading": "deferred",
   "hot_commands": [
-    "search",
-    "view_page"
+    "look",
+    "act"
   ],
-  "directory_summary": "download_image to cache"
+  "directory_summary": "Linux desktop GUI control: start, stop, look, act, zoom, click, move, drag, drag_path, scroll, type, key, windows"
 }

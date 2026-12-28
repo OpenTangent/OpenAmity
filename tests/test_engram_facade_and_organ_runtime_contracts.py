@@ -260,6 +260,7 @@ ORGAN_RUNTIME_MATRIX = [
     ("get_duplicate_command_count", (), {}, ("interoception",), "get_duplicate_command_count", 3),
     ("get_relational_cadence", (), {}, ("interoception",), "get_relational_cadence", {"solitary_pulse_streak": 1}),
     ("get_instrument_health_snapshot", (), {}, ("interoception",), "get_instrument_health_snapshot", {"sync_errors": 0}),
+    ("get_pulse_momentum_snapshot", (), {}, ("interoception",), "get_pulse_momentum_snapshot", {"deferred": 0}),
     ("get_substrate_info", (), {}, ("interoception",), "get_substrate_info", "sub-snap"),
     ("get_telemetry_summary", (), {}, ("interoception",), "get_telemetry_summary", {"turns": 4}),
     ("record_telemetry_metric", ("pre_turn", {"ms": 3}), {}, ("interoception",), "record_telemetry_metric", None),

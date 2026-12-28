@@ -617,13 +617,16 @@ def _make_subagent_orchestrator(isolated_agent_env):
 
     allowed_tool = MagicMock()
     allowed_tool.get_tool_declarations.return_value = [
-        {"name": "WebSearch_search", "description": "Search", "parameters": None}
+        {"name": "Browser_search", "description": "Search", "parameters": None},
+        {"name": "Browser_view_page", "description": "View", "parameters": None},
+        {"name": "Browser_navigate", "description": "Navigate", "parameters": None},
+        {"name": "Browser_click", "description": "Click", "parameters": None},
     ]
     blocked_tool = MagicMock()
     blocked_tool.get_tool_declarations.return_value = [
         {"name": "Terminal_run", "description": "Exec", "parameters": None}
     ]
-    cerebrum = SimpleNamespace(tools={"WebSearch": allowed_tool, "Terminal": blocked_tool})
+    cerebrum = SimpleNamespace(tools={"Browser": allowed_tool, "Terminal": blocked_tool})
     return SimpleNamespace(agent_id=agent_id, cerebrum=cerebrum, telemetry_store=ts), sm, ts
 
 
@@ -639,7 +642,7 @@ def test_subagent_worker_unavailable_and_standard_tier_init(isolated_agent_env):
     sw.send_prompt("Do something")
     assert errors == ["Subagent session not available."]
     # send_function_responses is safe no-op when unavailable
-    sw.send_function_responses([("WebSearch_search", {"result": "ok"})])
+    sw.send_function_responses([("Browser_search", {"result": "ok"})])
 
 
 def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(isolated_agent_env):
@@ -655,13 +658,16 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     assert sw.available is True
     assert sw.current_model == "gemini-3.5-flash-lite"
 
-    # Verify only allowed tools (WebSearch, never Terminal) were registered in thinker_config
+    # Verify only allowed lightweight Browser commands (never Browser_navigate/Browser_click or Terminal) were registered in thinker_config
     declared_names = [
         fd.name
         for tool in (sw.thinker_config.tools or [])
         for fd in (tool.function_declarations or [])
     ]
-    assert "WebSearch_search" in declared_names
+    assert "Browser_search" in declared_names
+    assert "Browser_view_page" in declared_names
+    assert "Browser_navigate" not in declared_names
+    assert "Browser_click" not in declared_names
     assert "Terminal_run" not in declared_names
 
     # 1. Real send_prompt with usage_metadata + function_call emission
@@ -671,7 +677,7 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     sw.thought_received.connect(lambda txt, fcs: (received.append((txt, fcs)), done_ev.set()))
     sw.usage_reported.connect(usages.append)
 
-    fc = SimpleNamespace(name="WebSearch_search", args={"query": "pytest"})
+    fc = SimpleNamespace(name="Browser_search", args={"query": "pytest"})
     chunk1 = SimpleNamespace(
         parts=[SimpleNamespace(text="Searching ")],
         function_calls=[],
@@ -693,7 +699,7 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     assert done_ev.wait(timeout=3.0)
     assert received[0][0] == "Searching now."
     assert len(received[0][1]) == 1
-    assert received[0][1][0].name == "WebSearch_search"
+    assert received[0][1][0].name == "Browser_search"
     assert len(usages) == 1
     assert usages[0].estimated is False
     assert usages[0].cached_read_tokens == 50
@@ -713,7 +719,7 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     trailing_model_turn = SimpleNamespace(
         role="model",
         parts=[
-            SimpleNamespace(function_call=SimpleNamespace(name="WebSearch_search")),
+            SimpleNamespace(function_call=SimpleNamespace(name="Browser_search")),
             SimpleNamespace(function_call=SimpleNamespace(name="Unanswered_call")),
         ],
     )
@@ -726,7 +732,7 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     fake_chat.send_message_stream.return_value = iter(
         [SimpleNamespace(parts=[SimpleNamespace(text="Final subagent answer")], function_calls=[], usage_metadata=None)]
     )
-    sw.send_function_response("WebSearch_search", {"result": "found", "media": b"stripped"})
+    sw.send_function_response("Browser_search", {"result": "found", "media": b"stripped"})
     assert done_ev.wait(timeout=3.0)
     assert received[0][0] == "Final subagent answer"
     assert usages[0].estimated is True
@@ -739,7 +745,7 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     sent_parts = fake_chat.send_message_stream.call_args.kwargs["message"]
     sent_names = [getattr(getattr(p, "function_response", None), "name", None) for p in sent_parts]
     assert "Unanswered_call" in sent_names
-    assert "WebSearch_search" in sent_names
+    assert "Browser_search" in sent_names
 
     # 3. Mid-stream abort suppresses thought_received emission
     fake_chat._curated_history = []
@@ -764,3 +770,174 @@ def test_subagent_worker_real_prompt_tool_response_reconciliation_and_telemetry(
     assert err_ev.wait(timeout=3.0)
     assert "stream boom" in errs[0]
     assert sw.is_processing is False
+
+
+# ---------------------------------------------------------------------------
+# Sprint 6: Cache Billing Multipliers, Thread-Safe System Update & Defaults
+# ---------------------------------------------------------------------------
+
+
+def test_get_cache_billing_multipliers_and_custom_effective_billed_tokens():
+    from core.base_cognitive_worker import get_cache_billing_multipliers
+
+    # Gemini 4 receives 95% cached read discount (0.05x)
+    assert get_cache_billing_multipliers("gemini", "gemini-4-neon") == (0.05, 1.25)
+    assert get_cache_billing_multipliers("openrouter", "google/gemini-4-argon") == (0.05, 1.25)
+    assert get_cache_billing_multipliers("openrouter", "~google/gemini-4-hydrogen:batch") == (0.05, 1.25)
+    # Gemini 3.x uses standard 0.10x
+    assert get_cache_billing_multipliers("gemini", "gemini-3.8-flash") == (0.10, 1.25)
+
+    # Claude Fable 5.1/5.2 & Mythos 5.1/5.2 -> 0.025x read, 2.0x write on 1h TTL
+    for mid in (
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "anthropic/claude-fable-5.1",
+        "anthropic/claude-fable-5.2:batch",
+    ):
+        assert get_cache_billing_multipliers("claude", mid, static_ttl="5m") == (0.025, 1.25)
+        assert get_cache_billing_multipliers("claude", mid, static_ttl="1h") == (0.025, 2.0)
+
+    # Claude Opus 5.5 / Sonnet 5.5 -> 0.05x read, 2.0x write on 1h TTL
+    for mid in ("claude-opus-5-5", "claude-sonnet-5-5", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"):
+        assert get_cache_billing_multipliers("openrouter", mid, static_ttl="5m") == (0.05, 1.25)
+        assert get_cache_billing_multipliers("openrouter", mid, static_ttl="1h") == (0.05, 2.0)
+
+    # Older/other Claude -> 0.10x read, 2.0x write on 1h TTL
+    assert get_cache_billing_multipliers("openrouter", "anthropic/claude-sonnet-4", static_ttl="1h") == (0.10, 2.0)
+    assert get_cache_billing_multipliers("claude", "claude-haiku-5-5", static_ttl="1h") == (0.10, 2.0)
+
+    # OpenAI GPT-6.3 Astra / 6.2 Astra / 6.2 Sol / 6.1 Sol / 6.1 Terra -> 0.05x read
+    for mid in (
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.1-terra:batch",
+    ):
+        assert get_cache_billing_multipliers("chatgpt", mid) == (0.05, 1.25)
+
+    # Default fallback for other models
+    assert get_cache_billing_multipliers("chatgpt", "gpt-6-astra") == (0.10, 1.25)
+    assert get_cache_billing_multipliers("deepseek", "deepseek-v4-pro") == (0.10, 1.25)
+    assert get_cache_billing_multipliers("openrouter", "xiaomi/mimo-v2.6-pro") == (0.10, 1.25)
+
+    # compute_effective_billed_tokens preserves default behavior and honors custom multipliers
+    assert compute_effective_billed_tokens(
+        uncached_input_tokens=1000,
+        cached_read_tokens=4000,
+        cache_write_tokens=200,
+        output_tokens=100,
+        additive_thoughts_tokens=50,
+    ) == 1000 + 250 + 400 + 100 + 50
+    assert compute_effective_billed_tokens(
+        uncached_input_tokens=1000,
+        cached_read_tokens=4000,
+        cache_write_tokens=200,
+        output_tokens=100,
+        additive_thoughts_tokens=50,
+        cache_read_multiplier=0.025,
+        cache_write_multiplier=2.0,
+    ) == 1000 + 400 + 100 + 100 + 50
+
+
+def test_update_system_instruction_acquires_worker_lock(tmp_path):
+    from core.prompt_context import MemoryContextWorkerMixin
+
+    class _TrackingLock:
+        def __init__(self):
+            self.held = False
+            self.enter_count = 0
+            self.exit_count = 0
+
+        def __enter__(self):
+            self.held = True
+            self.enter_count += 1
+            return self
+
+        def __exit__(self, *args):
+            self.held = False
+            self.exit_count += 1
+            return False
+
+    class _FakeSettings:
+        def get(self, key, default=None):
+            if key == "core.api-provider":
+                return "gemini"
+            return default
+
+    # 1. Worker with _history_lock
+    class _HistoryWorker(MemoryContextWorkerMixin):
+        def __init__(self):
+            self.settings = _FakeSettings()
+            self._history_lock = _TrackingLock()
+            self.sys_instruct = ""
+
+    hw = _HistoryWorker()
+    hw.update_system_instruction("New policy")
+    assert hw._history_lock.enter_count == 1
+    assert hw._history_lock.exit_count == 1
+    assert hw._history_lock.held is False
+    assert hw.sys_instruct == "New policy"
+
+    # 2. Worker with _chat_lock and thinker_chat verifies lock is held during chats.create
+    class _ChatWorker(MemoryContextWorkerMixin):
+        def __init__(self):
+            self.settings = _FakeSettings()
+            self._chat_lock = _TrackingLock()
+            self.current_thinker_model = "gemini-4-hydrogen"
+            self.thinker_config = MagicMock()
+            self.thinker_config.model_copy.return_value = "updated_cfg"
+            self.thinker_chat = MagicMock()
+            self.sys_instruct = ""
+            self.lock_held_during_create = False
+
+            def _create(**kwargs):
+                self.lock_held_during_create = self._chat_lock.held
+                return "new_chat"
+
+            self.client = SimpleNamespace(chats=SimpleNamespace(create=_create))
+
+        def _get_chat_history(self):
+            assert self._chat_lock.held is True
+            return []
+
+    cw = _ChatWorker()
+    cw.update_system_instruction("Chat policy")
+    assert cw._chat_lock.enter_count == 1
+    assert cw._chat_lock.exit_count == 1
+    assert cw.lock_held_during_create is True
+    assert cw.thinker_chat == "new_chat"
+    assert cw.sys_instruct == "Chat policy"
+
+    # 3. Worker with no lock still succeeds
+    class _LocklessWorker(MemoryContextWorkerMixin):
+        def __init__(self):
+            self.settings = _FakeSettings()
+            self.sys_instruct = ""
+
+    lw = _LocklessWorker()
+    lw.update_system_instruction("No lock policy")
+    assert lw.sys_instruct == "No lock policy"
+
+
+def test_provider_tier_defaults_valid_and_in_openrouter_catalog():
+    import json
+    from pathlib import Path
+    from core.cognitive_tiers import COGNITIVE_TIERS, PROVIDER_TIER_DEFAULTS
+
+    catalog_path = Path(__file__).resolve().parent.parent / "src" / "config" / "openrouter_models.json"
+    catalog = set(json.loads(catalog_path.read_text(encoding="utf-8")))
+
+    for tier in COGNITIVE_TIERS:
+        or_model = PROVIDER_TIER_DEFAULTS["openrouter"][tier][0]
+        assert "/" in or_model, f"OpenRouter {tier} default '{or_model}' must be provider-prefixed"
+        assert or_model in catalog, f"OpenRouter {tier} default '{or_model}' missing from openrouter_models.json"
+
+    assert PROVIDER_TIER_DEFAULTS["claude"]["light"][0] == "claude-haiku-5-5"
+    for tier in COGNITIVE_TIERS:
+        gem_model = PROVIDER_TIER_DEFAULTS["gemini"][tier][0]
+        assert gem_model.startswith("gemini-4-"), f"Expected Gemini 4 model for {tier}, got {gem_model}"

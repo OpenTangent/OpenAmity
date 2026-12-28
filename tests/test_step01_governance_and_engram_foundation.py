@@ -933,3 +933,48 @@ def test_oap_pkg_cli_end_to_end_smoke(isolated_env, capsys):
     sub_info = json.loads(proc.stdout)
     assert sub_info["valid"] is True
     assert sub_info["engram_id"] == "cli_organ"
+
+
+def test_engram_manager_prunes_stale_web_search_state(isolated_env, tmp_path):
+    """load_agent_state and load_host_state prune legacy merged 'web_search' IDs cleanly."""
+    builtin_dir = tmp_path / "engrams"
+    builtin_dir.mkdir()
+    mgr = EngramManager(builtin_dir=str(builtin_dir), auto_reap=False)
+
+    agent_state_path = mgr._state_file_for_tier(EngramTier.AGENT_PRIVATE, "agent_prune")
+    os.makedirs(os.path.dirname(agent_state_path), exist_ok=True)
+    with open(agent_state_path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "tier1_opt_in": ["web_search", "browser"],
+                "disabled_engrams": ["web_search", "email"],
+                "quarantined": {"web_search": {"reason": "old"}, "email": {"reason": "other"}},
+                "consecutive_faults": {"web_search": 3, "email": 1},
+                "installed": {"web_search": {"version": "0.1.0"}, "custom": {"version": "1.0.0"}},
+            },
+            fh,
+        )
+
+    agent_state = mgr.load_agent_state("agent_prune")
+    assert "web_search" not in agent_state["tier1_opt_in"]
+    assert agent_state["tier1_opt_in"] == ["browser"]
+    assert "web_search" not in agent_state["disabled_engrams"]
+    assert agent_state["disabled_engrams"] == ["email"]
+    assert "web_search" not in agent_state["quarantined"]
+    assert "email" in agent_state["quarantined"]
+    assert "web_search" not in agent_state["consecutive_faults"]
+    assert agent_state["consecutive_faults"] == {"email": 1}
+    assert "web_search" not in agent_state["installed"]
+    assert "custom" in agent_state["installed"]
+
+    host_state_path = mgr._state_file_for_tier(EngramTier.HOST_SHARED)
+    os.makedirs(os.path.dirname(host_state_path), exist_ok=True)
+    with open(host_state_path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {"installed": {"web_search": {"version": "0.1.0"}, "browser": {"version": "0.4.2"}}},
+            fh,
+        )
+
+    host_state = mgr.load_host_state()
+    assert "web_search" not in host_state["installed"]
+    assert "browser" in host_state["installed"]

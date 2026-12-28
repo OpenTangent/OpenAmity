@@ -138,6 +138,7 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
         "resource",
         "signal",
         "gc",
+        "importlib",
         "importlib.machinery",
         "core.runtime_governance",
         "core.engram_manager",
@@ -1127,6 +1128,8 @@ class ForgeStaticAnalyzer:
     ) -> Tuple[List[str], List[str]]:
         errs: List[str] = []
         warns: List[str] = []
+        if os.path.basename(rel_path) == "conftest.py":
+            return [f"{rel_path}: Staged conftest.py files are forbidden (prevents pytest hook/sandbox override)."], []
         try:
             with open(file_path, "r", encoding="utf-8") as fh:
                 source = fh.read()
@@ -1186,10 +1189,9 @@ class ForgeStaticAnalyzer:
                     elif base_mod == "sys" and imported == "modules":
                         sys_modules_aliases.add(as_name)
                     elif base_mod == "builtins" and imported in _FORBIDDEN_BUILTINS:
-                        if not is_test_file:
-                            errs.append(
-                                f"{rel_path}:{node.lineno}: Forbidden builtin import 'from builtins import {imported}'."
-                            )
+                        errs.append(
+                            f"{rel_path}:{node.lineno}: Forbidden builtin import 'from builtins import {imported}'."
+                        )
                     if base_mod and imported != "*":
                         combined = f"{base_mod}.{imported}"
                         self._check_import_name(
@@ -1215,8 +1217,7 @@ class ForgeStaticAnalyzer:
                         f"{rel_path}:{node.lineno}: Forbidden process/shell call '{node.value.id}.{node.attr}'."
                     )
                 if (
-                    not is_test_file
-                    and isinstance(node.value, ast.Name)
+                    isinstance(node.value, ast.Name)
                     and node.value.id in builtins_aliases
                     and node.attr in _FORBIDDEN_BUILTINS
                 ):
@@ -1231,9 +1232,9 @@ class ForgeStaticAnalyzer:
 
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name):
-                    if not is_test_file and node.func.id in _FORBIDDEN_BUILTINS:
+                    if node.func.id in _FORBIDDEN_BUILTINS:
                         errs.append(
-                            f"{rel_path}:{node.lineno}: Forbidden builtin call '{node.func.id}()' in runtime code."
+                            f"{rel_path}:{node.lineno}: Forbidden builtin call '{node.func.id}()'."
                         )
                 elif isinstance(node.func, ast.Attribute):
                     if (
@@ -1324,21 +1325,20 @@ class ForgeStaticAnalyzer:
             errs.append(f"{rel_path}:{lineno}: Forbidden import '{module_name}' (blocked rule: '{forb}').")
             return
 
-        if not is_test_file:
-            net_hit = _matches_module_prefix(module_name, NETWORK_GATED_IMPORTS)
-            if net_hit and not network_permitted:
-                errs.append(
-                    f"{rel_path}:{lineno}: Capability ceiling violation — import '{module_name}' "
-                    "requires 'network' in both manifest declared_capabilities and agent capability ceiling."
-                )
-                return
+        net_hit = _matches_module_prefix(module_name, NETWORK_GATED_IMPORTS)
+        if net_hit and not network_permitted:
+            errs.append(
+                f"{rel_path}:{lineno}: Capability ceiling violation — import '{module_name}' "
+                "requires 'network' in both manifest declared_capabilities and agent capability ceiling."
+            )
+            return
 
-            sub_hit = _matches_module_prefix(module_name, SUBPROCESS_GATED_IMPORTS)
-            if sub_hit and not subprocess_permitted:
-                errs.append(
-                    f"{rel_path}:{lineno}: Capability ceiling violation — import '{module_name}' "
-                    "requires 'subprocess' in both manifest declared_capabilities and agent capability ceiling."
-                )
+        sub_hit = _matches_module_prefix(module_name, SUBPROCESS_GATED_IMPORTS)
+        if sub_hit and not subprocess_permitted:
+            errs.append(
+                f"{rel_path}:{lineno}: Capability ceiling violation — import '{module_name}' "
+                "requires 'subprocess' in both manifest declared_capabilities and agent capability ceiling."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1353,6 +1353,8 @@ _LOOPBACK_CONFTEST_SOURCE = textwrap.dedent(
 
     _ORIG_CONNECT = socket.socket.connect
     _ORIG_CONNECT_EX = socket.socket.connect_ex
+    _ORIG_SENDTO = socket.socket.sendto
+    _ORIG_CREATE_CONN = socket.create_connection
 
 
     def _assert_loopback(address):
@@ -1375,18 +1377,35 @@ _LOOPBACK_CONFTEST_SOURCE = textwrap.dedent(
         return _ORIG_CONNECT_EX(self, address)
 
 
+    def _guarded_sendto(self, data, *args):
+        if args:
+            _assert_loopback(args[-1])
+        return _ORIG_SENDTO(self, data, *args)
+
+
+    def _guarded_create_connection(address, *args, **kwargs):
+        _assert_loopback(address)
+        return _ORIG_CREATE_CONN(address, *args, **kwargs)
+
+
     # Enforce immediately at import/collection time as well as during tests
     socket.socket.connect = _guarded_connect
     socket.socket.connect_ex = _guarded_connect_ex
+    socket.socket.sendto = _guarded_sendto
+    socket.create_connection = _guarded_create_connection
 
 
     @pytest.fixture(autouse=True, scope="session")
     def block_external_network():
         socket.socket.connect = _guarded_connect
         socket.socket.connect_ex = _guarded_connect_ex
+        socket.socket.sendto = _guarded_sendto
+        socket.create_connection = _guarded_create_connection
         yield
         socket.socket.connect = _ORIG_CONNECT
         socket.socket.connect_ex = _ORIG_CONNECT_EX
+        socket.socket.sendto = _ORIG_SENDTO
+        socket.create_connection = _ORIG_CREATE_CONN
     """
 )
 
@@ -1553,9 +1572,33 @@ class ForgeTestRunner:
                 *test_targets,
             ]
 
+            exec_cmd = cmd
+            bwrap_bin = shutil.which("bwrap")
+            if bwrap_bin and os.name == "posix" and not os.path.exists("/.flatpak-info"):
+                try:
+                    probe = subprocess.run(
+                        [bwrap_bin, "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+                        capture_output=True,
+                        timeout=3,
+                    )
+                    if probe.returncode == 0:
+                        exec_cmd = [
+                            bwrap_bin,
+                            "--unshare-net",
+                            "--die-with-parent",
+                            "--ro-bind", "/", "/",
+                            "--dev", "/dev",
+                            "--proc", "/proc",
+                            "--bind", temp_root, temp_root,
+                            "--",
+                            *cmd,
+                        ]
+                except Exception:
+                    exec_cmd = cmd
+
             try:
                 proc = subprocess.run(
-                    cmd,
+                    exec_cmd,
                     cwd=harness_dir,
                     env=env,
                     capture_output=True,

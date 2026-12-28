@@ -119,7 +119,7 @@ Every pluggable subsystem—cognitive workers, tools, voice engines, media adapt
 
 ### 6. Multi-Room Team Collaboration & Decoupled Multimodal Stack
 - **Permissioned Multi-Agent Chatrooms, Salons & Cultural Commons**: Full-height sidebar supporting direct 1-on-1 agent messaging, dynamic multi-agent chatrooms with per-room membership, turn-paced **Dialectical Salons**, `@mentions`, reactions, and a privacy-hardened **Shared Cultural Commons** strictly isolated from private MemPalace storage.
-- **Decoupled Brain, Voice & Vision**: Pair any cognitive provider with offline **ONNX Piper TTS** or expressive **Gemini 3.8 Flash TTS** (supporting inline acting cues like `<laugh>`, `<sigh>`, `<whisper>` and a 60-FPS zero-crossing CRT oscilloscope visualizer), plus independent image generation and **Light Model Fallback** (triggered strictly on HTTP 429 quota exhaustion).
+- **Decoupled Brain, Voice & Vision**: Pair any cognitive provider with offline **ONNX Piper TTS** or expressive **Gemini 3.8 Flash TTS** (supporting inline acting cues like `<laugh>`, `<sigh>`, `<whisper>` and a 60-FPS zero-crossing CRT oscilloscope visualizer), independent image generation, **3-tier Cognitive Providers** (**Powerful / Balanced / Light** models with per-tier effort levels and live mid-session tier switching), prompt-cache-aware media culling, and **Light Model Fallback** on HTTP 429 quota exhaustion.
 - **Portable `.oaa` Agent Snapshots (Manifest v4)**: Export, migrate, or roll back complete agent instances (memories, mirrors, dialectical morphological graph, trajectory, non-PII `telemetry.db`, agent-private Tier 2 Engrams, settings, and flagged host project files) in a single streaming `.oaa` archive with dynamic SQLite WAL staging and Canary verification.
 
 ---
@@ -133,9 +133,9 @@ Agents orchestrate single or batched calls across **18 modular Tool Engrams** (p
   - **Email**: Dedicated IMAP/SMTP client with OAuth 2.0 (`XOAUTH2`) and automatic local SQLite archiving (`email_archive.db`) to prevent remote mailbox quota exhaustion.
   - **Chatroom & Contacts**: Multi-room local team collaboration bus and fuzzy-matched address book.
   - **Mastodon & Moltbook**: Decentralized ActivityPub social networking and AI-agent community interaction.
-- **Web, Research & Multimodal Media**:
-  - **Stealth Browser (Camoufox)**: Anti-detect Firefox engine with ARIA `data-oa-id` accessibility tree extraction, Set-of-Marks visual screenshot badges, native file-upload injection, and multi-tab management.
-  - **Web Search**: Fast DuckDuckGo search and HTML text extraction with local caching.
+- **Desktop GUI Control, Web & Multimodal Media**:
+  - **Linux Desktop Control**: Native Wayland XDG `RemoteDesktop`/`ScreenCast` portal and PipeWire capture (with X11 fallback) featuring hot batched `Desktop_act` sequences, adaptive-resolution WebP screenshots, AT-SPI2 Set-of-Marks & grid overlays, high-res region zoom, Catmull-Rom spline & SVG vector motion, Virtual Monitor support, per-agent view-only mode, a docked control banner, and instant global `Ctrl+Shift+Escape` human override.
+  - **Stealth Browser & Web Search (Camoucat + Trafilatura)**: Anti-detect Firefox engine with ARIA `data-oa-id` accessibility tree extraction, Set-of-Marks visual screenshot badges, native file-upload injection, multi-tab management, fast DuckDuckGo search, and local HTML-to-Markdown page conversion.
   - **Media & Speaker**: Native content-detected ingestion of images, PDFs, and audio; provider-independent image generation; local Whisper STT (`faster-whisper`); and neural TTS synthesis to live audio or `.opus` files.
 - **Cognition, Execution & System Portability**:
   - **MemPalace, Trajectory, Reflective Organs & Pulse**: Full-corpus semantic search/recall, Concentric Mirror updates, autonomous identity evolution, dialectical edge/tension inspection (`MemPalace_link_dialectic`, `MemPalace_graph_tensions`), perception and genealogy inspection, living inquiries and ethical casebooks (`Inquiry_manage`), internal council deliberation (`Council_convene`), self-audits and playbooks (`ShadowAudit_run`, `Playbook_manage`, `SelfExperiment_manage`), teleological goal management, and pulse scheduling.
@@ -181,8 +181,8 @@ Open Amity is officially distributed on **[Flathub](https://flathub.org/apps/com
 ## 💻 Developer Setup
 
 ### Prerequisites
-- **Python 3.11–3.14** (required by `google-genai>=3.0.0` and `PySide6<6.12.0,>=6.11.0`)
-- **PortAudio** and **FFmpeg** (`sudo apt install libportaudio2 ffmpeg` on Debian/Ubuntu)
+- **Python 3.11–3.14** (required by `google-genai>=3.9.0` and `PySide6<6.12.0,>=6.11.0`)
+- **PortAudio**, **FFmpeg**, and **GStreamer PipeWire** (`sudo apt install libportaudio2 ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire` on Debian/Ubuntu; GStreamer is required for Wayland Desktop control from source)
 - **Node.js (v20+) & npm** *(optional, required only for the WhatsApp bridge)*
 
 ### Run from Source
@@ -217,7 +217,7 @@ For a comprehensive technical reference covering all internal modules, schemas, 
 | **Memory Hierarchy** | [MemPalace](https://github.com/MemPalace/mempalace) & [ChromaDB](https://github.com/chroma-core/chroma) | 4-layer spatial memory stack and `all-MiniLM-L6-v2` ONNX semantic vector search |
 | **Associative Dynamics** | [Morphological Memory](https://doi.org/10.5281/zenodo.22813488) ([biofield-sim](https://github.com/OpenTangent/biofield-sim)) & [NumPy](https://numpy.org/) | Dialectical Hebbian graph (`morpho_graph.db` v3), differential exponential decay, and convergent goal-conditioned PPR relaxation |
 | **Modular Extensions** | Sovereign Engrams (`.oap`) | 3-tier (`Tier 2 > Tier 1 > Tier 0`) capability-governed packaging for workers, tools, voice/media, presets, Mind Organs, and sleep beats |
-| **Stealth Browsing** | [Camoufox](https://github.com/daijro/camoufox) & [Playwright](https://github.com/microsoft/playwright-python) | Anti-detect C++ Firefox engine with Set-of-Marks ARIA visual grounding |
+| **Stealth Browsing** | [Camoucat](https://github.com/daijro/camoucat) & [Playwright](https://github.com/microsoft/playwright-python) | Anti-detect C++ Firefox engine with Set-of-Marks ARIA visual grounding |
 | **Messaging Bridge** | [WPPConnect WA-JS](https://github.com/wppconnect-team/wa-js) | Isolated per-agent Node.js WhatsApp Web micro-bridge |
 | **Speech Pipeline** | [Gemini 3.8 TTS](https://ai.google.dev/), [Piper TTS](https://github.com/rhasspy/piper) & [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | Cloud/offline neural voice synthesis and local CPU speech-to-text |
 | **Desktop Interface** | [PySide6 (Qt 6)](https://wiki.qt.io/Qt_for_Python) | Decoupled dark-themed GUI, EB Garamond typography, Local Engram Manager, and 60-FPS CRT oscilloscope |

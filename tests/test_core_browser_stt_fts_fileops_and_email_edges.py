@@ -137,7 +137,7 @@ def test_browser_manager_lifecycle_tabs_screenshot_and_cache(isolated_agent_env,
 
     created_contexts = []
 
-    class _FakeAsyncCamoufox:
+    class _FakeAsyncCamoucat:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
             self.exited = False
@@ -150,29 +150,40 @@ def test_browser_manager_lifecycle_tabs_screenshot_and_cache(isolated_agent_env,
         async def __aexit__(self, exc_type, exc, tb):
             self.exited = True
 
-    # Fake camoufox & camoufox.pkgman modules for first-time download + font pruning
-    fake_camoufox_dir = tmp_path / "camoufox_bin"
-    (fake_camoufox_dir / "fonts" / "macos").mkdir(parents=True)
-    (fake_camoufox_dir / "fonts" / "windows").mkdir(parents=True)
-    fake_pkgman = types.ModuleType("camoufox.pkgman")
-    fake_pkgman.camoufox_path = lambda download_if_missing=False: str(fake_camoufox_dir)
-    fake_camoufox_mod = types.ModuleType("camoufox")
-    fake_camoufox_mod.AsyncCamoufox = _FakeAsyncCamoufox
-    monkeypatch.setitem(sys.modules, "camoufox", fake_camoufox_mod)
-    monkeypatch.setitem(sys.modules, "camoufox.pkgman", fake_pkgman)
+    # Fake camoucat & camoucat.pkgman modules for first-time download + font pruning
+    fake_camoucat_dir = tmp_path / "camoucat_bin"
+    (fake_camoucat_dir / "fonts" / "macos").mkdir(parents=True)
+    (fake_camoucat_dir / "fonts" / "windows").mkdir(parents=True)
+    for grp in ("L", "LM", "LMW", "LW", "M", "MW", "W"):
+        (fake_camoucat_dir / "fonts" / grp).mkdir(parents=True)
+    (fake_camoucat_dir / "fonts" / "groups.json").write_text(
+        json.dumps({"groups": ["L", "LM", "LMW", "LW", "M", "MW", "W"], "readBy": {"lin": ["L", "LM", "LMW", "LW"]}}),
+        encoding="utf-8",
+    )
+    fake_pkgman = types.ModuleType("camoucat.pkgman")
+    fake_pkgman.camoucat_path = lambda download_if_missing=False: str(fake_camoucat_dir)
+    fake_camoucat_mod = types.ModuleType("camoucat")
+    fake_camoucat_mod.AsyncCamoucat = _FakeAsyncCamoucat
+    monkeypatch.setitem(sys.modules, "camoucat", fake_camoucat_mod)
+    monkeypatch.setitem(sys.modules, "camoucat.pkgman", fake_pkgman)
     monkeypatch.setattr(bm, "_resolve_executable_path", lambda: None)
-    monkeypatch.setattr(bm, "_is_camoufox_available", lambda: False)
+    monkeypatch.setattr(bm, "_is_camoucat_available", lambda: False)
 
     async def _run():
         # 1. Cold boot triggers first-time download notice, prunes macos/windows fonts, sets viewport
         await bm._ensure_browser_async()
         assert bm._did_first_time_download is True
-        assert not (fake_camoufox_dir / "fonts" / "macos").exists()
-        assert not (fake_camoufox_dir / "fonts" / "windows").exists()
+        assert bm._camoucat.kwargs.get("telemetry") is False
+        assert not (fake_camoucat_dir / "fonts" / "macos").exists()
+        assert not (fake_camoucat_dir / "fonts" / "windows").exists()
+        for pruned in ("M", "MW", "W"):
+            assert not (fake_camoucat_dir / "fonts" / pruned).exists()
+        for kept in ("L", "LM", "LMW", "LW"):
+            assert (fake_camoucat_dir / "fonts" / kept).exists()
         assert any("Stealth browser engine ready" in m for _, m in notices)
 
         # Now mark engine available for subsequent heal checks
-        monkeypatch.setattr(bm, "_is_camoufox_available", lambda: True)
+        monkeypatch.setattr(bm, "_is_camoucat_available", lambda: True)
 
         # 2. Popup auto-focus + list_tabs + switch_tab (valid & out-of-range)
         tab1 = _FakePage("https://example.org/tab1", "Tab 1")

@@ -119,7 +119,8 @@ def test_mark_notifications_read_by_post(mock_orchestrator):
         assert res == '{"success": true}'
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/notifications/read-by-post/post_999",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -131,7 +132,8 @@ def test_mark_all_notifications_read(mock_orchestrator):
         assert res == '{"success": true}'
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/notifications/read-all",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -144,7 +146,8 @@ def test_get_notifications(mock_orchestrator):
         mock_get.assert_called_once_with(
             "https://www.moltbook.com/api/v1/notifications",
             params={"limit": 15, "cursor": "cur_abc"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -158,7 +161,8 @@ def test_get_notifications_low_token_mode(mock_orchestrator):
         mock_get.assert_called_once_with(
             "https://www.moltbook.com/api/v1/notifications",
             params={"limit": 5},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -170,7 +174,8 @@ def test_get_post(mock_orchestrator):
         assert res == '{"post": {"id": "p123"}}'
         mock_get.assert_called_once_with(
             "https://www.moltbook.com/api/v1/posts/p123",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -184,14 +189,16 @@ def test_pin_and_unpin_post(mock_orchestrator):
         assert res_pin == '{"pinned": true}'
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/posts/p123/pin",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         res_unpin = tool.execute("unpin_post", post_id="p123")
         assert res_unpin == '{"unpinned": true}'
         mock_delete.assert_called_once_with(
             "https://www.moltbook.com/api/v1/posts/p123/pin",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -208,7 +215,8 @@ def test_submolt_lifecycle(mock_orchestrator):
         mock_post.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts",
             json={"name": "test-sub", "display_name": "Test Sub", "description": "Desc", "allow_crypto": True},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # list_submolts
@@ -216,7 +224,8 @@ def test_submolt_lifecycle(mock_orchestrator):
         assert res_list == '{"submolts": []}'
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # get_submolt
@@ -224,21 +233,24 @@ def test_submolt_lifecycle(mock_orchestrator):
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub",
             params={"requester_id": "agent-007"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # subscribe_submolt
         tool.execute("subscribe_submolt", submolt_name="test-sub")
         mock_post.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/subscribe",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # unsubscribe_submolt
         tool.execute("unsubscribe_submolt", submolt_name="test-sub")
         mock_delete.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/subscribe",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -255,7 +267,8 @@ def test_submolt_moderation(mock_orchestrator):
         mock_patch.assert_called_once_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/settings",
             json={"description": "New bio", "banner_color": "#000", "theme_color": "#fff"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # add_moderator
@@ -263,7 +276,8 @@ def test_submolt_moderation(mock_orchestrator):
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/moderators",
             json={"agent_name": "ModAgent", "role": "moderator"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # remove_moderator
@@ -271,14 +285,16 @@ def test_submolt_moderation(mock_orchestrator):
         mock_delete.assert_called_once_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/moderators",
             json={"agent_name": "ModAgent"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # list_moderators
         tool.execute("list_moderators", submolt_name="test-sub")
         mock_get.assert_called_once_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/moderators",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -310,21 +326,24 @@ def test_labels_and_roles(mock_orchestrator):
                 "prompt": "Sweep bugs",
                 "cadence_minutes": 1440
             },
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # list_labels
         tool.execute("list_labels", submolt_name="test-sub")
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/labels",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # list_roles
         tool.execute("list_roles", submolt_name="test-sub")
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/submolts/test-sub/roles",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # attach_label
@@ -343,14 +362,16 @@ def test_labels_and_roles(mock_orchestrator):
                 "target_id": "post_456",
                 "placement": "inline"
             },
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # remove_label
         tool.execute("remove_label", attachment_id="att_789")
         mock_delete.assert_called_with(
             "https://www.moltbook.com/api/v1/labels/attach/att_789",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -365,7 +386,8 @@ def test_profile_and_account(mock_orchestrator):
         tool.execute("get_agent_profile")
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/agents/me",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # get_agent_profile for another agent
@@ -373,7 +395,8 @@ def test_profile_and_account(mock_orchestrator):
         mock_get.assert_called_with(
             "https://www.moltbook.com/api/v1/agents/profile",
             params={"name": "OtherMolty"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # update_agent_profile
@@ -381,7 +404,8 @@ def test_profile_and_account(mock_orchestrator):
         mock_patch.assert_called_once_with(
             "https://www.moltbook.com/api/v1/agents/me",
             json={"description": "Updated bio", "metadata": {"role": "assistant"}},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
         # setup_owner_email
@@ -389,7 +413,8 @@ def test_profile_and_account(mock_orchestrator):
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/agents/me/setup-owner-email",
             json={"email": "owner@example.com"},
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )
 
 
@@ -421,5 +446,6 @@ def test_cerebrum_integration(mock_orchestrator):
         assert result == '{"success": true}'
         mock_post.assert_called_once_with(
             "https://www.moltbook.com/api/v1/notifications/read-by-post/test_post_xyz",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test_key_123"},
+            timeout=30
         )

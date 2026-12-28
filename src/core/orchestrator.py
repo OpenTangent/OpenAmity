@@ -26,7 +26,11 @@ try:
     from core.cerebrum import Cerebrum
     from core.pulse_engine import PulseEngine
     from core.settings_manager import SettingsManager
-    from core.subagent_worker import SubagentWorker, SUBAGENT_ALLOWED_CEREBRUM_TOOLS
+    from core.subagent_worker import (
+        SubagentWorker,
+        SUBAGENT_ALLOWED_CEREBRUM_TOOLS,
+        is_subagent_cerebrum_command_allowed,
+    )
     from core.subagent_file_tools import SubagentFilePolicy, SubagentFileToolset
     from core.config_manager import ConfigManager
 except ImportError:
@@ -46,7 +50,11 @@ except ImportError:
     from .cerebrum import Cerebrum
     from .pulse_engine import PulseEngine
     from .settings_manager import SettingsManager
-    from .subagent_worker import SubagentWorker, SUBAGENT_ALLOWED_CEREBRUM_TOOLS
+    from .subagent_worker import (
+        SubagentWorker,
+        SUBAGENT_ALLOWED_CEREBRUM_TOOLS,
+        is_subagent_cerebrum_command_allowed,
+    )
     from .subagent_file_tools import SubagentFilePolicy, SubagentFileToolset
     from .config_manager import ConfigManager
 
@@ -82,6 +90,7 @@ class AmityOrchestrator:
         self.on_tool_finished = Signal()  # call_id
         self.on_listening_state_changed = Signal()  # is_listening (bool)
         self.on_somatic_state_changed = Signal()  # somatic summary dict
+        self.on_cognitive_tier_changed = Signal()  # tier str ('powerful'|'balanced'|'light')
         self.subagent_call_ids = {}
 
         self.settings_manager = SettingsManager(agent_id=self.agent_id)
@@ -624,7 +633,8 @@ class AmityOrchestrator:
             elif wake_text:
                 parts.append(wake_text)
 
-        parts.append(f"[AGENT IDENTIFIER: Your unique agent ID (phone number) is {self.agent_uid}]")
+        # NOTE: [AGENT IDENTIFIER] is intentionally NOT in the static prefix (KV-cache invariance
+        # across channels); it is injected into CHATROOM turn context instead.
         manual = self.cerebrum.get_agent_manual()
         if manual:
             parts.append(manual.rstrip())
@@ -720,7 +730,7 @@ class AmityOrchestrator:
         mp = getattr(self, "mempalace_manager", None)
         if mp is not None and hasattr(mp, "_get_budget") and callable(mp._get_budget):
             try:
-                raw_budget = mp._get_budget("prospective_max_chars", 2400)
+                raw_budget = mp._get_budget("prospective_max_chars", 900)
                 if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget > 0:
                     max_chars = raw_budget
             except Exception:
@@ -935,6 +945,28 @@ class AmityOrchestrator:
             if not self.is_paused and self.cognitive_worker and getattr(self.cognitive_worker, 'available', False):
                 tools = self.cerebrum.get_all_tool_declarations()
                 self.cognitive_worker.start_session(self.system_prompt, tools=tools, clear_history=False)
+
+        try:
+            from core.cognitive_tiers import resolve_active_tier
+            self.on_cognitive_tier_changed.emit(resolve_active_tier(self.settings_manager))
+        except Exception:
+            pass
+
+    def get_cognitive_tier(self) -> str:
+        from core.cognitive_tiers import resolve_active_tier
+        return resolve_active_tier(self.settings_manager)
+
+    def set_cognitive_tier(self, tier: str) -> str:
+        """Switches the active cognitive tier ('powerful', 'balanced', or 'light') cleanly."""
+        from core.cognitive_tiers import normalize_cognitive_tier
+        target_tier = normalize_cognitive_tier(tier)
+        self.settings_manager.set("core.cognitive-tier", target_tier)
+        if target_tier in ("powerful", "balanced") and self.settings_manager.get("core.low-token-mode", False):
+            self.settings_manager.set("core.low-token-mode", False)
+        self.settings_manager.save()
+        self.on_cognitive_tier_changed.emit(target_tier)
+        self.reload_settings()
+        return target_tier
 
     def set_busy_state(self, busy: bool, speaking: bool = False):
         self.is_busy = busy
@@ -2880,10 +2912,12 @@ class AmityOrchestrator:
         from config import paths
         import os
         from core.interoception import (
+            DEFAULT_GOAL_STALL_DAYS,
             DEFAULT_PRED_ERROR_MAX_AGE_DAYS,
             DEFAULT_STALE_STM_HOURS,
             DEFAULT_WAKE_LINE_MAX_CHARS,
             collect_anomalies,
+            collect_pulse_momentum_snapshot,
             compute_decay_delta_dimension,
             compute_epistemic_tension_dimension,
             compute_instrument_health_dimension,
@@ -2990,6 +3024,20 @@ class AmityOrchestrator:
 
         stale_h = float(sm.get("core.interoception.stale_stm_hours", DEFAULT_STALE_STM_HOURS) or DEFAULT_STALE_STM_HOURS) if sm is not None else DEFAULT_STALE_STM_HOURS
         wake_max = int(sm.get("core.interoception.wake_line_max_chars", DEFAULT_WAKE_LINE_MAX_CHARS) or DEFAULT_WAKE_LINE_MAX_CHARS) if sm is not None else DEFAULT_WAKE_LINE_MAX_CHARS
+        pulse_momentum = collect_pulse_momentum_snapshot(
+            os.path.join(paths.get_base_dir_for(self.agent_id), "pulses.db")
+        )
+        raw_stall_days = (
+            sm.get("core.trajectory.stall_days", DEFAULT_GOAL_STALL_DAYS)
+            if sm is not None
+            else DEFAULT_GOAL_STALL_DAYS
+        )
+        try:
+            stall_days_default = float(
+                DEFAULT_GOAL_STALL_DAYS if raw_stall_days is None else raw_stall_days
+            )
+        except (TypeError, ValueError):
+            stall_days_default = DEFAULT_GOAL_STALL_DAYS
 
         dim_stagnation = compute_stagnation_dimension(
             duplicate_command_count=int(getattr(self, "duplicate_command_count", 0) or 0),
@@ -2997,6 +3045,8 @@ class AmityOrchestrator:
             short_term_memories=stm_items if isinstance(stm_items, list) else [],
             stale_stm_hours=stale_h,
             stalled_inquiries=inq_telemetry["stalled_count"],
+            pulse_momentum=pulse_momentum,
+            stall_days_default=stall_days_default,
         )
         dim_instrument = compute_instrument_health_dimension(self.get_instrument_health_snapshot())
         dim_budget = self.get_household_budget_status()
@@ -4457,6 +4507,8 @@ class AmityOrchestrator:
         PREWRITTEN_PULSE_CATEGORIES = {
             "Terminal command completed",
             "Terminal command in progress",
+            "Browser engine ready",
+            "Browser engine download failed",
             "WhatsApp message received",
             "Email received",
             "Subagent task completed",
@@ -4800,6 +4852,24 @@ class AmityOrchestrator:
                 return False
         return True
 
+    def _worker_last_turn_was_refused(self) -> bool:
+        """Returns True if the active worker's last turn ended in a provider refusal/content_filter/error."""
+        worker = getattr(self, "cognitive_worker", None) or getattr(self, "gemini_worker", None)
+        if worker is None:
+            return False
+        if getattr(worker, "last_turn_refused", False) is True:
+            return True
+        fr = getattr(worker, "last_finish_reason", None)
+        if isinstance(fr, str) and fr.strip().lower() in ("content_filter", "error"):
+            return True
+        nfr = getattr(worker, "last_native_finish_reason", None)
+        if isinstance(nfr, str) and nfr.strip().lower() in ("refusal", "content_filter"):
+            return True
+        ref = getattr(worker, "last_refusal_text", None)
+        if isinstance(ref, str) and ref.strip():
+            return True
+        return False
+
     @with_agent_context
     def handle_gemini_thought(self, text: str, function_calls: list):
         self._in_flight_prompt = None
@@ -4876,6 +4946,13 @@ class AmityOrchestrator:
                 return
 
         if not function_calls:
+            if self._worker_last_turn_was_refused():
+                logging.info(
+                    f"Agent {self.agent_id} last turn ended in provider refusal/content_filter. Skipping auto-nudge."
+                )
+                self.finish_thinking()
+                return
+
             from core.session_cache import has_fake_tool_invocation_text
 
             if (
@@ -4935,6 +5012,108 @@ class AmityOrchestrator:
             "handle_gemini_thought starting _async_tool_execution thread")
         threading.Thread(target=self._async_tool_execution, args=(
             function_calls, self.current_task_weight), daemon=True).start()
+
+    _DESKTOP_MUTATING_SCREENSHOT_COMMANDS = frozenset(
+        {
+            "Desktop_click",
+            "Desktop_drag",
+            "Desktop_drag_path",
+            "Desktop_scroll",
+            "Desktop_type",
+            "Desktop_key",
+            "Desktop_act",
+        }
+    )
+    _DESKTOP_FOLLOWUP_SCREENSHOT_COMMANDS = frozenset(
+        {
+            "Desktop_look",
+            "Desktop_zoom",
+            "Desktop_act",
+            "Desktop_click",
+            "Desktop_drag",
+            "Desktop_drag_path",
+            "Desktop_scroll",
+            "Desktop_type",
+            "Desktop_key",
+        }
+    )
+
+    @staticmethod
+    def _resolve_desktop_call_target(function_name: str, args: Any) -> str:
+        if function_name == "Tools_invoke" and isinstance(args, Mapping):
+            return str(args.get("tool_name", "") or "").strip()
+        return str(function_name or "").strip()
+
+    @classmethod
+    def _maybe_suppress_desktop_screenshot(
+        cls,
+        function_calls,
+        call_idx: int,
+        function_name: str,
+        args: Any,
+    ) -> Any:
+        """Auto-suppress intermediate Desktop_* screenshots when another screenshot-producing Desktop call follows."""
+        if not isinstance(args, Mapping):
+            return args
+        target = cls._resolve_desktop_call_target(function_name, args)
+        if target not in cls._DESKTOP_MUTATING_SCREENSHOT_COMMANDS:
+            return args
+
+        has_followup_desktop = False
+        for next_call in function_calls[call_idx + 1 :]:
+            if getattr(next_call, "parse_error", None):
+                continue
+            next_name = getattr(next_call, "name", "")
+            next_args = getattr(next_call, "args", None) or {}
+            next_target = cls._resolve_desktop_call_target(next_name, next_args)
+            if next_target in cls._DESKTOP_FOLLOWUP_SCREENSHOT_COMMANDS:
+                has_followup_desktop = True
+                break
+
+        if not has_followup_desktop:
+            return args
+
+        if function_name == "Tools_invoke":
+            raw_inner = args.get("arguments")
+            if raw_inner is None:
+                inner_dict: Dict[str, Any] = {}
+            elif isinstance(raw_inner, Mapping):
+                inner_dict = dict(raw_inner)
+            elif isinstance(raw_inner, str):
+                stripped = raw_inner.strip()
+                if not stripped:
+                    inner_dict = {}
+                else:
+                    try:
+                        parsed = json.loads(stripped)
+                    except Exception:
+                        return args
+                    if not isinstance(parsed, dict):
+                        return args
+                    inner_dict = dict(parsed)
+            else:
+                return args
+
+            if inner_dict.get("screenshot") is True:
+                return args
+            inner_dict["screenshot"] = False
+            updated = dict(args)
+            updated["arguments"] = inner_dict
+            logging.debug(
+                "Auto-suppressing intermediate screenshot for %s (via Tools_invoke) — later Desktop call follows in same turn.",
+                target,
+            )
+            return updated
+
+        if args.get("screenshot") is True:
+            return args
+        updated = dict(args)
+        updated["screenshot"] = False
+        logging.debug(
+            "Auto-suppressing intermediate screenshot for %s — later Desktop call follows in same turn.",
+            target,
+        )
+        return updated
 
     def _async_tool_execution(self, function_calls, current_weight):
         self._is_executing_tools = True
@@ -5092,8 +5271,18 @@ class AmityOrchestrator:
                 if not is_speaker_output:
                     thought_call_text = f"{icon} {raw_call_text}" if icon else raw_call_text
                     self._append_to_thought_card(thought_call_text)
+                parse_error = getattr(call, "parse_error", None)
+                if parse_error:
+                    logging.warning(f"System: Rejecting tool '{function_name}' due to malformed arguments: {parse_error}")
+                    function_responses.append((function_name, {"result": str(parse_error)}))
+                    if is_async:
+                        self.on_tool_finished.emit(call_id)
+                    continue
                 try:
-                    skill_result = self.cerebrum.execute_tool_call(function_name, args, call_id=call_id)
+                    exec_args = self._maybe_suppress_desktop_screenshot(
+                        function_calls, call_idx, function_name, args
+                    )
+                    skill_result = self.cerebrum.execute_tool_call(function_name, exec_args, call_id=call_id)
                     if is_speaker_output and isinstance(skill_result, str):
                         dispatched = self._dispatch_speaker_payload(function_name, skill_result)
                         if dispatched is not None:
@@ -5710,15 +5899,7 @@ class AmityOrchestrator:
         return "Active subagents: " + "; ".join(entries)
 
     def _is_subagent_cerebrum_tool_allowed(self, function_name: str) -> bool:
-        if not function_name or "_" not in function_name:
-            return False
-        skill_prefix = function_name.split("_", 1)[0]
-        allowed_lower = {t.lower() for t in SUBAGENT_ALLOWED_CEREBRUM_TOOLS}
-        if skill_prefix.lower() in allowed_lower:
-            return True
-        if skill_prefix.lower().endswith("tool") and skill_prefix.lower()[:-4] in allowed_lower:
-            return True
-        return False
+        return is_subagent_cerebrum_command_allowed(function_name)
 
     @with_agent_context
     def handle_subagent_thought(self, sid, text, function_calls):
@@ -5752,6 +5933,11 @@ class AmityOrchestrator:
         for call in function_calls:
             function_name = call.name
             args = call.args or {}
+            parse_error = getattr(call, "parse_error", None)
+            if parse_error:
+                logging.warning(f"[Subagent {sid}] Rejecting tool '{function_name}' due to malformed arguments: {parse_error}")
+                function_responses.append((function_name, {"result": str(parse_error)}))
+                continue
             try:
                 if function_name in SubagentFileToolset.TOOL_NAMES:
                     file_toolset = getattr(subagent, "file_toolset", None)

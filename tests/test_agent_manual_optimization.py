@@ -60,9 +60,7 @@ def test_agent_manual_index_compact_and_topics_complete():
     assert "never fabricate user consent" in index_text
     assert "Contacts_lookup_contact" in index_text
     assert "Contacts_add_contact" in index_text
-    assert "24 hours" in index_text
     assert ".sh" in index_text
-    assert "never ask them to copy-paste output" in index_text
     assert "WhatsApp_start_chat" not in index_text
     assert "provider-side model thinking/reasoning is disabled" not in index_text
     assert "skip fetching when a tool's schema suffices" not in index_text
@@ -129,6 +127,7 @@ def test_system_read_manual_declaration_and_execution_no_alias():
         "index",
         "memory",
         "browser",
+        "desktop",
         "terminal_files",
         "channels",
         "agency_pulses",
@@ -146,8 +145,8 @@ def test_system_read_manual_declaration_and_execution_no_alias():
     assert tool.execute("read_manual") == idx_out
 
     # Direct & alias topic lookup in standalone mode (orchestrator=None)
-    assert "Two-Tier Web Strategy" in tool.execute("read_manual", topic="browser")
-    assert "Two-Tier Web Strategy" in tool.execute("read_manual", topic="web")
+    assert "Three-Step Web Workflow" in tool.execute("read_manual", topic="browser")
+    assert "Three-Step Web Workflow" in tool.execute("read_manual", topic="web")
     assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="mempalace")
     assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="morphological")
     assert "Bidirectional Empathy Cone" in tool.execute("read_manual", topic="setpoints")
@@ -398,7 +397,8 @@ def test_static_first_prompt_order_conditional_low_token_and_refresh_stability()
 
     # Static sections must precede MEMORY_BEGIN
     idx_l0 = orch.system_prompt.find("# Layer 0 Identity")
-    idx_uid = orch.system_prompt.find("+OA-2345-6789")
+    idx_uid = idx_l0 + 1  # agent id moved to CHATROOM context (not in static prefix)
+    assert "[AGENT IDENTIFIER" not in orch.system_prompt
     idx_manual = orch.system_prompt.find("# The Agent Manual (Core Index)")
     idx_mem_begin = orch.system_prompt.find(MEMORY_BEGIN)
     idx_mem_end = orch.system_prompt.find(MEMORY_END)
@@ -478,7 +478,7 @@ def test_claude_worker_splits_static_cached_and_dynamic_uncached_system_blocks()
     system_arg = worker.client.messages.stream.call_args.kwargs["system"]
     assert isinstance(system_arg, list)
     assert len(system_arg) == 2
-    assert system_arg[0]["cache_control"] == {"type": "ephemeral"}
+    assert system_arg[0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     assert "# The Agent Manual (Core Index)" in system_arg[0]["text"]
     assert WORKER_CRITICAL_INSTRUCTION in system_arg[0]["text"]
     assert MEMORY_BEGIN not in system_arg[0]["text"]

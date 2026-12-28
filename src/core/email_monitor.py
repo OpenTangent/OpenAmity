@@ -89,6 +89,7 @@ class EmailMonitor:
 
         # Watermark state (in-memory; re-baselined cleanly on monitor start / account switch)
         self._account_key: Optional[Tuple[str, int, str, str]] = None
+        self._config_snapshot: Optional[Tuple[Any, ...]] = None
         self._initialized: bool = False
         self._uidvalidity: Optional[int] = None
         self._last_seen_uid: int = 0
@@ -187,19 +188,52 @@ class EmailMonitor:
 
         return True
 
+    def _get_config_snapshot(self) -> Optional[Tuple[Any, ...]]:
+        """Captures email-monitor-relevant settings so unrelated setting changes don't trigger spurious polls."""
+        try:
+            cfg = self.email_tool._get_settings()
+        except Exception:
+            return None
+        sm = self.settings_manager
+        email_pulse_cfg = (sm.get("core.auto-pulse.email", {}) or {}) if (sm and hasattr(sm, "get")) else {}
+        if not isinstance(email_pulse_cfg, dict):
+            email_pulse_cfg = {}
+        pulse_all = bool(email_pulse_cfg.get("pulse-all-emails", False))
+        whitelist = tuple(
+            sorted(
+                str(entry).strip().lower()
+                for entry in (email_pulse_cfg.get("whitelist") or [])
+                if str(entry or "").strip()
+            )
+        )
+        return (
+            str(cfg.get("imap_host") or "").strip().lower(),
+            int(cfg.get("imap_port") or 993),
+            str(cfg.get("email_address") or "").strip().lower(),
+            str(cfg.get("auth_type") or "password").strip().lower(),
+            self.folder,
+            self.get_check_interval_seconds(),
+            pulse_all,
+            whitelist,
+        )
+
     def start(self) -> bool:
         """Starts the background monitor thread if eligible (idempotent)."""
         with self._lock:
             if not self.should_monitor():
                 return False
+            snapshot = self._get_config_snapshot()
             if self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set():
-                self._wakeup_event.set()
+                if snapshot != self._config_snapshot:
+                    self._config_snapshot = snapshot
+                    self._wakeup_event.set()
                 return True
 
             self._stop_event.clear()
             self._wakeup_event.clear()
             self._reset_watermark_locked()
             self._account_key = None
+            self._config_snapshot = snapshot
 
             self._thread = threading.Thread(
                 target=self._monitor_loop,
@@ -220,6 +254,7 @@ class EmailMonitor:
             self._thread = None
             self._reset_watermark_locked()
             self._account_key = None
+            self._config_snapshot = None
 
         if thread_to_join is not None and thread_to_join.is_alive() and thread_to_join is not threading.current_thread():
             thread_to_join.join(timeout=timeout)
@@ -228,14 +263,17 @@ class EmailMonitor:
     def sync_state(self) -> bool:
         """
         Reconciles live thread state with current settings and pause state.
-        Starts monitoring if newly eligible, wakes/reconfigures if already running,
-        or stops immediately if disabled/paused/unconfigured.
+        Starts monitoring if newly eligible, wakes/reconfigures ONLY when email monitor config
+        actually changed, or stops immediately if disabled/paused/unconfigured.
         """
         if self.should_monitor():
             with self._lock:
                 if self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set():
-                    self._consecutive_errors = 0
-                    self._wakeup_event.set()
+                    snapshot = self._get_config_snapshot()
+                    if snapshot != self._config_snapshot:
+                        self._config_snapshot = snapshot
+                        self._consecutive_errors = 0
+                        self._wakeup_event.set()
                     return True
             return self.start()
         else:
@@ -261,6 +299,7 @@ class EmailMonitor:
             if not self.should_monitor():
                 break
 
+            self._wakeup_event.clear()
             try:
                 self.poll_once()
             except Exception as e:
@@ -308,7 +347,10 @@ class EmailMonitor:
                 self._reset_watermark_locked()
                 self._account_key = account_key
 
-        ok, imap_or_err = self.email_tool._get_imap_connection()
+        try:
+            ok, imap_or_err = self.email_tool._get_imap_connection(quiet=True)
+        except TypeError:
+            ok, imap_or_err = self.email_tool._get_imap_connection()
         if not ok:
             self._consecutive_errors += 1
             if self._consecutive_errors == 1:

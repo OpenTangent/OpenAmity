@@ -333,15 +333,18 @@ def test_subagent_worker_declares_file_tools_only_when_permitted(isolated_env):
          patch("google.genai.Client"):
         orch = MagicMock()
         orch.agent_id = "test_subagent_worker"
-        fake_web = MagicMock()
-        fake_web.get_tool_declarations.return_value = [
-            {"name": "WebSearch_search", "description": "search", "parameters": {"type": "OBJECT", "properties": {}}}
+        fake_browser = MagicMock()
+        fake_browser.get_tool_declarations.return_value = [
+            {"name": "Browser_search", "description": "search", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "Browser_view_page", "description": "view", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "Browser_navigate", "description": "navigate", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "Browser_click", "description": "click", "parameters": {"type": "OBJECT", "properties": {}}},
         ]
         fake_term = MagicMock()
         fake_term.get_tool_declarations.return_value = [
             {"name": "Terminal_run", "description": "shell", "parameters": {"type": "OBJECT", "properties": {}}}
         ]
-        orch.cerebrum.tools = {"WebSearch": fake_web, "Terminal": fake_term}
+        orch.cerebrum.tools = {"Browser": fake_browser, "Terminal": fake_term}
 
         # 1. Without file permissions -> no File_read / File_edit declared
         w_none = SubagentWorker("sub_none", orch)
@@ -350,7 +353,10 @@ def test_subagent_worker_declares_file_tools_only_when_permitted(isolated_env):
             for tool in (w_none.thinker_config.tools or [])
             for fd in (tool.function_declarations or [])
         ]
-        assert "WebSearch_search" in decls_none
+        assert "Browser_search" in decls_none
+        assert "Browser_view_page" in decls_none
+        assert "Browser_navigate" not in decls_none
+        assert "Browser_click" not in decls_none
         assert "File_read" not in decls_none
         assert "File_edit" not in decls_none
         assert "Terminal_run" not in decls_none
@@ -364,7 +370,10 @@ def test_subagent_worker_declares_file_tools_only_when_permitted(isolated_env):
             for tool in (w_files.thinker_config.tools or [])
             for fd in (tool.function_declarations or [])
         ]
-        assert "WebSearch_search" in decls_files
+        assert "Browser_search" in decls_files
+        assert "Browser_view_page" in decls_files
+        assert "Browser_navigate" not in decls_files
+        assert "Browser_click" not in decls_files
         assert "File_read" in decls_files
         assert "File_edit" in decls_files
         assert "Terminal_run" not in decls_files
@@ -411,7 +420,9 @@ def test_orchestrator_spawn_and_execution_time_sandbox(isolated_env):
             SimpleNamespace(name="Terminal_run", args={"command_str": "cat forbidden.txt"}),
             SimpleNamespace(name="Terminal_read_file", args={"file_path": str(forbidden)}),
             SimpleNamespace(name="System_sleep", args={"reason": "bypass"}),
-            SimpleNamespace(name="WebSearch_search", args={"query": "open amity"}),
+            SimpleNamespace(name="Browser_search", args={"query": "open amity"}),
+            SimpleNamespace(name="Browser_navigate", args={"url": "https://example.com"}),
+            SimpleNamespace(name="Browser_click", args={"selector": "#btn"}),
         ]
 
         orch._async_subagent_tool_execution(sid, calls)
@@ -437,11 +448,16 @@ def test_orchestrator_spawn_and_execution_time_sandbox(isolated_env):
         assert "Permission denied" in responses[5][1]["error"]
         assert "Permission denied" in responses[6][1]["error"]
 
-        # WebSearch allowed and routed to Cerebrum
-        assert responses[7] == ("WebSearch_search", {"result": "Search OK"})
+        # Lightweight Browser_search allowed and routed to Cerebrum
+        assert responses[7] == ("Browser_search", {"result": "Search OK"})
         orch.cerebrum.execute_tool_call.assert_called_once_with(
-            "WebSearch_search", {"query": "open amity"}
+            "Browser_search", {"query": "open amity"}
         )
+        # Interactive Browser commands blocked at runtime with Permission denied
+        assert responses[8][0] == "Browser_navigate"
+        assert "Permission denied" in responses[8][1]["error"]
+        assert responses[9][0] == "Browser_click"
+        assert "Permission denied" in responses[9][1]["error"]
 
 
 def test_subagent_message_async_call_id_lifecycle(isolated_env):

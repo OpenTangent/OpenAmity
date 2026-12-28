@@ -17,6 +17,7 @@ import ast
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import importlib.util
 import json
 import logging
@@ -30,13 +31,15 @@ import threading
 import time
 import types
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from config import paths
 from core.file_utils import atomic_json_write
 from core.oap_archive import (
     OapValidationError,
     VALID_PILLARS,
+    _is_native_binary_path,
+    compute_file_sha256,
     is_valid_engram_id,
     pack_oap_archive,
     parse_semver,
@@ -313,42 +316,337 @@ def _load_symbol_under_prefix(
     return getattr(mod, symbol_name)
 
 
-def _smoke_validate_engram_dir(engram_dir: str, manifest: Dict[str, Any]) -> None:
-    """Validates all declared pillar entrypoints in an isolated throwaway namespace.
+def _ast_extract_assigned_names(target: ast.AST) -> Set[str]:
+    names: Set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_ast_extract_assigned_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_ast_extract_assigned_names(target.value))
+    return names
 
-    Guarantees zero leakage into live sys.modules even when validation fails.
+
+def _resolve_relative_import_module(
+    current_module_rel: str,
+    is_pkg: bool,
+    import_module: Optional[str],
+    level: int,
+) -> Optional[str]:
+    """Resolves a relative `from ... import ...` module path under `engram.*`."""
+    if level <= 0:
+        return import_module
+    parts = current_module_rel.split(".")
+    pkg_parts = parts if is_pkg else parts[:-1]
+    drop = level - 1
+    if drop > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - drop] if drop > 0 else list(pkg_parts)
+    if import_module:
+        base_parts.extend(import_module.split("."))
+    if not base_parts or base_parts[0] != "engram":
+        return None
+    return ".".join(base_parts)
+
+
+def _ast_module_defines_symbol(
+    engram_root: str,
+    module_rel: str,
+    symbol_name: str,
+    _visited: Optional[Set[str]] = None,
+) -> bool:
+    """Statically checks via AST whether `module_rel` defines or re-exports `symbol_name`.
+
+    Never executes any untrusted Python code (WS2-01 / WS3-04).
+    """
+    visited = _visited if _visited is not None else set()
+    if module_rel in visited:
+        return False
+    visited.add(module_rel)
+
+    file_path, is_pkg = _resolve_entrypoint_file(engram_root, module_rel)
+    if os.path.islink(file_path):
+        raise EngramCanaryError(f"Symlink entrypoint file forbidden: {module_rel!r}")
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        tree = ast.parse(source, filename=file_path)
+    except SyntaxError as exc:
+        raise EngramCanaryError(f"Syntax error in '{module_rel}': {exc}") from exc
+    except OSError as exc:
+        raise EngramCanaryError(f"Failed reading entrypoint '{module_rel}': {exc}") from exc
+
+    def _scan_stmts(stmts: List[ast.stmt]) -> bool:
+        for node in stmts:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == symbol_name:
+                    return True
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if symbol_name in _ast_extract_assigned_names(tgt):
+                        return True
+            elif isinstance(node, ast.AnnAssign):
+                if symbol_name in _ast_extract_assigned_names(node.target):
+                    return True
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound == symbol_name:
+                        return True
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        resolved_mod = _resolve_relative_import_module(
+                            module_rel, is_pkg, node.module, node.level
+                        )
+                        if resolved_mod and resolved_mod.startswith("engram."):
+                            try:
+                                if _ast_module_defines_symbol(
+                                    engram_root, resolved_mod, symbol_name, visited
+                                ):
+                                    return True
+                            except EngramCanaryError:
+                                pass
+                    else:
+                        bound = alias.asname or alias.name
+                        if bound == symbol_name:
+                            return True
+            elif isinstance(node, ast.If):
+                if _scan_stmts(node.body) or _scan_stmts(node.orelse):
+                    return True
+            elif isinstance(node, ast.Try):
+                if _scan_stmts(node.body) or _scan_stmts(node.orelse) or _scan_stmts(node.finalbody):
+                    return True
+                for handler in node.handlers:
+                    if _scan_stmts(handler.body):
+                        return True
+        return False
+
+    return _scan_stmts(tree.body)
+
+
+def _smoke_validate_engram_dir(engram_dir: str, manifest: Dict[str, Any]) -> None:
+    """Statically validates all declared pillar entrypoints and Python syntax via AST.
+
+    NEVER executes untrusted Python code (`exec_module`) in-process (WS2-01 / WS3-04).
     """
     pillars = manifest.get("pillars", {})
     if not isinstance(pillars, dict):
         raise EngramCanaryError("manifest.pillars must be a mapping")
 
-    canary_prefix = f"_oa_canary_{uuid.uuid4().hex}"
-    try:
-        for pillar_name, entrypoints in pillars.items():
-            if not entrypoints:
+    real_root = os.path.realpath(engram_dir)
+
+    # Statically syntax-check all .py files under engram/ without importing or executing them
+    engram_pkg_dir = os.path.join(real_root, "engram")
+    if os.path.isdir(engram_pkg_dir):
+        if os.path.islink(engram_pkg_dir):
+            raise EngramCanaryError("Symlink 'engram/' directory forbidden")
+        for root, dirs, files in os.walk(engram_pkg_dir, followlinks=False):
+            kept_dirs = []
+            for d in sorted(dirs):
+                if d in _COPY_IGNORE_DIRS or d.startswith((".staging_", ".rollback_")):
+                    continue
+                full_d = os.path.join(root, d)
+                if os.path.islink(full_d):
+                    raise EngramCanaryError(f"Symlink directory forbidden inside Engram: {d}")
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for fname in sorted(files):
+                if not fname.endswith(".py"):
+                    continue
+                full_f = os.path.join(root, fname)
+                if os.path.islink(full_f):
+                    raise EngramCanaryError(f"Symlink Python file forbidden inside Engram: {fname}")
+                try:
+                    with open(full_f, "r", encoding="utf-8") as fh:
+                        ast.parse(fh.read(), filename=full_f)
+                except SyntaxError as exc:
+                    rel_p = os.path.relpath(full_f, real_root).replace(os.sep, "/")
+                    raise EngramCanaryError(f"Syntax error in '{rel_p}': {exc}") from exc
+                except OSError as exc:
+                    rel_p = os.path.relpath(full_f, real_root).replace(os.sep, "/")
+                    raise EngramCanaryError(f"Failed reading '{rel_p}': {exc}") from exc
+
+    for pillar_name, entrypoints in pillars.items():
+        if not entrypoints:
+            continue
+        for ep in entrypoints:
+            if pillar_name == "agents" and ":" not in ep and ep.endswith(".json"):
+                raw_candidate = os.path.join(real_root, *ep.split("/"))
+                if os.path.islink(raw_candidate):
+                    raise EngramCanaryError(f"Symlink agent preset JSON forbidden: '{ep}'")
+                preset_path = os.path.realpath(raw_candidate)
+                if not preset_path.startswith(real_root + os.sep) or not os.path.isfile(preset_path):
+                    raise EngramCanaryError(f"Missing agent preset JSON '{ep}'")
+                try:
+                    with open(preset_path, "r", encoding="utf-8") as pf:
+                        json.load(pf)
+                except Exception as exc:
+                    raise EngramCanaryError(f"Invalid agent preset JSON '{ep}': {exc}") from exc
+            else:
+                if ":" not in ep:
+                    raise EngramCanaryError(f"Invalid Python entrypoint (missing ':'): {ep!r}")
+                module_rel, symbol_name = ep.split(":", 1)
+                if not _ast_module_defines_symbol(engram_dir, module_rel, symbol_name):
+                    raise EngramCanaryError(
+                        f"Entrypoint symbol '{symbol_name}' not found in module '{module_rel}'"
+                    )
+
+
+def _verify_oap_sidecar_report(archive_path: str) -> None:
+    """Verifies optional sidecar VALIDATION_REPORT.json SHA-256 against `archive_path` (WS3-04).
+
+    Fails closed on corrupt JSON or digest mismatch when a sidecar file is present.
+    """
+    abs_oap = os.path.abspath(str(archive_path))
+    candidates = []
+    if abs_oap.endswith(".oap"):
+        candidates.append(abs_oap[:-4] + ".VALIDATION_REPORT.json")
+    candidates.append(abs_oap + ".VALIDATION_REPORT.json")
+
+    actual_sha: Optional[str] = None
+    for sidecar_path in candidates:
+        if not os.path.isfile(sidecar_path):
+            continue
+        try:
+            with open(sidecar_path, "r", encoding="utf-8") as sf:
+                sidecar = json.load(sf)
+        except Exception as exc:
+            raise OapValidationError(
+                f"Corrupt sidecar VALIDATION_REPORT.json '{os.path.basename(sidecar_path)}': {exc}"
+            ) from exc
+        if not isinstance(sidecar, dict):
+            raise OapValidationError(
+                f"Invalid sidecar VALIDATION_REPORT.json '{os.path.basename(sidecar_path)}': expected JSON object"
+            )
+        expected_sha = sidecar.get("sha256") or sidecar.get("archive_sha256") or sidecar.get("oap_sha256")
+        if expected_sha is not None:
+            if not isinstance(expected_sha, str) or not expected_sha.strip():
+                raise OapValidationError(
+                    f"Invalid sha256 field in sidecar VALIDATION_REPORT.json '{os.path.basename(sidecar_path)}'"
+                )
+            if actual_sha is None:
+                actual_sha = compute_file_sha256(abs_oap)
+            if not hmac.compare_digest(actual_sha, expected_sha.strip().lower()):
+                raise OapValidationError(
+                    f"Archive SHA-256 does not match sidecar VALIDATION_REPORT.json "
+                    f"('{os.path.basename(sidecar_path)}')."
+                )
+
+
+def _static_security_check_engram_dir(
+    engram_dir: str,
+    manifest: Mapping[str, Any],
+    *,
+    governance: RuntimeGovernanceGuard,
+    agent_id: str = "",
+    tier: EngramTier = EngramTier.AGENT_PRIVATE,
+    settings_manager: Optional[Any] = None,
+) -> None:
+    """Runs static AST security & capability analysis on all Python files in `engram_dir` (WS3-04).
+
+    Reuses `ForgeStaticAnalyzer._analyze_python_file()` without executing untrusted code.
+    Declarative JSON-only Engrams (with zero `.py` files) pass cleanly.
+    """
+    abs_dir = os.path.abspath(engram_dir)
+    runtime_py_files: List[Tuple[str, str]] = []
+    test_py_files: List[Tuple[str, str]] = []
+
+    for root, dirs, files in os.walk(abs_dir, followlinks=False):
+        kept_dirs: List[str] = []
+        for d in sorted(dirs):
+            if d in _COPY_IGNORE_DIRS or d.startswith((".staging_", ".rollback_")):
                 continue
-            for ep in entrypoints:
-                if pillar_name == "agents" and ":" not in ep and ep.endswith(".json"):
-                    real_root = os.path.realpath(engram_dir)
-                    preset_path = os.path.realpath(os.path.join(real_root, *ep.split("/")))
-                    if not preset_path.startswith(real_root + os.sep) or not os.path.isfile(preset_path):
-                        raise EngramCanaryError(f"Missing agent preset JSON '{ep}'")
-                    try:
-                        with open(preset_path, "r", encoding="utf-8") as pf:
-                            json.load(pf)
-                    except Exception as exc:
-                        raise EngramCanaryError(f"Invalid agent preset JSON '{ep}': {exc}") from exc
+            full_d = os.path.join(root, d)
+            if os.path.islink(full_d):
+                raise EngramGovernanceError(f"Symlink directory forbidden inside Engram: {d}")
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(files):
+            if fname.endswith(_COPY_IGNORE_SUFFIXES):
+                continue
+            full_f = os.path.join(root, fname)
+            if os.path.islink(full_f):
+                raise EngramGovernanceError(f"Symlink file forbidden inside Engram: {fname}")
+            rel = os.path.relpath(full_f, abs_dir).replace(os.sep, "/")
+            if _is_native_binary_path(rel):
+                raise EngramGovernanceError(
+                    f"Native binary extension forbidden in Engram: {rel}"
+                )
+            if rel.endswith(".py"):
+                if rel.startswith("tests/"):
+                    test_py_files.append((rel, full_f))
                 else:
-                    _load_symbol_under_prefix(engram_dir, canary_prefix, ep)
-    finally:
-        # Remove every throwaway canary module from sys.modules
-        to_remove = [
-            key
-            for key in list(sys.modules.keys())
-            if key == canary_prefix or key.startswith(canary_prefix + ".")
-        ]
-        for key in to_remove:
-            sys.modules.pop(key, None)
+                    runtime_py_files.append((rel, full_f))
+
+    if not runtime_py_files and not test_py_files:
+        return
+
+    from core.engram_forge import ForgeStaticAnalyzer
+
+    analyzer = ForgeStaticAnalyzer(governance=governance)
+    declared_caps = {
+        str(c).strip()
+        for c in (manifest.get("required_capabilities") or [])
+        if isinstance(c, str) and c.strip()
+    }
+    if agent_id:
+        net_allowed_by_gov = governance.validate_capabilities(
+            agent_id,
+            ["network"],
+            settings_manager=settings_manager,
+            tier=tier,
+        ).allowed
+        subproc_allowed_by_gov = governance.validate_capabilities(
+            agent_id,
+            ["subprocess"],
+            settings_manager=settings_manager,
+            tier=tier,
+        ).allowed
+        network_permitted = "network" in declared_caps and net_allowed_by_gov
+        subprocess_permitted = "subprocess" in declared_caps and subproc_allowed_by_gov
+    else:
+        network_permitted = "network" in declared_caps
+        subprocess_permitted = "subprocess" in declared_caps
+
+    pillars = manifest.get("pillars") or {}
+    is_pillar7 = bool(isinstance(pillars, Mapping) and pillars.get("cognitive_organs"))
+
+    errors: List[str] = []
+    for rel, full_f in runtime_py_files:
+        f_errs, _ = analyzer._analyze_python_file(
+            full_f,
+            rel,
+            agent_id=agent_id,
+            is_test_file=False,
+            is_pillar7=is_pillar7,
+            network_permitted=network_permitted,
+            subprocess_permitted=subprocess_permitted,
+        )
+        errors.extend(f_errs)
+
+    for rel, full_f in test_py_files:
+        f_errs, _ = analyzer._analyze_python_file(
+            full_f,
+            rel,
+            agent_id=agent_id,
+            is_test_file=True,
+            is_pillar7=False,
+            network_permitted=network_permitted,
+            subprocess_permitted=subprocess_permitted,
+        )
+        errors.extend(f_errs)
+
+    if errors:
+        engram_id = str(manifest.get("engram_id") or "<unknown>")
+        msg = f"Static AST security gate rejected Engram '{engram_id}': {'; '.join(errors)}"
+        if all("Capability ceiling violation" in err for err in errors):
+            raise EngramCapabilityError(msg)
+        raise EngramGovernanceError(msg)
 
 
 def _copy_engram_tree(src_dir: str, dst_dir: str) -> None:
@@ -483,6 +781,12 @@ class EngramManager:
                         if isinstance(v, int) and not isinstance(v, bool) and v >= 0
                     }
                 state["installed"] = dict(raw.get("installed", {}))
+            # Prune legacy merged web_search Engram ID in-memory
+            state["tier1_opt_in"] = [e for e in state["tier1_opt_in"] if e != "web_search"]
+            state["disabled_engrams"] = [e for e in state["disabled_engrams"] if e != "web_search"]
+            state["quarantined"].pop("web_search", None)
+            state["consecutive_faults"].pop("web_search", None)
+            state["installed"].pop("web_search", None)
         except Exception as exc:
             logger.warning(f"EngramManager: Failed reading {state_path}: {exc}")
         return state
@@ -503,6 +807,8 @@ class EngramManager:
                 raw = json.load(fh)
             if isinstance(raw, dict):
                 state["installed"] = dict(raw.get("installed", {}))
+            # Prune legacy merged web_search Engram ID in-memory
+            state["installed"].pop("web_search", None)
         except Exception as exc:
             logger.warning(f"EngramManager: Failed reading {state_path}: {exc}")
         return state
@@ -1264,6 +1570,9 @@ class EngramManager:
         if not verify_res.valid or not verify_res.manifest:
             raise OapValidationError(verify_res.error or "Invalid .oap archive")
 
+        # 1b. Verify optional sidecar VALIDATION_REPORT.json SHA-256 (WS3-04)
+        _verify_oap_sidecar_report(archive_path)
+
         manifest = dict(verify_res.manifest)
         engram_id = manifest["engram_id"]
 
@@ -1319,8 +1628,18 @@ class EngramManager:
                     staging_dir,
                     check_core_version=check_core_version,
                 )
-                # 5. Smoke-validate entrypoint syntax & symbols in isolation (zero sys.modules leak)
+                # 5. Static AST entrypoint & syntax validation (ZERO in-process code execution)
                 _smoke_validate_engram_dir(staging_dir, manifest)
+
+                # 5b. Static AST security & capability gate (WS3-04)
+                _static_security_check_engram_dir(
+                    staging_dir,
+                    manifest,
+                    governance=self.governance,
+                    agent_id=eff_target or "",
+                    tier=resolved_tier,
+                    settings_manager=settings_manager,
+                )
 
                 # 6. Atomic commit with rollback safety under state_barrier
                 live_path = self._atomic_commit_staged_dir(

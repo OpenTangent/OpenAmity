@@ -65,7 +65,7 @@ class QtLoggingHandler(logging.Handler):
 
         from core.logger_config import agent_id_var, get_active_websearch_agent_id
         agent_id = agent_id_var.get()
-        if not agent_id and record.name in ("primp", "tool.WebSearch"):
+        if not agent_id and record.name in ("primp", "tool.Browser", "tool.WebSearch"):
             agent_id = get_active_websearch_agent_id()
         agent_id = agent_id or "global"
 

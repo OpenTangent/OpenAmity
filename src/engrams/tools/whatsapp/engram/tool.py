@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 from typing import List, Dict, Any
 from core.cerebrum import Tool
 from core.cache_manager import CacheManager
-from core.whatsapp_daemon import extract_whatsapp_stanza_id, is_visible_whatsapp_message
+from core.whatsapp_daemon import (
+    WhatsAppDaemon,
+    extract_whatsapp_stanza_id,
+    is_visible_whatsapp_message,
+    validate_outbound_file_path,
+)
 
 
 class WhatsAppSkill(Tool):
@@ -74,6 +79,19 @@ class WhatsAppSkill(Tool):
         if hasattr(self, 'message_revoked_callback') and self.message_revoked_callback:
             self.message_revoked_callback(**kwargs)
 
+    def _bridge_headers(self) -> Dict[str, str]:
+        """Returns HTTP Authorization headers for authenticating with the local WhatsApp bridge."""
+        daemon = getattr(self, "daemon", None)
+        if daemon is not None and hasattr(daemon, "get_headers"):
+            try:
+                hdrs = daemon.get_headers()
+                if isinstance(hdrs, dict):
+                    return hdrs
+            except Exception:
+                pass
+        agent_id = getattr(self.orchestrator, "agent_id", None) if getattr(self, "orchestrator", None) else None
+        return WhatsAppDaemon.get_auth_headers(agent_id)
+
     def get_visible_unread_count(self, chat_ids=None, msg_ids=None, stanza_ids=None, has_untracked: bool = False) -> int:
         """Returns the count of visible unread user messages matching the pending pulse batch (fail-closed to 0)."""
         if getattr(self.daemon, "is_downloading_chrome", False) is True:
@@ -92,6 +110,7 @@ class WhatsAppSkill(Tool):
                     "stanzaIds": clean_stanza_ids,
                     "hasUntracked": bool(has_untracked),
                 },
+                headers=self._bridge_headers(),
                 timeout=10,
             )
             if res.status_code == 200:
@@ -102,7 +121,11 @@ class WhatsAppSkill(Tool):
                 return 0
 
             if res.status_code == 404:
-                unread_res = requests.get(f"{self.base_url}/unread", timeout=10)
+                unread_res = requests.get(
+                    f"{self.base_url}/unread",
+                    headers=self._bridge_headers(),
+                    timeout=10,
+                )
                 if unread_res.status_code != 200:
                     return 0
                 unread_data = unread_res.json()
@@ -285,7 +308,11 @@ class WhatsAppSkill(Tool):
 
     def get_auth_status(self) -> Dict[str, Any]:
         try:
-            res = requests.get(f"{self.base_url}/status", timeout=10)
+            res = requests.get(
+                f"{self.base_url}/status",
+                headers=self._bridge_headers(),
+                timeout=10,
+            )
             if res.status_code == 200:
                 return res.json()
         except requests.exceptions.RequestException:
@@ -297,7 +324,7 @@ class WhatsAppSkill(Tool):
         """
         Formats a raw timestamp (Unix epoch seconds/ms, numeric string, ISO string, datetime, or None)
         into a standardized local datetime string: YYYY-MM-DD HH:MM:SS.
-        Always returns a valid timestamp string.
+        Returns "Unknown" when missing or unparseable instead of fabricating the current time.
         """
         dt = None
         if raw_timestamp is not None:
@@ -336,7 +363,7 @@ class WhatsAppSkill(Tool):
                     dt = raw_timestamp.replace(tzinfo=timezone.utc).astimezone()
 
         if dt is None:
-            dt = datetime.now().astimezone()
+            return "Unknown"
 
         return dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -387,6 +414,45 @@ class WhatsAppSkill(Tool):
             f'[Poll: "{question}" | Type: {type_label} | '
             f'Options: {" ; ".join(opt_summaries)} | Your Vote: {my_vote_summary}]'
         )
+
+    @classmethod
+    def _format_reactions_suffix(cls, reactions: Any) -> str:
+        """Formats aggregated WhatsApp message reactions as a compact inline suffix."""
+        if not isinstance(reactions, list) or not reactions:
+            return ""
+        parts = []
+        for item in reactions:
+            if not isinstance(item, dict):
+                continue
+            emoji = str(item.get("emoji") or item.get("aggregateEmoji") or "").strip()
+            if not emoji:
+                continue
+            raw_senders = item.get("senders") or []
+            senders = [str(s).strip() for s in raw_senders if isinstance(s, str) and s.strip()]
+            raw_count = item.get("count")
+            try:
+                count = int(raw_count) if raw_count is not None else len(senders)
+            except (TypeError, ValueError):
+                count = len(senders)
+            if count <= 0 and not senders:
+                if item.get("hasReactionByMe"):
+                    senders = ["You"]
+                    count = 1
+                else:
+                    continue
+            if senders:
+                extra = count - len(senders)
+                sender_str = ", ".join(senders)
+                if extra > 0:
+                    sender_str = f"{sender_str} +{extra}"
+                parts.append(f"{emoji} ({sender_str})")
+            elif count > 1:
+                parts.append(f"{emoji} x{count}")
+            else:
+                parts.append(emoji)
+        if not parts:
+            return ""
+        return f" [Reactions: {', '.join(parts)}]"
 
     _MEDIA_MESSAGE_TYPES = frozenset({
         "image", "video", "document", "sticker", "ptt", "audio", "ptv",
@@ -476,7 +542,74 @@ class WhatsAppSkill(Tool):
         raw_ts = msg.get('timestamp') if msg.get('timestamp') is not None else msg.get('t')
         timestamp_str = self._format_timestamp(raw_ts)
         msg_id = msg.get('id', '')
-        return f"- [CHANNEL: {channel_type}] [SOURCE_ID: {chat_id}] [{chat_name}] [TIMESTAMP: {timestamp_str}] {sender_display}: {content} (MsgID: {msg_id})\n"
+        reactions_suffix = self._format_reactions_suffix(msg.get('reactions'))
+        return f"- [CHANNEL: {channel_type}] [SOURCE_ID: {chat_id}] [{chat_name}] [TIMESTAMP: {timestamp_str}] {sender_display}: {content}{reactions_suffix} (MsgID: {msg_id})\n"
+
+    @staticmethod
+    def _format_bridge_error(data: Any) -> str:
+        """Formats a bridge JSON error payload, surfacing details when present."""
+        if not isinstance(data, dict):
+            return f"Error: {data}"
+        err = str(data.get("error", "Unknown error"))
+        details = data.get("details")
+        if details:
+            details_str = str(details).strip()
+            if details_str and details_str not in err:
+                return f"Error: {err} ({details_str})"
+        return f"Error: {err}"
+
+    def _resolve_target_from_address_book(self, target: Any) -> Any:
+        """Resolves an unambiguous human name to a phone/WhatsApp ID via the agent's Address Book."""
+        if not isinstance(target, str):
+            return target
+        stripped = target.strip()
+        if not stripped:
+            return target
+        # Do not rewrite explicit JIDs or phone-like inputs
+        if "@" in stripped or re.fullmatch(r"[\d+\-\s()]{7,}", stripped):
+            return target
+
+        try:
+            from core.address_book import AddressBookManager
+            agent_id = getattr(self.orchestrator, "agent_id", None) if getattr(self, "orchestrator", None) else None
+            manager = AddressBookManager(agent_id=agent_id)
+            matches = manager.lookup_by_name(stripped)
+            if not matches:
+                return target
+
+            def extract_whatsapp_target(contact: dict):
+                custom = contact.get("custom_fields") if isinstance(contact.get("custom_fields"), dict) else {}
+                wa_id = custom.get("whatsapp_id")
+                if isinstance(wa_id, str) and wa_id.strip():
+                    return wa_id.strip()
+                phone = str(contact.get("phone_number") or "").strip()
+                if not phone:
+                    return None
+                upper_phone = phone.upper()
+                if upper_phone.startswith("+OA-") or upper_phone.startswith("OA-"):
+                    return None
+                digits = re.sub(r"\D", "", phone)
+                if len(digits) < 7:
+                    return None
+                return phone
+
+            valid = []
+            for c in matches:
+                resolved = extract_whatsapp_target(c)
+                if resolved:
+                    valid.append((c, resolved))
+            if not valid:
+                return target
+
+            lower_target = stripped.lower()
+            exact = [res for c, res in valid if str(c.get("name", "")).strip().lower() == lower_target]
+            if len(exact) == 1:
+                return exact[0]
+            if len(valid) == 1:
+                return valid[0][1]
+        except Exception:
+            pass
+        return target
 
     def execute(self, command: str, *args, **kwargs) -> Any:
         if getattr(self.daemon, "is_downloading_chrome", False) is True:
@@ -494,7 +627,11 @@ class WhatsAppSkill(Tool):
                 return f"Failed to reset connection: {e}"
 
         try:
-            status = requests.get(f"{self.base_url}/status", timeout=10).json()
+            status = requests.get(
+                f"{self.base_url}/status",
+                headers=self._bridge_headers(),
+                timeout=10,
+            ).json()
             if not status.get("ready"):
                 return "WhatsApp client is still initializing or not ready. If it is stuck, use WhatsApp_reset_connection to fix it."
         except requests.exceptions.RequestException:
@@ -504,10 +641,14 @@ class WhatsAppSkill(Tool):
 
         if command == "unread":
             try:
-                res = requests.get(f"{self.base_url}/unread", timeout=15)
+                res = requests.get(
+                    f"{self.base_url}/unread",
+                    headers=self._bridge_headers(),
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
 
                 unread = [m for m in data.get("unread", []) if is_visible_whatsapp_message(m)]
 
@@ -551,10 +692,14 @@ class WhatsAppSkill(Tool):
                 n = min(int(n), 5)
 
             try:
-                res = requests.get(f"{self.base_url}/recent?n={n}", timeout=15)
+                res = requests.get(
+                    f"{self.base_url}/recent?n={n}",
+                    headers=self._bridge_headers(),
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
 
                 messages = data.get("messages", [])
                 if not messages:
@@ -591,25 +736,18 @@ class WhatsAppSkill(Tool):
                 n = min(int(n), 5)
 
             try:
-                try:
-                    # 1. Attempt to resolve via internal Rolodex first
-                    from core.rolodex import Rolodex
-                    r = Rolodex()
-                    entity = r._find_entity(target)
-                    if entity and entity.get('whatsapp_id'):
-                        target = entity['whatsapp_id']
-                    elif entity and entity.get('phone'):
-                        target = entity['phone']
-                except Exception:
-                    pass
+                target = self._resolve_target_from_address_book(target)
 
                 import urllib.parse
                 safe_target = urllib.parse.quote(target)
                 res = requests.get(
-                    f"{self.base_url}/recent?n={n}&target={safe_target}", timeout=15)
+                    f"{self.base_url}/recent?n={n}&target={safe_target}",
+                    headers=self._bridge_headers(),
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
 
                 messages = data.get("messages", [])
                 if not messages:
@@ -647,35 +785,41 @@ class WhatsAppSkill(Tool):
                 return "Usage: send <target> <message> [media_path]"
 
             try:
-                try:
-                    # 1. Attempt to resolve via internal Rolodex first
-                    from core.rolodex import Rolodex
-                    r = Rolodex()
-                    entity = r._find_entity(target)
-                    if entity and entity.get('whatsapp_id'):
-                        target = entity['whatsapp_id']
-                    elif entity and entity.get('phone'):
-                        target = entity['phone']
-                except Exception:
-                    pass
+                target = self._resolve_target_from_address_book(target)
 
                 payload = {"target": target, "text": message}
                 if reply_to:
                     payload["reply_to"] = reply_to
 
                 if media_path:
-                    if not os.path.exists(media_path):
-                        return f"Error: Media file not found at {media_path}"
+                    agent_id = getattr(self.orchestrator, "agent_id", None) if getattr(self, "orchestrator", None) else None
+                    agent_name = None
+                    if getattr(self, "orchestrator", None) and getattr(self.orchestrator, "settings_manager", None):
+                        try:
+                            raw_name = self.orchestrator.settings_manager.get("core.agent.name", "")
+                            if isinstance(raw_name, str) and raw_name.strip():
+                                agent_name = raw_name.strip()
+                        except Exception:
+                            pass
+                    extra_dirs = []
+                    if getattr(self, "data_dir", None):
+                        extra_dirs.append(os.path.join(self.data_dir, "uploads"))
 
-                    file_size = os.path.getsize(media_path)
-                    if file_size > 16 * 1024 * 1024:
-                        return f"Error: File size ({file_size / (1024*1024):.1f}MB) exceeds the 16MB limit."
+                    real_media_path, path_err = validate_outbound_file_path(
+                        media_path,
+                        agent_id=agent_id,
+                        agent_name=agent_name,
+                        extra_allowed_dirs=extra_dirs,
+                        max_bytes=16 * 1024 * 1024,
+                    )
+                    if path_err is not None or not real_media_path:
+                        return path_err or f"Error: Media file not allowed at {media_path}"
 
                     from core.media_type import detect_mime_type
-                    mime_type = detect_mime_type(media_path, fallback_mime="application/octet-stream") or "application/octet-stream"
+                    mime_type = detect_mime_type(real_media_path, fallback_mime="application/octet-stream") or "application/octet-stream"
 
-                    with open(media_path, 'rb') as f:
-                        filename = os.path.basename(media_path)
+                    with open(real_media_path, 'rb') as f:
+                        filename = os.path.basename(real_media_path)
                         files = {'media': (filename, f, mime_type)}
                         data_payload = {"target": target}
                         if message:
@@ -684,14 +828,23 @@ class WhatsAppSkill(Tool):
                             data_payload["reply_to"] = reply_to
 
                         res = requests.post(
-                            f"{self.base_url}/send", data=data_payload, files=files, timeout=60)
+                            f"{self.base_url}/send",
+                            data=data_payload,
+                            files=files,
+                            headers=self._bridge_headers(),
+                            timeout=60,
+                        )
                 else:
                     res = requests.post(
-                        f"{self.base_url}/send", json=payload, timeout=15)
+                        f"{self.base_url}/send",
+                        json=payload,
+                        headers=self._bridge_headers(),
+                        timeout=15,
+                    )
 
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
                 return f"Message sent to {target} successfully."
             except Exception as e:
                 return f"Failed to send message: {e}"
@@ -709,17 +862,7 @@ class WhatsAppSkill(Tool):
                 return "Usage: send_voice <target> <message text to speak>"
 
             try:
-                try:
-                    # 1. Attempt to resolve via internal Rolodex first
-                    from core.rolodex import Rolodex
-                    r = Rolodex()
-                    entity = r._find_entity(target)
-                    if entity and entity.get('whatsapp_id'):
-                        target = entity['whatsapp_id']
-                    elif entity and entity.get('phone'):
-                        target = entity['phone']
-                except Exception:
-                    pass
+                target = self._resolve_target_from_address_book(target)
 
                 import tempfile
                 from core.audio_output import synthesize_speech_to_file
@@ -748,11 +891,16 @@ class WhatsAppSkill(Tool):
                                 data['reply_to'] = reply_to
 
                             res = requests.post(
-                                f"{self.base_url}/send", data=data, files=files, timeout=30)
+                                f"{self.base_url}/send",
+                                data=data,
+                                files=files,
+                                headers=self._bridge_headers(),
+                                timeout=30,
+                            )
                             res_data = res.json()
 
                         if "error" in res_data:
-                            return f"Error: {res_data['error']}"
+                            return self._format_bridge_error(res_data)
                         return f"Voice message sent to {target} successfully."
                     else:
                         return "Failed to convert TTS audio to OGG."
@@ -797,17 +945,7 @@ class WhatsAppSkill(Tool):
                 return "Error: Latitude and longitude must be valid numbers."
 
             try:
-                try:
-                    # Attempt to resolve via internal Rolodex first
-                    from core.rolodex import Rolodex
-                    r = Rolodex()
-                    entity = r._find_entity(target)
-                    if entity and entity.get('whatsapp_id'):
-                        target = entity['whatsapp_id']
-                    elif entity and entity.get('phone'):
-                        target = entity['phone']
-                except Exception:
-                    pass
+                target = self._resolve_target_from_address_book(target)
 
                 payload = {
                     "target": target,
@@ -823,10 +961,15 @@ class WhatsAppSkill(Tool):
                 if reply_to:
                     payload["reply_to"] = reply_to
 
-                res = requests.post(f"{self.base_url}/send_location", json=payload, timeout=15)
+                res = requests.post(
+                    f"{self.base_url}/send_location",
+                    json=payload,
+                    headers=self._bridge_headers(),
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
                 return f"Location pin sent to {target} successfully."
             except Exception as e:
                 return f"Failed to send location pin: {e}"
@@ -856,28 +999,13 @@ class WhatsAppSkill(Tool):
                 return "Usage: send_contact <target> <contact_name> <contact_phone> [organization] [email]"
 
             try:
-                try:
-                    # Attempt to resolve target via internal Rolodex first
-                    from core.rolodex import Rolodex
-                    r = Rolodex()
-                    entity = r._find_entity(target)
-                    if entity and entity.get('whatsapp_id'):
-                        target = entity['whatsapp_id']
-                    elif entity and entity.get('phone'):
-                        target = entity['phone']
-                except Exception:
-                    pass
+                target = self._resolve_target_from_address_book(target)
 
-                # If contact_name is given without contact_phone or vcard or contacts, try Rolodex
+                # If contact_name is given without contact_phone or vcard or contacts, try Address Book
                 if not contact_phone and contact_name and not vcard and not contacts:
-                    try:
-                        from core.rolodex import Rolodex
-                        r = Rolodex()
-                        entity = r._find_entity(contact_name)
-                        if entity:
-                            contact_phone = entity.get('whatsapp_id') or entity.get('phone')
-                    except Exception:
-                        pass
+                    resolved_contact = self._resolve_target_from_address_book(contact_name)
+                    if resolved_contact and resolved_contact != contact_name:
+                        contact_phone = resolved_contact
 
                 if isinstance(contacts, str):
                     try:
@@ -901,10 +1029,15 @@ class WhatsAppSkill(Tool):
                 if reply_to:
                     payload["reply_to"] = reply_to
 
-                res = requests.post(f"{self.base_url}/send_contact", json=payload, timeout=15)
+                res = requests.post(
+                    f"{self.base_url}/send_contact",
+                    json=payload,
+                    headers=self._bridge_headers(),
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
                 label = contact_name or (f"{len(contacts)} contacts" if isinstance(contacts, list) else "Contact card")
                 return f"Contact card for {label} sent to {target} successfully."
             except Exception as e:
@@ -971,11 +1104,12 @@ class WhatsAppSkill(Tool):
                 res = requests.post(
                     f"{self.base_url}/vote_poll",
                     json={"msgId": msg_id, "options": normalized_options},
+                    headers=self._bridge_headers(),
                     timeout=15,
                 )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
 
                 poll_question = data.get("question") or ""
                 selected_opts = data.get("selectedOptions")
@@ -1014,10 +1148,14 @@ class WhatsAppSkill(Tool):
 
             try:
                 res = requests.post(
-                    f"{self.base_url}/react", json={"msgId": msg_id, "reaction": reaction}, timeout=10)
+                    f"{self.base_url}/react",
+                    json={"msgId": msg_id, "reaction": reaction},
+                    headers=self._bridge_headers(),
+                    timeout=10,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
                 return f"Reacted with {reaction} successfully."
             except Exception as e:
                 return f"Failed to react: {e}"
@@ -1028,10 +1166,14 @@ class WhatsAppSkill(Tool):
                 return "Usage: mark_read <chatId>"
             try:
                 res = requests.post(
-                    f"{self.base_url}/mark_read", json={"chatId": chat_id}, timeout=10)
+                    f"{self.base_url}/mark_read",
+                    json={"chatId": chat_id},
+                    headers=self._bridge_headers(),
+                    timeout=10,
+                )
                 data = res.json()
                 if "error" in data:
-                    return f"Error: {data['error']}"
+                    return self._format_bridge_error(data)
                 return f"Chat {chat_id} marked as read."
             except Exception as e:
                 return f"Failed to mark as read: {e}"

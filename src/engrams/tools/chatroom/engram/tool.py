@@ -175,7 +175,10 @@ class ChatroomSkill(Tool):
                     "(See System_read_manual(topic='channels') for chatroom rules.)"
                 )
 
-            lines = [f"Your Accessible Chatrooms ({len(rooms)} rooms, ordered by mentions then unread):"]
+            lines = [
+                f"[AGENT IDENTIFIER: Your unique agent ID is {self.agent_uid}]",
+                f"Your Accessible Chatrooms ({len(rooms)} rooms, ordered by mentions then unread):",
+            ]
             for r in rooms:
                 watch_str = " (Watching: ON)" if r["you_watch"] else " (Watching: OFF)"
                 mode_str = " [SALON]" if r.get("mode") == "dialectical_salon" else ""

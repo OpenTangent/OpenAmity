@@ -587,7 +587,7 @@ def test_step11_dissent_coupling_kv_invariance_governance_and_telemetry(isolated
     sm = _make_settings(agent_id)
     orch = _make_orchestrator_stub(agent_id, sm, worker=None)
 
-    # 1. Verify Tier 0 discovery (49 built-in Engrams, internal_council forkable, capabilities exact)
+    # 1. Verify Tier 0 discovery (48 built-in Engrams, internal_council forkable, capabilities exact)
     em = orch.engram_manager
     t0 = em.discover_tier(EngramTier.SYSTEM)
     assert "internal_council" in t0

@@ -48,6 +48,7 @@ def temp_backup_env(monkeypatch):
 
     backup_dest_dir = os.path.join(temp_dir, "backups")
     os.makedirs(backup_dest_dir, exist_ok=True)
+    monkeypatch.setattr("core.backup_manager.get_default_backup_location", lambda: backup_dest_dir)
 
     yield {
         "root": temp_dir,

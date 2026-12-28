@@ -54,6 +54,11 @@ def _safe_int(val: Any, default: int, min_val: Optional[int] = None, max_val: Op
         return max_val
     return i
 
+WAKE_PROSPECTIVE_MAX_ITEMS = 3
+WAKE_PROSPECTIVE_PREVIEW_CHARS = 160
+WAKE_MEMORY_STATUS_MAX_ITEMS = 8
+WAKE_MEMORY_STATUS_MAX_WORDS = 400
+ACTIVE_SPINE_MAX_CHARS = 550
 SPHERE_LEVEL_MIN = 1
 SPHERE_LEVEL_MAX = 10
 MAX_STM_CONTENT_CHARS = 600
@@ -573,7 +578,7 @@ class MemPalaceManager:
             "sanctuary_max_chars": 4800,
             "mirrors": 4800,
             "short_term_max_chars": 2400,
-            "prospective_max_chars": 2400,
+            "prospective_max_chars": 900,
             "short_term_context_max_chars": 3200
         }
 
@@ -1000,37 +1005,47 @@ class MemPalaceManager:
         base_context += f"\n\n[Wake Context: Current Date & Time is {current_time_str}]"
 
         mirrors_limit = self._get_budget("mirrors", 4800)
-        self_perception = self.get_self_perception(max_chars=mirrors_limit)
+        self_perception = self.get_self_perception(
+            max_chars=mirrors_limit,
+            active_perspectives=active_perspectives,
+            include_outer_spheres=False,
+        )
         if self_perception:
             base_context += f"\n\n{_bound_section(self_perception, mirrors_limit, 'Layer 2 Mirrors')}"
 
         memories = self._load_short_term_memories()
         num_items = len(memories)
         num_words = sum(len(m.get('content', '').split()) for m in memories)
-        num_drawers = 0
-        try:
-            col = self._get_collection(create=False)
-            if col is not None:
-                num_drawers, _ = self.get_logical_drawer_count(col)
-            elif self.stack:
-                num_drawers = self.stack.status().get('total_drawers', 0)
-        except Exception:
+        # Exception-only: surface [Memory Status] only when STM is getting crowded.
+        if num_items > WAKE_MEMORY_STATUS_MAX_ITEMS or num_words > WAKE_MEMORY_STATUS_MAX_WORDS:
+            num_drawers = 0
             try:
-                num_drawers = self.stack.status().get('total_drawers', 0) if self.stack else 0
+                col = self._get_collection(create=False)
+                if col is not None:
+                    num_drawers, _ = self.get_logical_drawer_count(col)
+                elif self.stack:
+                    num_drawers = self.stack.status().get('total_drawers', 0)
             except Exception:
-                num_drawers = 0
-        base_context += f"\n\n[Memory Status: Short-Term ({num_items} items / {num_words} words), Palace ({num_drawers} drawers)]"
+                try:
+                    num_drawers = self.stack.status().get('total_drawers', 0) if self.stack else 0
+                except Exception:
+                    num_drawers = 0
+            base_context += f"\n\n[Memory Status: Short-Term ({num_items} items / {num_words} words), Palace ({num_drawers} drawers)]"
 
         st_limit = self._get_budget("short_term_max_chars", 2400)
         short_term = self.get_short_term_context(max_chars=st_limit)
         if short_term:
             base_context += f"\n\n--- Short-Term Memory (Continuity) ---\n{short_term}\n"
 
+        spine = self.get_active_spine()
+        if spine:
+            base_context += f"\n\n{spine}"
+
         # Morphological Memory (Prospective Attractors)
         if self._morpho_enabled and self.morpho_layer:
             try:
                 self.step_temporal_decay()
-                prospective_limit = self._get_budget("prospective_max_chars", 2400)
+                prospective_limit = self._get_budget("prospective_max_chars", 900)
                 prospective_section = self._get_prospective_memory_context(
                     max_chars=prospective_limit,
                     active_perspectives=active_perspectives,
@@ -1042,6 +1057,165 @@ class MemPalaceManager:
 
         # Enforce global context budget on non-L0 dynamic context if necessary
         return base_context + "\n" + MEMORY_END
+
+    def get_active_spine(self, max_chars: int = ACTIVE_SPINE_MAX_CHARS) -> str:
+        """Compact Turn 0 'Active Spine' (<= `max_chars`): top short-term active goals with
+        momentum tags, open inquiries, missed pulses, and a pulse due within 2h. Fail-soft:
+        returns "" on fresh agents or any read error."""
+        lines: List[str] = []
+        try:
+            from config import paths
+            base_dir = paths.get_base_dir_for(self.agent_id)
+        except Exception:
+            return ""
+
+        pulse_momentum: Dict[str, Any] = {}
+        try:
+            from core.interoception import collect_pulse_momentum_snapshot
+            pulse_momentum = collect_pulse_momentum_snapshot(os.path.join(base_dir, "pulses.db"))
+        except Exception as e:
+            logging.debug(f"Active Spine pulse momentum skipped: {e}")
+
+        next_pulse_by_goal = (
+            pulse_momentum.get("next_pulse_by_goal")
+            if isinstance(pulse_momentum, dict)
+            and isinstance(pulse_momentum.get("next_pulse_by_goal"), dict)
+            else {}
+        )
+
+        try:
+            traj_path = os.path.join(base_dir, "trajectory.json")
+            if os.path.exists(traj_path):
+                with open(traj_path, "r", encoding="utf-8") as f:
+                    traj = json.load(f)
+                asps = (traj.get("aspirations") or {}).get("short_term", []) if isinstance(traj, dict) else []
+                now_local = datetime.datetime.now()
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                picked = 0
+                for asp in asps if isinstance(asps, list) else []:
+                    if picked >= 2:
+                        break
+                    if (
+                        not isinstance(asp, dict)
+                        or str(asp.get("status") or "").strip().lower() != "active"
+                        or not asp.get("description")
+                    ):
+                        continue
+                    try:
+                        sph = max(1, min(10, int(asp.get("sphere_level", 1))))
+                    except (TypeError, ValueError):
+                        sph = 1
+                    gid = str(asp.get("id") or "").strip()
+                    desc = " ".join(str(asp["description"]).split())[:72]
+                    why = " ".join(str(asp.get("why", "") or "").split())[:52]
+
+                    age_part = ""
+                    raw_prog = asp.get("last_progress_at") or asp.get("updated_at")
+                    if raw_prog:
+                        try:
+                            raw_prog_str = str(raw_prog).strip()
+                            if raw_prog_str.endswith("Z"):
+                                raw_prog_str = raw_prog_str[:-1] + "+00:00"
+                            prog_dt = datetime.datetime.fromisoformat(raw_prog_str)
+                            if prog_dt.tzinfo is not None:
+                                age_sec = (
+                                    now_utc - prog_dt.astimezone(datetime.timezone.utc)
+                                ).total_seconds()
+                            else:
+                                age_sec = (now_local - prog_dt).total_seconds()
+                            age_days = max(0, int(age_sec // 86400))
+                            age_part = "today" if age_days <= 0 else f"{age_days}d idle"
+                        except Exception:
+                            age_part = ""
+
+                    pulse_part = "UNPOWERED"
+                    next_iso = next_pulse_by_goal.get(gid) if gid else None
+                    if next_iso:
+                        try:
+                            next_dt = datetime.datetime.fromisoformat(str(next_iso))
+                            if next_dt.tzinfo is not None:
+                                next_dt = next_dt.astimezone().replace(tzinfo=None)
+                            if next_dt.date() == now_local.date():
+                                pulse_part = f"next {next_dt.strftime('%H:%M')}"
+                            else:
+                                pulse_part = f"next {next_dt.strftime('%m-%d %H:%M')}"
+                        except Exception:
+                            pulse_part = "next scheduled"
+
+                    tag_parts = [p for p in (age_part, pulse_part) if p]
+                    momentum_tag = f" [{' | '.join(tag_parts)}]" if tag_parts else ""
+
+                    line = f"- Goal {asp.get('id', '?')} (S{sph}): {desc}{momentum_tag}"
+                    if why:
+                        line += f" — why: {why}"
+                    lines.append(line)
+                    picked += 1
+        except Exception as e:
+            logging.debug(f"Active Spine goals skipped: {e}")
+
+        try:
+            inq_json = os.path.join(base_dir, "inquiries.json")
+            inq_db = os.path.join(base_dir, "inquiries.db")
+            if os.path.exists(inq_json) or os.path.exists(inq_db):
+                from core.inquiry_ledger import InquiryLedgerManager
+                ledger = InquiryLedgerManager(agent_id=getattr(self, "agent_id", None), data_dir=base_dir)
+                inqs = ledger.get_active_anchors(limit=6)
+                if inqs:
+                    titles = "; ".join(
+                        " ".join(str(i.get("question", "")).split())[:40] for i in inqs[:2]
+                    )
+                    lines.append(f"- Open inquiries ({len(inqs)}): {titles}")
+        except Exception as e:
+            logging.debug(f"Active Spine inquiries skipped: {e}")
+
+        try:
+            missed_cnt = int(pulse_momentum.get("missed_goal_pulses", 0) or 0)
+            if missed_cnt > 0:
+                missed_titles = pulse_momentum.get("missed_pulse_titles") or []
+                first_title = (
+                    " ".join(str(missed_titles[0]).split())[:50]
+                    if missed_titles
+                    else "unacknowledged"
+                )
+                lines.append(f"- Missed pulses ({missed_cnt}): {first_title}")
+        except Exception as e:
+            logging.debug(f"Active Spine missed pulses skipped: {e}")
+
+        try:
+            db_path = os.path.join(base_dir, "pulses.db")
+            if os.path.exists(db_path):
+                import sqlite3
+                now = datetime.datetime.now()
+                horizon = now + datetime.timedelta(hours=2)
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    rows = conn.execute(
+                        'SELECT title, scheduled_time FROM pulses WHERE status="pending"'
+                    ).fetchall()
+                finally:
+                    conn.close()
+                due = []
+                for title, sched_str in rows:
+                    try:
+                        sched = datetime.datetime.fromisoformat(sched_str)
+                        if sched.tzinfo is not None:
+                            sched = sched.astimezone().replace(tzinfo=None)
+                    except Exception:
+                        continue
+                    if now <= sched <= horizon:
+                        due.append((sched, str(title or "")))
+                if due:
+                    sched, title = min(due)
+                    lines.append(f"- Next pulse {sched.strftime('%H:%M')}: {' '.join(title.split())[:50]}")
+        except Exception as e:
+            logging.debug(f"Active Spine pulse skipped: {e}")
+
+        if not lines:
+            return ""
+        text = "[Active Spine]\n" + "\n".join(lines)
+        if len(text) > max_chars:
+            text = text[: max_chars - 3].rstrip() + "..."
+        return text
 
     @memory_state_operation
     def wake_up_dynamic(self, wing: str = None, active_perspectives: Optional[List[str]] = None) -> str:
@@ -1060,7 +1234,12 @@ class MemPalaceManager:
         self,
         max_chars: Optional[int] = None,
         active_perspectives: Optional[List[str]] = None,
+        compact: bool = True,
     ) -> str:
+        """Prospective attractor block. `compact=True` (Turn 0 default) caps to
+        `WAKE_PROSPECTIVE_MAX_ITEMS` one-line attractors (`WAKE_PROSPECTIVE_PREVIEW_CHARS` each);
+        `compact=False` restores the full set (300-char previews, 2400-char budget) for
+        sleep/contemplation callers."""
         if not self._morpho_enabled or not self.morpho_layer:
             return ""
 
@@ -1509,7 +1688,12 @@ class MemPalaceManager:
                 return ""
 
             header = f"--- Morphological Memory (Prospective Attractors [Rev: {current_rev}]) ---"
-            max_total_chars = max_chars if max_chars is not None else self._get_budget("prospective_max_chars", 2400)
+            if max_chars is not None:
+                max_total_chars = max_chars
+            elif compact:
+                max_total_chars = self._get_budget("prospective_max_chars", 900)
+            else:
+                max_total_chars = 2400
             if max_total_chars <= 0:
                 return ""
             if len(header) >= max_total_chars:
@@ -1518,11 +1702,14 @@ class MemPalaceManager:
             lines = [header]
             total_chars = len(header)
 
+            emitted_items = 0
             for did, potential in results:
                 if float(potential) < min_potential:
                     continue
                 if not col:
                     continue
+                if compact and emitted_items >= WAKE_PROSPECTIVE_MAX_ITEMS:
+                    break
                 doc_text = ""
                 try:
                     res = col.get(ids=[did], include=["documents"])
@@ -1542,14 +1729,16 @@ class MemPalaceManager:
                 if not doc_text:
                     continue
 
-                if len(doc_text) > 300:
-                    doc_text = doc_text[:297] + "..."
+                preview_cap = WAKE_PROSPECTIVE_PREVIEW_CHARS if compact else 300
+                if len(doc_text) > preview_cap:
+                    doc_text = doc_text[:preview_cap - 3] + "..."
 
                 entry = f"[Drawer #{did}] {doc_text}"
                 needed = len(entry) + 1  # 1 for newline
                 if total_chars + needed <= max_total_chars:
                     lines.append(entry)
                     total_chars += needed
+                    emitted_items += 1
                 else:
                     # Truncate entry if space allows
                     avail = max_total_chars - (total_chars + 1)
@@ -1599,7 +1788,7 @@ class MemPalaceManager:
         with self._cache_lock:
             self._increment_corpus_revision()
             rev = self.get_corpus_revision()
-            budget = max_chars if max_chars is not None else self._get_budget("prospective_max_chars", 2400)
+            budget = max_chars if max_chars is not None else self._get_budget("prospective_max_chars", 900)
             if budget <= 0:
                 return ""
 
@@ -2764,6 +2953,30 @@ class MemPalaceManager:
             "drawer_ids": drawer_ids,
         }
 
+    @staticmethod
+    def _mirror_name_key(name: Any) -> str:
+        """Case/whitespace/punctuation-insensitive alias key for mirror de-duplication."""
+        return re.sub(r"[^\w]+", " ", str(name or "").casefold()).strip()
+
+    def _scope_mirrors_for_wake(
+        self, mirrors: Dict[str, Any], active_perspectives: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Read-only filter: S1 + S2 + explicitly active perspectives (nothing is deleted)."""
+        active_keys = {
+            self._mirror_name_key(ap) for ap in (active_perspectives or []) if isinstance(ap, str)
+        }
+        active_keys.discard("")
+        scoped: Dict[str, Any] = {}
+        for name, data in mirrors.items():
+            try:
+                sphere = int(self._normalize_mirror_entry(name, data).get("sphere_level", 2))
+            except Exception:
+                sphere = 2
+            key = self._mirror_name_key(name)
+            if sphere <= 2 or key in active_keys:
+                scoped[name] = data
+        return scoped
+
     def _format_mirrors(
         self,
         mirrors: Dict[str, Any],
@@ -2807,6 +3020,15 @@ class MemPalaceManager:
             (name, self._normalize_mirror_entry(name, data))
             for name, data in mirrors.items()
         ]
+        # Render-time alias de-dup (case/whitespace variants): keep the most recently updated
+        # entry per normalized key. Storage is never mutated.
+        _best: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for _name, _entry in all_items:
+            _k = self._mirror_name_key(_name) or str(_name)
+            _cur = _best.get(_k)
+            if _cur is None or (_extract_ts(_entry), _name == "Self") > (_extract_ts(_cur[1]), _cur[0] == "Self"):
+                _best[_k] = (_name, _entry)
+        all_items = [v for v in _best.values()]
         # Multi-pass stable sort:
         # 3. Perspective name ASC
         all_items.sort(key=lambda item: item[0])
@@ -3050,11 +3272,21 @@ class MemPalaceManager:
         limit: int = 24,
         max_chars: Optional[int] = None,
         active_outer_hints: Optional[Dict[str, Any]] = None,
+        active_perspectives: Optional[List[str]] = None,
+        include_outer_spheres: bool = False,
     ) -> str:
-        """Retrieves core self-perception entries to inject during wake up or bearings."""
+        """Retrieves core self-perception entries to inject during wake up.
+
+        Scoped by default to S1 (Self) + S2 (Immediate) + any `active_perspectives`; outer spheres
+        stay stored and recallable on demand. Pass `include_outer_spheres=True` for full inspection
+        / consolidation."""
         mirrors = self._load_mirrors()
         if not mirrors:
             return ""
+        if not include_outer_spheres:
+            mirrors = self._scope_mirrors_for_wake(mirrors, active_perspectives)
+            if not mirrors:
+                return ""
         return self._format_mirrors(
             mirrors,
             max_chars=max_chars,
@@ -3892,6 +4124,8 @@ class MemPalaceManager:
         text = content.strip()
         if not text:
             raise ValueError("Identity content cannot be empty")
+        if "\n" in text or "\r" in text:
+            raise ValueError("Identity delta content must be single-line (newlines are forbidden).")
         if delta_type == "add":
             if text not in values:
                 values.append(text)
@@ -4483,8 +4717,8 @@ class MemPalaceManager:
         `(hint_text, trace_dict)`. Silence-by-default: skips `touch_drawers()` completely.
         """
         morpho_cfg = getattr(self, "_morpho_settings", None) or {}
-        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.45), 0.45, 0.0, 1.0)
-        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.35), 0.35, 0.0, 1.0)
+        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.62), 0.62, 0.0, 1.0)
+        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.52), 0.52, 0.0, 1.0)
         morpho_min_pot = _safe_float(morpho_cfg.get("priming_morpho_min_potential", 0.32), 0.32, 0.0, 1.0)
         default_trace = {
             "fired": False,
@@ -4658,8 +4892,8 @@ class MemPalaceManager:
         """Returns read-only copies of the last in-memory priming & prospective traces (zero touch_drawers)."""
         import copy as _copy
         morpho_cfg = getattr(self, "_morpho_settings", None) or {}
-        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.45), 0.45, 0.0, 1.0)
-        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.35), 0.35, 0.0, 1.0)
+        sim_strong = _safe_float(morpho_cfg.get("priming_sim_strong", 0.62), 0.62, 0.0, 1.0)
+        sim_corr = _safe_float(morpho_cfg.get("priming_sim_corroborated", 0.52), 0.52, 0.0, 1.0)
         morpho_min_pot = _safe_float(morpho_cfg.get("priming_morpho_min_potential", 0.32), 0.32, 0.0, 1.0)
         priming = getattr(self, "_last_priming_trace", None)
         if not isinstance(priming, dict):

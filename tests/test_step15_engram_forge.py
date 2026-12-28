@@ -359,11 +359,14 @@ def test_end_to_end_autonomous_lifecycle_memory_lens_and_tool(isolated_env):
 def test_loopback_guard_blocks_external_network_in_forge_test_runner(isolated_env):
     agent_id = "forge_loopback_agent"
     sm = _make_settings(agent_id, uid="+OA-1502-0001")
+    sm.set("core.tools.browser", True)
+    sm.set("core.engrams.capabilities.network", True)
+    sm.save()
     em = EngramManager(auto_reap=False)
     forge = EngramForge(agent_id, engram_manager=em, settings_manager=sm)
 
     eid = "net_test_probe"
-    forge.scaffold(eid, "tool", capabilities=["memory_read"])
+    forge.scaffold(eid, "tool", capabilities=["memory_read", "network"])
     # Test file attempts an external socket connection -> isolated pytest loopback guard MUST block it
     bad_test = textwrap.dedent(
         """\

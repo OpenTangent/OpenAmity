@@ -641,3 +641,81 @@ def test_email_monitor_skips_malformed_header_and_case_insensitive_flags(tmp_pat
     finally:
         monitor.stop()
         SettingsManager.remove_instance(agent_id="mon-malformed")
+
+
+def test_email_monitor_sync_state_ignores_unchanged_config_without_spurious_wakeup():
+    from types import SimpleNamespace
+    from core.email_monitor import EmailMonitor
+
+    cfg_state = {
+        "core.tools.email": True,
+        "core.auto-pulse.email": {
+            "pulse-all-emails": True,
+            "whitelist": [],
+            "check-interval-seconds": 600,
+        },
+    }
+    sm = SimpleNamespace(get=lambda k, default=None: cfg_state.get(k, default))
+    orch = SimpleNamespace(is_paused=False, settings_manager=sm, agent_id="test-agent")
+    email_tool = SimpleNamespace(
+        _get_settings=lambda: {
+            "imap_host": "thula.aserv.co.za",
+            "imap_port": 993,
+            "email_address": "amity@openamity.com",
+            "auth_type": "password",
+            "password": "secret",
+        }
+    )
+
+    monitor = EmailMonitor(email_tool=email_tool, orchestrator=orch)
+    # Simulate an already-running monitor thread with a recorded snapshot and error backoff
+    fake_thread = SimpleNamespace(is_alive=lambda: True)
+    monitor._thread = fake_thread
+    monitor._stop_event.clear()
+    monitor._wakeup_event.clear()
+    monitor._config_snapshot = monitor._get_config_snapshot()
+    monitor._consecutive_errors = 2
+
+    # Unrelated sync_state() (e.g., cognitive tier switch) must NOT wake or reset backoff
+    assert monitor.sync_state() is True
+    assert not monitor._wakeup_event.is_set()
+    assert monitor._consecutive_errors == 2
+
+    # Genuine email config change (interval changed) MUST wake and reset backoff
+    cfg_state["core.auto-pulse.email"]["check-interval-seconds"] = 300
+    assert monitor.sync_state() is True
+    assert monitor._wakeup_event.is_set()
+    assert monitor._consecutive_errors == 0
+
+
+def test_get_imap_connection_quiet_timeout_uses_30s_and_avoids_error_spam(caplog):
+    import logging
+    from unittest.mock import patch
+    from engrams.tools.email.engram.tool import EmailTool
+
+    tool = EmailTool.__new__(EmailTool)
+    tool._get_settings = lambda: {
+        "imap_host": "thula.aserv.co.za",
+        "imap_port": 993,
+        "imap_security": "SSL/TLS",
+        "email_address": "amity@openamity.com",
+        "auth_type": "password",
+        "username": "amity@openamity.com",
+        "password": "secret",
+    }
+
+    seen_timeouts = []
+
+    def fake_imap_ssl(host, port, ssl_context=None, timeout=None):
+        seen_timeouts.append(timeout)
+        raise TimeoutError("_ssl.c:1063: The handshake operation timed out")
+
+    with caplog.at_level(logging.WARNING, logger="tool.Email"), \
+         patch("imaplib.IMAP4_SSL", side_effect=fake_imap_ssl), \
+         patch("time.sleep", return_value=None):
+        ok, err = tool._get_imap_connection(quiet=True)
+
+    assert ok is False
+    assert "handshake operation timed out" in err
+    assert seen_timeouts == [30, 30]
+    assert len(caplog.records) == 0

@@ -14,13 +14,13 @@ from gui.tool_pips import ToolPip, ToolPipManager
 
 
 def test_all_tools_have_icons_and_colors():
-    """Verify all 16 tools declare icons, valid hex colors, and async_commands."""
+    """Verify all 15 tools declare icons, valid hex colors, and async_commands."""
     Tool.discover_tool_classes()
     expected_tools = [
         "Browser", "Chatroom", "Contacts", "Email",
         "Mastodon", "Media", "MemPalace", "Moltbook", "PulseTool",
         "Speaker", "Subagent", "System", "Terminal", "Trajectory",
-        "WebSearch", "WhatsApp"
+        "WhatsApp"
     ]
 
     for tool_name in expected_tools:
@@ -457,3 +457,121 @@ def test_tool_pip_fading_blocks_tooltip_and_preserves_other_pip_tooltip(qapp):
     qapp.processEvents()
 
 
+def test_tool_pip_manager_hide_sync_preserves_async(qapp):
+    """Verify hide_sync_pips suppresses sync pips & idle timers while preserving async background pips."""
+    browser = QTextBrowser()
+    browser.resize(400, 300)
+
+    mgr = ToolPipManager(browser, hide_sync_pips=True)
+    assert mgr.hide_sync_pips is True
+
+    # Sync pip is suppressed and does not start the timer
+    mgr.add_pip("s1", "Terminal", "💻", "#F39C12", "Terminal_run: ls", is_async=False)
+    assert len(mgr.sync_pips) == 0
+    assert not mgr.animation_timer.isActive()
+
+    # Async pip is excluded from hide_sync_pips and remains visible + animated
+    mgr.add_pip("a1", "Subagent", "🤖", "#E040FB", "Subagent_spawn: work", is_async=True)
+    assert len(mgr.async_pips) == 1
+    assert mgr.async_pips[0].call_id == "a1"
+    assert mgr.animation_timer.isActive()
+
+    # Re-enabling sync pips allows sync pips alongside async pips
+    mgr.set_hide_sync_pips(False)
+    assert mgr.hide_sync_pips is False
+    mgr.add_pip("s2", "Terminal", "💻", "#F39C12", "Terminal_run: pwd", is_async=False)
+    assert len(mgr.sync_pips) == 1
+    assert len(mgr.async_pips) == 1
+
+    # Re-hiding sync pips clears only sync pips and preserves the running async pip
+    mgr.set_hide_sync_pips(True)
+    assert len(mgr.sync_pips) == 0
+    assert len(mgr.async_pips) == 1
+    assert mgr.async_pips[0].call_id == "a1"
+    assert mgr.animation_timer.isActive()
+
+    # Completing async pip transitions it to fading cleanly
+    mgr.complete_async_pip("a1")
+    assert len(mgr.async_pips) == 0
+    assert len(mgr.fading_pips) == 1
+    mgr.clear()
+    assert not mgr.animation_timer.isActive()
+
+
+def test_agent_view_hide_tool_pips_config_setting(qapp, tmp_path, monkeypatch):
+    """Verify AgentView hides sync pips by default via config.json ui.hide-tool-pips while keeping async pips visible."""
+    import json
+    from unittest.mock import patch
+    from core.config_manager import ConfigManager
+    from core.events import Signal
+    from gui.agent_view import AgentView
+
+    cfg_file = tmp_path / "config.json"
+
+    def _make_mock_orch():
+        orch = MagicMock()
+        orch.agent_id = "test_pip_cfg_agent"
+        orch.is_paused = False
+        orch.is_busy = False
+        orch.settings_manager = MagicMock()
+        orch.settings_manager.get.side_effect = lambda k, d=None: d
+        orch.chat_history_manager = None
+        orch.on_message_appended = Signal()
+        orch.on_busy_state_changed = Signal()
+        orch.on_amplitude_emitted = Signal()
+        orch.on_paused_state_changed = Signal()
+        orch.on_pause_pending = Signal()
+        orch.on_tool_started = Signal()
+        orch.on_tool_finished = Signal()
+        orch.on_listening_state_changed = Signal()
+        return orch
+
+    # 1. Default config.json -> ui.hide-tool-pips is True -> sync pips hidden, async pips visible
+    orch1 = _make_mock_orch()
+    with patch("gui.agent_view.ConfigManager", side_effect=lambda: ConfigManager(config_file=str(cfg_file))):
+        view1 = AgentView(orch1)
+    try:
+        assert view1.pip_manager.hide_sync_pips is True
+        orch1.on_tool_started.emit("c1", "Terminal", "💻", "#F39C12", "Terminal_run: ls", False)
+        orch1.on_tool_started.emit("a1", "Terminal", "💻", "#F39C12", "Terminal_run_async: sleep 5", True)
+        qapp.processEvents()
+        assert len(view1.pip_manager.sync_pips) == 0
+        assert len(view1.pip_manager.async_pips) == 1
+        assert view1.pip_manager.async_pips[0].call_id == "a1"
+
+        # 2. Live config.json edit setting ui.hide-tool-pips to false re-enables sync pips on next tool call
+        data = json.loads(cfg_file.read_text())
+        assert data["ui"]["hide-tool-pips"] is True
+        data["ui"]["hide-tool-pips"] = False
+        cfg_file.write_text(json.dumps(data, indent=2))
+        view1._cached_tool_pips_stat = None
+
+        orch1.on_tool_started.emit("c2", "Terminal", "💻", "#F39C12", "Terminal_run: pwd", False)
+        qapp.processEvents()
+        assert view1.pip_manager.hide_sync_pips is False
+        assert len(view1.pip_manager.sync_pips) == 1
+        assert view1.pip_manager.sync_pips[0].call_id == "c2"
+        assert len(view1.pip_manager.async_pips) == 1
+
+        # 3. Switching back to true clears active sync pips while preserving active async pips
+        data["ui"]["hide-tool-pips"] = True
+        cfg_file.write_text(json.dumps(data, indent=2))
+        view1._cached_tool_pips_stat = None
+
+        orch1.on_tool_started.emit("c3", "Terminal", "💻", "#F39C12", "Terminal_run: date", False)
+        qapp.processEvents()
+        assert view1.pip_manager.hide_sync_pips is True
+        assert len(view1.pip_manager.sync_pips) == 0
+        assert len(view1.pip_manager.async_pips) == 1
+        assert view1.pip_manager.async_pips[0].call_id == "a1"
+
+        # 4. Async pip completes and fades out cleanly
+        orch1.on_tool_finished.emit("a1")
+        qapp.processEvents()
+        assert len(view1.pip_manager.async_pips) == 0
+        assert len(view1.pip_manager.fading_pips) == 1
+    finally:
+        view1.cleanup()
+        view1.close()
+        view1.deleteLater()
+        qapp.processEvents()

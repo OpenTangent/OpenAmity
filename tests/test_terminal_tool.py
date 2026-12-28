@@ -309,8 +309,8 @@ def test_backup_and_restore_with_flagged_files_and_directories(test_env):
     assert not os.path.exists(proj_dir)
     assert not os.path.exists(single_file)
 
-    # Restore backup
-    success, msg, details = restore_agent_backup(backup_path, agent_manager=am)
+    # Restore backup (explicit opt-in for external targets after WS2-02 safe-by-default)
+    success, msg, details = restore_agent_backup(backup_path, agent_manager=am, restore_external_targets=True)
     assert success is True
     assert details["external_targets_restored"] == 2
 

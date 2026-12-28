@@ -126,7 +126,6 @@ def test_tier0_workers_and_tools_engram_discovery_and_shim_parity(isolated_xdg):
         "whatsapp",
         "email",
         "media",
-        "web_search",
         "browser",
         "mastodon",
         "moltbook",
@@ -160,8 +159,10 @@ def test_tier0_workers_and_tools_engram_discovery_and_shim_parity(isolated_xdg):
     # Tool shims resolve to the exact same class as EngramManager
     from tools.system_tool import SystemTool
     from tools.mempalace_tool import MemPalaceTool
+    from tools.web_search_tool import WebSearchSkill
     assert em.load_entrypoint("agent_a", "system", "engram.tool:SystemTool") is SystemTool
     assert em.load_entrypoint("agent_a", "mempalace", "engram.tool:MemPalaceTool") is MemPalaceTool
+    assert em.load_entrypoint("agent_a", "browser", "engram.tool:BrowserSkill") is WebSearchSkill
 
 
 # ---------------------------------------------------------------------------
@@ -285,11 +286,11 @@ def test_all_five_workers_substrate_snapshot_and_effort_override_lifecycle(isola
     gpt_worker = ChatGptWorker(agent_id="agent_a")
     gpt_worker.start_session("sys", tools=[])
     assert gpt_worker.get_substrate_info().provider_id == "chatgpt"
-    gpt_worker.set_turn_effort_override("max")  # Maps to OpenAI 'high'
+    gpt_worker.set_turn_effort_override("max")  # Maps to OpenAI 'xhigh' on GPT-5.6+/6.x
     gpt_worker._process_thought(prompt="Turn 1")
     assert gpt_worker.get_turn_effort_override() is None
     gpt_worker._process_thought(prompt="Turn 2")
-    assert captured_gpt_efforts == ["high", "low"]
+    assert captured_gpt_efforts == ["xhigh", "low"]
 
     # --- 4. DeepSeekWorker ---
     captured_ds_thinking = []
@@ -325,7 +326,10 @@ def test_all_five_workers_substrate_snapshot_and_effort_override_lifecycle(isola
     def _fake_gem_stream(**kwargs):
         cfg = kwargs.get("config")
         if cfg is not None and getattr(cfg, "thinking_config", None) is not None:
-            captured_gem_budgets.append(cfg.thinking_config.thinking_budget)
+            tc = cfg.thinking_config
+            captured_gem_budgets.append(
+                tc.thinking_level.name if getattr(tc, "thinking_level", None) is not None else tc.thinking_budget
+            )
         else:
             captured_gem_budgets.append("default")
         chunk = MagicMock()
@@ -337,7 +341,7 @@ def test_all_five_workers_substrate_snapshot_and_effort_override_lifecycle(isola
     fake_gem_chat.send_message_stream.side_effect = _fake_gem_stream
     fake_gem_client = MagicMock()
     fake_gem_client.chats.create.return_value = fake_gem_chat
-    monkeypatch.setattr(gem_mod.genai, "Client", lambda api_key=None: fake_gem_client)
+    monkeypatch.setattr(gem_mod.genai, "Client", lambda api_key=None, **kw: fake_gem_client)
     monkeypatch.setenv("GEMINI_API_KEY", "sk-gem-test")
     gem_worker = GeminiWorker(agent_id="agent_a")
     gem_worker.start_session("sys", tools=[])
@@ -348,7 +352,7 @@ def test_all_five_workers_substrate_snapshot_and_effort_override_lifecycle(isola
     gem_worker._process_thought("Turn 1", None, False)
     assert gem_worker.get_turn_effort_override() is None
     gem_worker._process_thought("Turn 2", None, False)
-    assert captured_gem_budgets == [16384, "default"]
+    assert captured_gem_budgets == ["HIGH", "default"]
 
 
 # ---------------------------------------------------------------------------

@@ -1237,8 +1237,9 @@ def test_hook_server_validation_matrix_process_pulse_and_commons_guards(isolated
     )
 
     assert _call_handler(uid, agent_mgr=None)[0][0] == 500
-    assert _call_handler("BAD-UID", agent_mgr=mgr_ok)[0][:2] == (400, "INVALID_UID")
-    assert _call_handler(generate_agent_uid(), agent_mgr=mgr_ok)[0][:2] == (404, "AGENT_NOT_FOUND")
+    assert _call_handler("BAD-UID", agent_mgr=mgr_ok)[0][:2] == (401, "MISSING_API_KEY")
+    assert _call_handler("BAD-UID", headers={"X-API-Key": valid_key}, agent_mgr=mgr_ok)[0][:2] == (400, "INVALID_UID")
+    assert _call_handler(generate_agent_uid(), headers={"X-API-Key": valid_key}, agent_mgr=mgr_ok)[0][:2] == (401, "INVALID_API_KEY")
     assert _call_handler(uid, agent_mgr=mgr_ok)[0][:2] == (401, "MISSING_API_KEY")
     assert _call_handler(uid, headers={"X-API-Key": "oa_bad"}, agent_mgr=mgr_ok)[0][:2] == (401, "INVALID_API_KEY")
     assert _call_handler(uid, headers={"Authorization": f"Bearer {wrong_scope_key}"}, agent_mgr=mgr_ok)[0][:2] == (403, "FORBIDDEN_SCOPE")

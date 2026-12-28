@@ -3,6 +3,7 @@ from core.base_cognitive_worker import (
     SubstrateSnapshot,
     TurnUsage,
     compute_effective_billed_tokens,
+    get_cache_billing_multipliers,
 )
 from core.media_type import detect_mime_type
 from core.prompt_context import (
@@ -12,13 +13,13 @@ from core.prompt_context import (
     split_system_prompt_for_caching,
 )
 import os
+import re
 import base64
 import mimetypes
 import time
 import threading
 import logging
 import json
-from dotenv import load_dotenv
 from core.events import Signal
 from core.settings_manager import SettingsManager
 
@@ -28,13 +29,13 @@ except ImportError:
     anthropic = None
 
 # Load environment variables
-load_dotenv()
 
 
 def _convert_schema_types(schema):
     if isinstance(schema, dict):
         new_schema = {}
-        for k, v in schema.items():
+        for k in sorted(schema.keys(), key=str):
+            v = schema[k]
             if k == "type" and isinstance(v, str):
                 new_schema[k] = v.lower()
             elif isinstance(v, (dict, list)):
@@ -45,6 +46,82 @@ def _convert_schema_types(schema):
     elif isinstance(schema, list):
         return [_convert_schema_types(item) for item in schema]
     return schema
+
+
+_CLAUDE_MODERN_MODEL_RE = re.compile(
+    r"(?:claude[-_])?(opus|sonnet|haiku|fable|mythos)[-_](\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?"
+)
+_CLAUDE_LEGACY_MODEL_RE = re.compile(
+    r"(?:claude[-_])?(\d{1,2})(?:[-.](\d{1,2}))?[-_](opus|sonnet|haiku|fable|mythos)"
+)
+
+
+def _parse_claude_model_family_version(model_name: str) -> tuple[str, tuple[int, int]]:
+    """Extracts (family, (major, minor)) from a Claude model identifier."""
+    m = str(model_name or "").strip().lower()
+    if m.startswith("anthropic/"):
+        m = m[len("anthropic/"):]
+    match = _CLAUDE_LEGACY_MODEL_RE.search(m)
+    if match:
+        major = int(match.group(1))
+        minor = int(match.group(2)) if match.group(2) is not None else 0
+        family = match.group(3)
+        return family, (major, minor)
+    match = _CLAUDE_MODERN_MODEL_RE.search(m)
+    if match:
+        family = match.group(1)
+        major = int(match.group(2))
+        minor = int(match.group(3)) if match.group(3) is not None else 0
+        return family, (major, minor)
+    return "", (0, 0)
+
+
+def _supports_adaptive_thinking(model_name: str) -> bool:
+    """Returns True for Claude 4.6+/4.7+/5.x adaptive-thinking models."""
+    family, ver = _parse_claude_model_family_version(model_name)
+    if family in ("fable", "mythos"):
+        return ver >= (5, 0)
+    if family in ("opus", "sonnet"):
+        return ver >= (4, 6)
+    if family == "haiku":
+        return ver >= (5, 5)
+    return False
+
+
+def _lowest_thinking_mode(model_name: str) -> str:
+    """Returns the lowest safe thinking mode ('between_tools', 'adaptive_low', or 'disabled')."""
+    family, ver = _parse_claude_model_family_version(model_name)
+    if family == "sonnet" and ver >= (5, 5):
+        return "between_tools"
+    if family == "opus" and ver >= (5, 5):
+        return "adaptive_low"
+    if family in ("fable", "mythos") and ver >= (5, 0):
+        return "adaptive_low"
+    return "disabled"
+
+
+def _build_claude_thinking_kwargs(
+    model_name: str, effort: str, *, include_display: bool = True
+) -> dict:
+    """Builds model-aware `thinking` and `output_config` kwargs without triggering HTTP 400."""
+    eff = str(effort or "").strip().lower()
+    if eff in ("low", "medium", "high", "max"):
+        if _supports_adaptive_thinking(model_name):
+            thinking_cfg = {"type": "adaptive"}
+            if include_display:
+                thinking_cfg["display"] = "summarized"
+            return {"thinking": thinking_cfg, "output_config": {"effort": eff}}
+        return {"output_config": {"effort": eff}}
+
+    lowest = _lowest_thinking_mode(model_name)
+    if lowest == "between_tools":
+        return {"thinking": {"type": "between_tools"}}
+    if lowest == "adaptive_low":
+        thinking_cfg = {"type": "adaptive"}
+        if include_display:
+            thinking_cfg["display"] = "summarized"
+        return {"thinking": thinking_cfg, "output_config": {"effort": "low"}}
+    return {"thinking": {"type": "disabled"}}
 
 
 def _convert_to_anthropic_tool(genai_tool):
@@ -235,7 +312,7 @@ class ClaudeWorker(BaseCognitiveWorker):
                     "Missing Claude API Key. Please check settings.")
         else:
             try:
-                self.client = anthropic.Anthropic(api_key=self.api_key)
+                self.client = anthropic.Anthropic(api_key=self.api_key, base_url="https://api.anthropic.com", timeout=180.0)
                 self.available = True
             except Exception as e:
                 self.last_error = f"Error initializing Claude Client: {e}"
@@ -276,29 +353,23 @@ class ClaudeWorker(BaseCognitiveWorker):
         self.tools = tools
         self.anthropic_tools = []
         if self.tools:
-            for t in self.tools:
-                self.anthropic_tools.append(_convert_to_anthropic_tool(t))
+            converted_tools = [_convert_to_anthropic_tool(t) for t in self.tools]
+            self.anthropic_tools = sorted(converted_tools, key=lambda t: str(t.get("name", "")))
 
         with self._history_lock:
             if clear_history:
                 self.history = []
                 self.consumed_tool_use_ids = set()
+                self._reset_media_culling_state()
 
         # Determine model
-        is_low_token = self.settings.get("core.low-token-mode", False)
-        primary_model = self.settings.get("core.claude.model", "")
-        if not primary_model:
-            legacy = self.settings.get("core.claude.claude-models", ["claude-fable-5-1"])
-            primary_model = legacy[0] if isinstance(legacy, list) and legacy else "claude-fable-5-1"
-
-        light_model = self.settings.get("core.claude.light-model", "")
-        if not light_model:
-            legacy_l = self.settings.get("core.claude.light-models", ["claude-haiku-4-5"])
-            light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "claude-haiku-4-5"
-
-        self.primary_model = primary_model
-        self.light_model = light_model
-        self.current_model = light_model if is_low_token else primary_model
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "claude")
+        is_low_token = tier_cfg["is_low_token"]
+        self.active_tier = tier_cfg["tier"]
+        self.primary_model = tier_cfg["model"]
+        self.light_model = tier_cfg["light_model"]
+        self.current_model = tier_cfg["model"]
         self._light_fallback_active = bool(is_low_token)
         self._fallback_reason = "low-token-mode" if is_low_token else ""
 
@@ -330,12 +401,10 @@ class ClaudeWorker(BaseCognitiveWorker):
                                 texts.append(f"[Tool Result: {json.dumps(item.get('content', ''), default=str)}]")
                         else:
                             b_type = getattr(item, "type", None)
-                            if b_type == "text":
+                            if b_type in ("thinking", "redacted_thinking"):
+                                continue
+                            elif b_type == "text":
                                 texts.append(getattr(item, "text", ""))
-                            elif b_type == "thinking":
-                                th = getattr(item, "thinking", "")
-                                if th:
-                                    texts.append(th)
                             elif b_type in ("image", "document"):
                                 texts.append("[Media attachment from earlier in session]")
                             elif b_type == "tool_use":
@@ -384,6 +453,7 @@ class ClaudeWorker(BaseCognitiveWorker):
                     content = msg.get("content", "")
                     if content:
                         self.history.append({"role": role, "content": content})
+        self._reset_media_culling_state()
 
     def stop_session(self):
         self.running = False
@@ -391,6 +461,7 @@ class ClaudeWorker(BaseCognitiveWorker):
         with self._history_lock:
             self.history = []
             self.consumed_tool_use_ids = set()
+        self._reset_media_culling_state()
         logging.info("Claude SDK session stopped.")
 
     def abort(self):
@@ -400,12 +471,12 @@ class ClaudeWorker(BaseCognitiveWorker):
 
     def get_substrate_info(self) -> SubstrateSnapshot:
         is_low_token = bool(self.settings.get("core.low-token-mode", False)) if self.settings else False
-        effort = ""
-        if self.settings:
-            effort = self.settings.get("core.claude.thinking-level", "") or self.settings.get("core.claude.thinking-effort", "low")
-        effective_level = self._get_effective_thinking_level(str(effort or "low").lower())
-        primary = getattr(self, "primary_model", None) or (self.settings.get("core.claude.model", "claude-fable-5-1") if self.settings else "claude-fable-5-1")
-        light = getattr(self, "light_model", None) or (self.settings.get("core.claude.light-model", "claude-haiku-4-5") if self.settings else "claude-haiku-4-5")
+        from core.cognitive_tiers import resolve_provider_tier_config
+        tier_cfg = resolve_provider_tier_config(self.settings, "claude")
+        effort = tier_cfg["thinking_level"]
+        effective_level = self._get_effective_thinking_level(effort)
+        primary = getattr(self, "primary_model", None) or tier_cfg["model"]
+        light = getattr(self, "light_model", None) or tier_cfg["light_model"]
         active = self.current_model or (light if is_low_token else primary)
         fallback_active = bool(getattr(self, "_light_fallback_active", False) or is_low_token or (active == light and light != primary))
         reason = getattr(self, "_fallback_reason", "")
@@ -534,33 +605,14 @@ class ClaudeWorker(BaseCognitiveWorker):
         return self._prepare_media_block(image_path)
 
     def _cull_old_media(self) -> int:
-        # Intelligent Media Culling: Strip heavy multimodal attachments from older turns (> 4 turns)
-        culled_count = 0
-        culled_types = []
-        culled_bytes = 0
-        if len(self.history) > 4:
-            for i in range(len(self.history) - 4):
-                msg = self.history[i]
-                if msg.get("role") == "user" and isinstance(msg.get("content"), list):
-                    new_content = []
-                    modified = False
-                    for part in msg["content"]:
-                        if isinstance(part, dict) and part.get("type") in ("image", "document"):
-                            culled_types.append("image" if part.get("type") == "image" else "pdf")
-                            culled_bytes += self._estimate_media_part_bytes(part)
-                            culled_count += 1
-                            new_content.append({
-                                "type": "text",
-                                "text": "[Media attachment automatically culled to save tokens/memory]"
-                            })
-                            modified = True
-                        else:
-                            new_content.append(part)
-                    if modified:
-                        msg["content"] = new_content
-        if culled_count > 0:
-            self._notify_history_media_culled(self.history, culled_count, culled_types, dropped_bytes=culled_bytes)
-        return culled_count
+        """Run unified prompt-cache-aware media culling across active history."""
+        res = self._run_media_cull_sweep(
+            self.history,
+            history_format="anthropic",
+            collapse_text_only=False,
+            notify_dict_history=True,
+        )
+        return int(res.culled_count)
 
     def _cull_media_from_history(self):
         return self._cull_old_media()
@@ -585,10 +637,11 @@ class ClaudeWorker(BaseCognitiveWorker):
                 if 'media' in clean_resp:
                     media_val = clean_resp.pop('media')
                     if isinstance(media_val, list):
-                        attached_media.extend(media_val)
+                        for m_item in media_val:
+                            attached_media.append((name, m_item))
                     elif isinstance(media_val, str):
-                        attached_media.append(media_val)
-                resp_content = json.dumps(clean_resp)
+                        attached_media.append((name, media_val))
+                resp_content = json.dumps(clean_resp, default=str)
             elif isinstance(response, str):
                 resp_content = response
             else:
@@ -628,10 +681,16 @@ class ClaudeWorker(BaseCognitiveWorker):
             if is_low_token:
                 parts.append({"type": "text", "text": "[Tool media attachments skipped: Low Token Mode is active]"})
             else:
-                for m_path in attached_media:
+                for tool_name, m_path in attached_media:
                     try:
                         media_block = self._prepare_media_block(m_path)
                         if media_block:
+                            if isinstance(media_block, dict) and media_block.get("type") in ("image", "document"):
+                                self._register_media_attachment(
+                                    media_block,
+                                    path=m_path,
+                                    source_tool=tool_name,
+                                )
                             parts.append(media_block)
                     except Exception as e:
                         logging.warning(f"Failed to attach tool media for Claude {m_path}: {e}")
@@ -756,6 +815,16 @@ class ClaudeWorker(BaseCognitiveWorker):
         is_low_token = self.settings.get("core.low-token-mode", False)
         content_blocks = []
 
+        # Distinguish actual user prompts from tool_result follow-up turns
+        is_tool_followup = isinstance(prompt, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in prompt
+        )
+        is_user_turn = (
+            (prompt is not None or image_path is not None or audio_path is not None)
+            and not is_tool_followup
+        )
+        turn_num = self._advance_user_turn() if is_user_turn else max(1, self._get_user_turn_count())
+
         # Check if prompt is a list of parts (like tool_results)
         if isinstance(prompt, list):
             content_blocks.extend(prompt)
@@ -772,6 +841,13 @@ class ClaudeWorker(BaseCognitiveWorker):
                 try:
                     media_block = self._prepare_media_block(image_path)
                     if media_block:
+                        if isinstance(media_block, dict) and media_block.get("type") in ("image", "document"):
+                            self._register_media_attachment(
+                                media_block,
+                                path=image_path,
+                                source_tool="user",
+                                user_turn=turn_num,
+                            )
                         content_blocks.append(media_block)
                 except Exception as e:
                     self.error_occurred.emit(f"Image load error: {e}")
@@ -823,13 +899,13 @@ class ClaudeWorker(BaseCognitiveWorker):
                 logging.debug(
                     f"Calling Claude with message length {len(self.history)} using model {model_name}...")
 
-                # Enable Anthropic Prompt Caching on the immutable static prefix; keep dynamic memory uncached after it
+                # Enable Anthropic Prompt Caching (1h TTL) on the immutable static prefix; keep dynamic memory uncached after it
                 static_prefix, dynamic_block = split_system_prompt_for_caching(self.sys_instruct or "")
                 system_payload = [
                     {
                         "type": "text",
                         "text": static_prefix,
-                        "cache_control": {"type": "ephemeral"}
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}
                     }
                 ]
                 if dynamic_block:
@@ -840,9 +916,8 @@ class ClaudeWorker(BaseCognitiveWorker):
 
                 # Configure adaptive thinking effort level (honoring single-turn override)
                 effort_override_active = self.get_turn_effort_override() is not None
-                effort = self.settings.get("core.claude.thinking-level", "")
-                if not effort:
-                    effort = self.settings.get("core.claude.thinking-effort", "low")
+                from core.cognitive_tiers import resolve_provider_tier_config
+                effort = resolve_provider_tier_config(self.settings, "claude")["thinking_level"]
                 effort = self._get_effective_thinking_level(str(effort).lower())
 
                 if attempt_idx > 0 and model_name == getattr(self, "light_model", None):
@@ -859,17 +934,14 @@ class ClaudeWorker(BaseCognitiveWorker):
                     "model": model_name,
                     "system": system_payload,
                     "messages": messages_payload,
-                    "max_tokens": 16384
+                    "max_tokens": 32768 if effort in ("high", "max") else 16384,
                 }
-                if effort in ["low", "medium", "high", "max"]:
-                    kwargs["output_config"] = {"effort": effort}
-                else:
-                    kwargs["thinking"] = {"type": "disabled"}
+                kwargs.update(_build_claude_thinking_kwargs(model_name, effort, include_display=True))
 
-                # Enable Anthropic Prompt Caching on the full tool suite
+                # Enable Anthropic Prompt Caching (1h TTL) on the full tool suite
                 if self.anthropic_tools:
                     tools_payload = [dict(t) for t in self.anthropic_tools]
-                    tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
+                    tools_payload[-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
                     kwargs["tools"] = tools_payload
 
                 full_text = ""
@@ -887,6 +959,16 @@ class ClaudeWorker(BaseCognitiveWorker):
                     message = stream.get_final_message()
 
                     # Append assistant message to history (preserves ThinkingBlock and ToolUseBlock)
+                    stop_reason = str(getattr(message, "stop_reason", "") or "").strip().lower()
+                    if not message.content:
+                        with self._history_lock:
+                            if self.history and self.history[-1] is user_msg:
+                                self.history.pop()
+                        reason_label = stop_reason or "empty_response"
+                        logging.warning(f"ClaudeWorker received empty message.content (stop_reason={reason_label}); rolled back unpaired user turn.")
+                        self.error_occurred.emit(f"Claude returned no content (stop_reason={reason_label}).")
+                        self.is_processing = False
+                        return
                     with self._history_lock:
                         self.history.append(
                             {"role": "assistant", "content": message.content})
@@ -906,18 +988,29 @@ class ClaudeWorker(BaseCognitiveWorker):
                 if not function_calls and full_text:
                     from core.session_cache import has_fake_tool_invocation_text, sanitize_fake_tool_assistant_text
                     if has_fake_tool_invocation_text(full_text):
-                        sanitized = sanitize_fake_tool_assistant_text(full_text)
-                        clean_blocks = []
-                        for block in message.content:
-                            b_type = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
-                            if b_type != "text":
-                                clean_blocks.append(block)
-                        clean_blocks.append({"type": "text", "text": sanitized})
-                        with self._history_lock:
-                            if self.history and self.history[-1].get("role") == "assistant":
-                                self.history[-1]["content"] = clean_blocks
+                        has_thinking_blocks = any(
+                            (block.get("type") if isinstance(block, dict) else getattr(block, "type", None))
+                            in ("thinking", "redacted_thinking")
+                            for block in (message.content or [])
+                        )
+                        if has_thinking_blocks:
+                            logging.debug(
+                                "Skipping in-place fake-tool sanitization on assistant message with preserved thinking blocks."
+                            )
+                        else:
+                            sanitized = sanitize_fake_tool_assistant_text(full_text)
+                            clean_blocks = []
+                            for block in message.content:
+                                b_type = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
+                                if b_type != "text":
+                                    clean_blocks.append(block)
+                            clean_blocks.append({"type": "text", "text": sanitized})
+                            with self._history_lock:
+                                if self.history and self.history[-1].get("role") == "assistant":
+                                    self.history[-1]["content"] = clean_blocks
 
                 self.current_model = model_name
+                self._mark_api_call_completed()
 
                 # Dual-channel token tracking: real API/cache billing + marginal fatigue delta
                 est_input_chars = sum(len(str(p)) for p in content_blocks) if content_blocks else 0
@@ -936,12 +1029,19 @@ class ClaudeWorker(BaseCognitiveWorker):
                         )
                     prompt_tokens = uncached_in + cache_read + cache_create
                     total_api = prompt_tokens + output_tokens
+                    read_mult, write_mult = get_cache_billing_multipliers(
+                        self.provider_id,
+                        str(model_name or ""),
+                        static_ttl="1h",
+                    )
                     effective_billed = compute_effective_billed_tokens(
                         uncached_input_tokens=uncached_in,
                         cached_read_tokens=cache_read,
                         cache_write_tokens=cache_create,
                         output_tokens=output_tokens,
                         additive_thoughts_tokens=0,
+                        cache_read_multiplier=read_mult,
+                        cache_write_multiplier=write_mult,
                     )
                     fatigue_delta = output_tokens + turn_input_est
                     estimated = False
@@ -1060,16 +1160,26 @@ class ClaudeWorker(BaseCognitiveWorker):
             return _make_res(error=str(getattr(self, "last_error", "") or "ClaudeWorker is not available."))
 
         try:
-            response = self.client.messages.create(
-                model=eff_model,
-                system=str(system_prompt or ""),
-                messages=[{"role": "user", "content": str(user_prompt or "")}],
-                max_tokens=max(64, int(max_tokens or 1200)),
-                timeout=max(0.1, float(timeout_s or 30.0)),
-            )
+            thinking_kwargs = _build_claude_thinking_kwargs(eff_model, "low", include_display=False)
+            req_max_tokens = max(64, int(max_tokens or 1200))
+            if thinking_kwargs.get("thinking", {}).get("type") == "adaptive":
+                req_max_tokens = max(req_max_tokens, 2048)
+
+            create_kwargs = {
+                "model": eff_model,
+                "system": str(system_prompt or ""),
+                "messages": [{"role": "user", "content": str(user_prompt or "")}],
+                "max_tokens": req_max_tokens,
+                "timeout": max(0.1, float(timeout_s or 30.0)),
+            }
+            create_kwargs.update(thinking_kwargs)
+            response = self.client.messages.create(**create_kwargs)
             text_parts = []
             for block in getattr(response, "content", None) or []:
-                b_txt = getattr(block, "text", None)
+                b_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+                if b_type in ("thinking", "redacted_thinking"):
+                    continue
+                b_txt = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
                 if isinstance(b_txt, str) and b_txt.strip():
                     text_parts.append(b_txt.strip())
             text = "\n".join(text_parts).strip()
@@ -1101,13 +1211,23 @@ class ClaudeWorker(BaseCognitiveWorker):
                 legacy_l = self.settings.get("core.claude.light-models", ["claude-haiku-4-5"])
                 light_model = legacy_l[0] if isinstance(legacy_l, list) and legacy_l else "claude-haiku-4-5"
 
+            thinking_kwargs = _build_claude_thinking_kwargs(light_model, "off", include_display=False)
+            req_max_tokens = 1024 if _lowest_thinking_mode(light_model) == "adaptive_low" else 100
             response = self.client.messages.create(
                 model=light_model,
                 system=system_instruction,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=100
+                max_tokens=req_max_tokens,
+                **thinking_kwargs,
             )
-            return response.content[0].text.strip()
+            for block in getattr(response, "content", None) or []:
+                b_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+                if b_type in ("thinking", "redacted_thinking"):
+                    continue
+                b_txt = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+                if isinstance(b_txt, str) and b_txt.strip():
+                    return b_txt.strip()
+            return user_prompt
         except Exception as e:
             logging.warning(f"Reformulator API Error: {e}")
             return user_prompt
@@ -1121,7 +1241,7 @@ class ClaudeWorker(BaseCognitiveWorker):
         if not api_key:
             raise ValueError("Claude API key is required to fetch available models.")
         import anthropic
-        client = anthropic.Anthropic(api_key=api_key.strip())
+        client = anthropic.Anthropic(api_key=api_key.strip(), base_url="https://api.anthropic.com", timeout=30.0)
         page = client.models.list(limit=100)
         models = []
         for m in page.data:

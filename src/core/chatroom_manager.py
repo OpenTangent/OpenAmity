@@ -1194,6 +1194,14 @@ class ChatroomManager:
                 if not msg:
                     return False
                 chatroom_id = msg["chatroom_id"]
+                # WS5-13: Enforce room membership for agent UIDs before allowing reaction
+                if agent_uid and str(agent_uid).startswith("+OA-"):
+                    cursor.execute(
+                        "SELECT 1 FROM chatroom_members WHERE chatroom_id = ? AND agent_uid = ?",
+                        (chatroom_id, agent_uid),
+                    )
+                    if cursor.fetchone() is None:
+                        return False
 
                 cursor.execute("""
                     INSERT INTO reactions (message_id, agent_uid, reaction, created_at)

@@ -171,7 +171,7 @@ def test_backward_compatibility(temp_agent_environment):
     mgr = MemPalaceManager(agent_id=agent_id)
 
     # Write mirror
-    mgr.update_mirror("User", "Friendly collaborator", provenance="stated", confidence=0.9)
+    mgr.update_mirror("Self", "Friendly collaborator", provenance="stated", confidence=0.9)
     # Write short term
     mgr.add_short_term_memory("Continuity checkpoint")
     # Add memory

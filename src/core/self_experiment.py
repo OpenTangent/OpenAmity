@@ -470,7 +470,7 @@ class SelfExperimentEngine:
                 sm.get("core.morphological_memory.prospective_min_potential", 0.25)
             ),
             "core.morphological_memory.priming_sim_strong": float(
-                sm.get("core.morphological_memory.priming_sim_strong", 0.45)
+                sm.get("core.morphological_memory.priming_sim_strong", 0.62)
             ),
             "core.morphological_memory.baseline_potential_enabled": bool(
                 sm.get("core.morphological_memory.baseline_potential_enabled", False)
@@ -899,8 +899,15 @@ class SelfExperimentEngine:
             "allowed_params": sorted(ALLOWED_EXPERIMENT_PARAMS.keys()),
         }
 
+    def _restore_param_baseline_unlocked(self, param_key: str, baseline_value: Any) -> None:
+        """Refreshes live settings and reverts ONLY `param_key` to `baseline_value` (WS4-02)."""
+        sm = self.settings_manager
+        sm.refresh()
+        sm.set(param_key, baseline_value)
+        sm.save()
+
     def _restore_settings_checkpoint_unlocked(self, checkpoint: Mapping[str, Any]) -> None:
-        """Atomically restores the exact pre-experiment `settings.json` checkpoint."""
+        """Legacy helper retained for compatibility; callers prefer `_restore_param_baseline_unlocked`."""
         sm = self.settings_manager
         with sm._lock:
             restored = copy.deepcopy(dict(checkpoint))
@@ -1119,13 +1126,7 @@ class SelfExperimentEngine:
             active["updated_at"] = now_iso
 
             if tripwire_reason:
-                checkpoint = active.get("settings_checkpoint")
-                if isinstance(checkpoint, dict) and checkpoint:
-                    self._restore_settings_checkpoint_unlocked(checkpoint)
-                else:
-                    # Fallback single-key restore if checkpoint absent
-                    self.settings_manager.set(active["param_key"], active["baseline_value"])
-                    self.settings_manager.save()
+                self._restore_param_baseline_unlocked(active["param_key"], active["baseline_value"])
 
                 archived = dict(active)
                 archived["status"] = "auto_reverted"
@@ -1258,12 +1259,7 @@ class SelfExperimentEngine:
             now_ts = time.time()
 
             if not post_replay["passed"]:
-                checkpoint = active.get("settings_checkpoint")
-                if isinstance(checkpoint, dict) and checkpoint:
-                    self._restore_settings_checkpoint_unlocked(checkpoint)
-                else:
-                    self.settings_manager.set(active["param_key"], active["baseline_value"])
-                    self.settings_manager.save()
+                self._restore_param_baseline_unlocked(active["param_key"], active["baseline_value"])
                 final_status = "reverted"
                 promoted = False
             else:
@@ -1325,12 +1321,7 @@ class SelfExperimentEngine:
             if not isinstance(active, dict):
                 raise RuntimeError("No active SelfExperiment to abort.")
 
-            checkpoint = active.get("settings_checkpoint")
-            if isinstance(checkpoint, dict) and checkpoint:
-                self._restore_settings_checkpoint_unlocked(checkpoint)
-            else:
-                self.settings_manager.set(active["param_key"], active["baseline_value"])
-                self.settings_manager.save()
+            self._restore_param_baseline_unlocked(active["param_key"], active["baseline_value"])
 
             now_iso = _utc_now_iso()
             now_ts = time.time()

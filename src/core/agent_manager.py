@@ -183,6 +183,16 @@ class AgentManager:
         return self.create_agent(agent_id)
 
     def delete_agent(self, agent_id: str):
+        if (
+            not agent_id
+            or not isinstance(agent_id, str)
+            or agent_id in (".", "..")
+            or os.path.sep in agent_id
+            or (os.path.altsep and os.path.altsep in agent_id)
+        ):
+            logging.error(f"AgentManager: Refusing to delete invalid agent_id: {agent_id!r}")
+            return
+
         uid = self.get_agent_uid(agent_id)
         if hasattr(self, 'chatroom_notifier') and self.chatroom_notifier and uid:
             self.chatroom_notifier.cancel_room_notifications_for_agent(None, uid)
@@ -204,6 +214,13 @@ class AgentManager:
             self.orchestrators.pop(agent_id, None)
 
         agent_dir = os.path.join(self.agents_dir, agent_id)
+        agents_root = os.path.realpath(self.agents_dir)
+        resolved_agent_dir = os.path.realpath(agent_dir)
+        if os.path.dirname(resolved_agent_dir) != agents_root:
+            logging.error(
+                f"AgentManager: Refusing to delete path outside agents_dir: {resolved_agent_dir}"
+            )
+            return
         if os.path.exists(agent_dir):
             try:
                 shutil.rmtree(agent_dir, ignore_errors=True)

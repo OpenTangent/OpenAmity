@@ -9,6 +9,9 @@ from core.chatgpt_worker import (
     ChatGptWorker,
     _convert_schema_types,
     _convert_to_openai_tool,
+    _is_gpt_56_or_later,
+    _supports_pre_56_cache_retention,
+    _map_openai_reasoning_effort,
     FunctionCallObject
 )
 from core.settings_manager import SettingsManager
@@ -499,8 +502,10 @@ def test_chatgpt_worker_media_culling(monkeypatch, tmp_path):
 
         culled_blocks = worker.history[0]["content"]
         assert culled_blocks[0]["text"] == "Turn 0"
-        assert "[Media attachment automatically culled" in culled_blocks[1]["text"]
-        assert "[Media attachment automatically culled" in culled_blocks[2]["text"]
+        assert "[Culled " in culled_blocks[1]["text"]
+        assert "Media_read" in culled_blocks[1]["text"]
+        assert "[Culled " in culled_blocks[2]["text"]
+        assert "doc.pdf" in culled_blocks[2]["text"]
 
         recent_blocks = worker.history[5]["content"]
         assert recent_blocks[1]["type"] == "file"
@@ -667,5 +672,296 @@ def test_chatgpt_run_ephemeral_deliberation_no_reasoning_double_count(monkeypatc
         worker.client.chat.completions.create = MagicMock(return_value=resp2)
         res2 = worker.run_ephemeral_deliberation("sys", "user")
         assert res2["tokens"] == 210
+
+
+def test_gpt_56_version_detection_and_cache_retention_helpers():
+    for m in ("gpt-5.6", "gpt-5.6-terra", "gpt-5.10", "gpt-6", "gpt-6-astra", "gpt-6-luna", "gpt-7", "openai/gpt-6-astra"):
+        assert _is_gpt_56_or_later(m) is True
+        assert _supports_pre_56_cache_retention(m) is False
+
+    for m in ("gpt-4.1", "gpt-4.1-mini", "gpt-5", "gpt-5-2025-08-07", "gpt-5.1", "gpt-5.5"):
+        assert _is_gpt_56_or_later(m) is False
+        assert _supports_pre_56_cache_retention(m) is True
+
+    for m in ("gpt-4o", "gpt-4o-mini", "o1", "o3", "o4-mini", "", None):
+        assert _is_gpt_56_or_later(m) is False
+        assert _supports_pre_56_cache_retention(m) is False
+
+
+def test_chatgpt_default_model_and_history_lock_alignment(monkeypatch, tmp_path):
+    import threading
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_defaults")
+        assert worker.current_model == "gpt-6-astra"
+        assert worker.primary_model == "gpt-6-astra"
+        assert worker.light_model == "gpt-6-luna"
+        assert isinstance(worker._history_lock, type(threading.RLock()))
+
+    # Lazy lock creation when constructed via __new__
+    bare = ChatGptWorker.__new__(ChatGptWorker)
+    lock = bare._get_history_lock()
+    assert isinstance(lock, type(threading.RLock()))
+    assert bare._get_history_lock() is lock
+
+
+@pytest.mark.parametrize(
+    "model_id,expected_extra",
+    [
+        ("gpt-6-astra", {"prompt_cache_options": {"mode": "implicit", "ttl": "30m"}}),
+        ("gpt-5.6-terra", {"prompt_cache_options": {"mode": "implicit", "ttl": "30m"}}),
+        ("gpt-5.5", {"prompt_cache_retention": "24h"}),
+        ("gpt-5", {"prompt_cache_retention": "24h"}),
+        ("gpt-4.1", {"prompt_cache_retention": "24h"}),
+        ("gpt-4o", None),
+    ],
+)
+def test_chatgpt_main_session_prompt_cache_options_by_model(monkeypatch, tmp_path, model_id, expected_extra):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_cache_opts")
+        worker.settings.set("core.chatgpt.model", model_id)
+        worker.start_session(system_instruction="Test")
+
+        captured = {}
+
+        def fake_create(**kwargs):
+            captured.update(kwargs)
+            return []
+
+        worker.client.chat.completions.create = fake_create
+        worker._process_thought(prompt="Hello")
+
+        assert captured["prompt_cache_key"] == worker._openai_cache_key
+        if expected_extra is None:
+            assert "extra_body" not in captured
+        else:
+            assert captured["extra_body"] == expected_extra
+
+
+def test_chatgpt_main_session_graceful_fallback_on_400_unknown_cache_param(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_cache_fb")
+        worker.start_session(system_instruction="Test")
+
+        calls = []
+
+        def fake_create(**kwargs):
+            calls.append(dict(kwargs))
+            if "extra_body" in kwargs:
+                raise RuntimeError("400 Unknown parameter: 'prompt_cache_options'")
+            return []
+
+        worker.client.chat.completions.create = fake_create
+        worker._process_thought(prompt="Fallback test")
+
+        assert len(calls) == 2
+        assert "extra_body" in calls[0]
+        assert "extra_body" not in calls[1]
+        assert calls[1]["prompt_cache_key"] == worker._openai_cache_key
+
+
+def test_chatgpt_ephemeral_calls_max_completion_tokens_opt_out_and_fallback(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_ephemeral")
+        worker.start_session(system_instruction="Test")
+
+        # 1. GPT-6 deliberation: max_completion_tokens + explicit cache opt-out, no max_tokens
+        captured_delib = {}
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Brief."))],
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+        )
+
+        def delib_create(**kwargs):
+            captured_delib.update(kwargs)
+            return ok_resp
+
+        worker.client.chat.completions.create = delib_create
+        res = worker.run_ephemeral_deliberation("sys", "user", model_override="gpt-6-astra", max_tokens=500)
+        assert res["text"] == "Brief."
+        assert captured_delib["max_completion_tokens"] == 500
+        assert "max_tokens" not in captured_delib
+        assert captured_delib["extra_body"] == {"prompt_cache_options": {"mode": "explicit"}}
+
+        # 2. Pre-5.6 deliberation: max_completion_tokens, omits prompt_cache_options
+        captured_pre = {}
+
+        def pre_create(**kwargs):
+            captured_pre.update(kwargs)
+            return ok_resp
+
+        worker.client.chat.completions.create = pre_create
+        worker.run_ephemeral_deliberation("sys", "user", model_override="gpt-4o", max_tokens=400)
+        assert captured_pre["max_completion_tokens"] == 400
+        assert "extra_body" not in captured_pre
+
+        # 3. Legacy endpoint rejecting max_completion_tokens falls back to max_tokens
+        legacy_calls = []
+
+        def legacy_create(**kwargs):
+            legacy_calls.append(dict(kwargs))
+            if "max_completion_tokens" in kwargs:
+                raise RuntimeError("400 Unsupported parameter: 'max_completion_tokens'")
+            return ok_resp
+
+        worker.client.chat.completions.create = legacy_create
+        res_leg = worker.run_ephemeral_deliberation("sys", "user", model_override="gpt-6-astra", max_tokens=300)
+        assert res_leg["text"] == "Brief."
+        assert len(legacy_calls) == 2
+        assert "max_completion_tokens" in legacy_calls[0]
+        assert legacy_calls[1]["max_tokens"] == 300
+        assert "max_completion_tokens" not in legacy_calls[1]
+
+        # 4. reformulate_query on gpt-6-luna: max_completion_tokens=100, reasoning_effort='none', explicit mode
+        captured_reform = {}
+
+        def reform_create(**kwargs):
+            captured_reform.update(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Standalone query"))])
+
+        worker.client.chat.completions.create = reform_create
+        out = worker.reformulate_query("it?", [("User", "Tell me about Mars.")])
+        assert out == "Standalone query"
+        assert captured_reform["model"] == "gpt-6-luna"
+        assert captured_reform["max_completion_tokens"] == 100
+        assert "max_tokens" not in captured_reform
+        assert captured_reform["reasoning_effort"] == "none"
+        assert captured_reform["extra_body"] == {"prompt_cache_options": {"mode": "explicit"}}
+
+
+def test_chatgpt_reasoning_effort_mapping_and_xhigh_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    assert _map_openai_reasoning_effort("off", "gpt-6-astra") == "none"
+    assert _map_openai_reasoning_effort("none", "gpt-5") == "none"
+    assert _map_openai_reasoning_effort("disabled", "gpt-5.6-terra") == "none"
+    assert _map_openai_reasoning_effort("off", "o3") is None
+    assert _map_openai_reasoning_effort("low", "gpt-6-astra") == "low"
+    assert _map_openai_reasoning_effort("medium", "o4-mini") == "medium"
+    assert _map_openai_reasoning_effort("high", "gpt-6-astra") == "high"
+    assert _map_openai_reasoning_effort("max", "gpt-6-astra") == "xhigh"
+    assert _map_openai_reasoning_effort("max", "gpt-5.6-terra") == "xhigh"
+    assert _map_openai_reasoning_effort("max", "gpt-5") == "high"
+    assert _map_openai_reasoning_effort("max", "o3") == "high"
+    assert _map_openai_reasoning_effort("high", "gpt-4o") is None
+
+    # Runtime fallback from xhigh -> high when API rejects xhigh
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_xhigh_fb")
+        worker.settings.set("core.cognitive-tier", "powerful")
+        worker.settings.set("core.chatgpt.powerful-thinking-level", "max")
+        worker.start_session(system_instruction="Test")
+
+        effort_calls = []
+
+        def fake_create(**kwargs):
+            effort_calls.append(kwargs.get("reasoning_effort"))
+            if kwargs.get("reasoning_effort") == "xhigh":
+                raise RuntimeError("400 Invalid value for reasoning_effort: 'xhigh'")
+            return []
+
+        worker.client.chat.completions.create = fake_create
+        worker._process_thought(prompt="Think maximally")
+        assert effort_calls == ["xhigh", "high"]
+
+
+def test_chatgpt_audio_guard_in_process_thought_inner(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    audio_file = tmp_path / "voice.mp3"
+    audio_file.write_bytes(b"ID3dummy")
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        worker = ChatGptWorker(agent_id="test_chatgpt_audio_guard")
+        worker.start_session(system_instruction="Test")
+        assert worker.current_model == "gpt-6-astra"
+
+        captured = {}
+
+        def fake_create(**kwargs):
+            captured.update(kwargs)
+            return []
+
+        worker.client.chat.completions.create = fake_create
+
+        with patch("core.local_stt.LocalSTT.transcribe", return_value="hello world"):
+            worker._process_thought(prompt="Listen", audio_path=str(audio_file))
+
+        sent_user = [m for m in captured["messages"] if m["role"] == "user"][-1]
+        assert isinstance(sent_user["content"], list)
+        assert all(b.get("type") != "input_audio" for b in sent_user["content"])
+        assert any("hello world" in b.get("text", "") for b in sent_user["content"])
+
+        # When STT fails on non-audio model, stripped_unsupported fidelity note is recorded
+        worker.history.clear()
+        with patch("core.local_stt.LocalSTT.transcribe", return_value="Failed: no model"):
+            worker._process_thought(prompt="Listen again", audio_path=str(audio_file))
+
+        sent_user2 = [m for m in captured["messages"] if m["role"] == "user"][-1]
+        assert all(b.get("type") != "input_audio" for b in sent_user2["content"])
+        assert any("does not support direct audio input" in b.get("text", "") for b in sent_user2["content"])
+
+        # Audio-capable model sends input_audio
+        worker.history.clear()
+        worker.current_model = "gpt-4o-audio-preview"
+        worker._process_thought(prompt="Listen native", audio_path=str(audio_file))
+        sent_user3 = [m for m in captured["messages"] if m["role"] == "user"][-1]
+        assert any(b.get("type") == "input_audio" for b in sent_user3["content"])
+
+
+def test_chatgpt_fetch_available_models_includes_o4(monkeypatch):
+    from types import SimpleNamespace
+    with patch("openai.OpenAI") as mock_oai:
+        mock_oai.return_value.models.list.return_value = [
+            SimpleNamespace(id="gpt-6-astra"),
+            SimpleNamespace(id="o4-mini"),
+            SimpleNamespace(id="o3-pro"),
+            SimpleNamespace(id="o1"),
+            SimpleNamespace(id="chatgpt-4o-latest"),
+            SimpleNamespace(id="whisper-1"),
+            SimpleNamespace(id="text-embedding-3-large"),
+        ]
+        models = ChatGptWorker.fetch_available_models("sk-test")
+        assert models == ["chatgpt-4o-latest", "gpt-6-astra", "o1", "o3-pro", "o4-mini"]
+
+
+def test_chatgpt_deterministic_tool_and_schema_sorting(monkeypatch, tmp_path):
+    monkeypatch.setattr("config.paths.get_base_dir_for", lambda aid: str(tmp_path))
+
+    schema_a = {
+        "type": "OBJECT",
+        "required": ["b", "a"],
+        "properties": {
+            "z_param": {"description": "Z", "type": "STRING"},
+            "a_param": {"type": "INTEGER", "description": "A"},
+        },
+    }
+    schema_b = {
+        "properties": {
+            "a_param": {"description": "A", "type": "INTEGER"},
+            "z_param": {"type": "STRING", "description": "Z"},
+        },
+        "required": ["b", "a"],
+        "type": "OBJECT",
+    }
+    assert json.dumps(_convert_schema_types(schema_a)) == json.dumps(_convert_schema_types(schema_b))
+
+    with patch.object(SettingsManager, "get_env", return_value="sk-test-key-12345"):
+        w1 = ChatGptWorker(agent_id="test_chatgpt_det1")
+        w2 = ChatGptWorker(agent_id="test_chatgpt_det2")
+        tool_z = {"name": "Zeta_tool", "description": "Z", "parameters": schema_a}
+        tool_a = {"name": "Alpha_tool", "description": "A", "parameters": schema_b}
+        w1.start_session(system_instruction="Sys", tools=[tool_z, tool_a])
+        w2.start_session(system_instruction="Sys", tools=[tool_a, tool_z])
+        assert [t["function"]["name"] for t in w1.openai_tools] == ["Alpha_tool", "Zeta_tool"]
+        assert json.dumps(w1.openai_tools) == json.dumps(w2.openai_tools)
 
 

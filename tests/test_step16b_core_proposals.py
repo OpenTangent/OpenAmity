@@ -8,7 +8,7 @@ Verifies:
    - `CoreProposalManager` immediately raises `PermissionError` (`POLICY_FLATPAK_IMMUTABLE`) on
      `create_proposal`, `verify_prototype`, `submit_proposal`, `list_proposals`, and `inspect_proposal`.
 2. Source Opt-In Default, Zero Default Bloat, KV-Cache Invariance & Sleep Guard:
-   - Tier 0 discovery finds `core_proposals` among 49 built-in Engrams with shim parity.
+   - Tier 0 discovery finds `core_proposals` among 48 built-in Engrams with shim parity.
    - Default `core.tools.core_proposals=False` omits `CIP_manage` from `Cerebrum` declarations.
    - Enabling `True` in Source mode registers `CIP_manage`, maintains `tool.orchestrator is None`,
      exposes dynamic Tier 4 manual `core_proposals` without touching static prefix hash, and
@@ -371,8 +371,8 @@ def test_source_opt_in_default_zero_bloat_manual_kv_cache_and_sleep_guard(isolat
     s_opt_1, _ = split_system_prompt_for_caching(p_opt_1)
     s_opt_2, _ = split_system_prompt_for_caching(p_opt_2)
     assert hashlib.sha256(s_opt_1.encode("utf-8")).hexdigest() == hashlib.sha256(s_opt_2.encode("utf-8")).hexdigest()
-    assert "- **CIP** (1):" in opt_manual_prefix_1
-    assert "- **CIP** (1):" not in default_manual_prefix
+    assert "Tools_discover()" in opt_manual_prefix_1
+    assert opt_manual_prefix_1 == default_manual_prefix  # directory is a static 1-line pointer
 
     # Dynamic Tier 4 manual topic 'core_proposals' and alias 'cip' work via System_read_manual
     index_text = orch_opt.cerebrum.read_manual("index")

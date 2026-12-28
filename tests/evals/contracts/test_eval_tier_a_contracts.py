@@ -497,8 +497,8 @@ def test_s1_s3_priority_budget_protection_and_low_token_behavior(isolated_env):
     intero_frag = "[Interoception] Epistemic tension elevated (0.72)."
     playbook_frag = "[Playbook] " + ("Check falsifiers before closing tasks. " * 12)
 
-    # Tight budget: enough for S1..S3 Mirrors + Interoception, forces Playbook clipping & drops Attractors
-    tight_budget = len(s1_s3_block.split("--- Morphological Memory")[0].split(MEMORY_BEGIN)[1].encode("utf-8")) + len(intero_frag.encode("utf-8")) + 120
+    # Tight budget: enough for S1..S3 Mirrors + Playbook (claims first) + Interoception; drops Attractors
+    tight_budget = len(s1_s3_block.split("--- Morphological Memory")[0].split(MEMORY_BEGIN)[1].encode("utf-8")) + len(intero_frag.encode("utf-8")) + len(playbook_frag.encode("utf-8")) + 20
     rebuilt, stats = inject_organ_fragments_into_memory_block(
         s1_s3_block,
         interoception_fragments=[intero_frag],
@@ -512,7 +512,7 @@ def test_s1_s3_priority_budget_protection_and_low_token_behavior(isolated_env):
     assert "[S1:Self] Core reflective self-model MUST survive." in rebuilt
     assert "[S2:Immediate] Primary human partner mirror MUST survive." in rebuilt
     assert "[S3:Household] Household rhythm mirror MUST survive." in rebuilt
-    # Interoception preserved before Playbook, and Playbook/Attractors yield first
+    # Playbook claims budget before Interoception; Attractors yield first
     assert intero_frag in rebuilt
     assert stats["dropped_count"] >= 1
     assert "--- Morphological Memory (Prospective Attractors)" not in rebuilt

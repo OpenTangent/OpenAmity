@@ -65,6 +65,14 @@ def browser_tool(_shared_browser_tool, monkeypatch):
         return await real_sleep(min(float(delay), 0.02), *args, **kwargs)
 
     monkeypatch.setattr(bm.asyncio, "sleep", _fast_local_sleep)
+    orig_validate = bm.BrowserManager.validate_navigation_url
+
+    def _allow_tmp_file(self, url: str):
+        if isinstance(url, str) and url.startswith("file:///tmp/"):
+            return url, None
+        return orig_validate(self, url)
+
+    monkeypatch.setattr(bm.BrowserManager, "validate_navigation_url", _allow_tmp_file)
 
     mgr = _shared_browser_tool.manager
     if mgr._context is not None and mgr._loop is not None and mgr._loop.is_running():
@@ -216,7 +224,10 @@ def test_browser_upload(browser_tool, tmp_path):
         f.write(html_content)
         html_file = f.name
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+    from config import paths as _oa_paths
+    approved_upload_dir = _oa_paths.get_browser_cache_dir(tool.manager.agent_id)
+    os.makedirs(approved_upload_dir, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", dir=approved_upload_dir, delete=False) as f:
         f.write("Test content for file upload")
         upload_file = f.name
 

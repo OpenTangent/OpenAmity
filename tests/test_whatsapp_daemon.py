@@ -137,10 +137,13 @@ def test_whatsapp_daemon_update_engine_asset(temp_agent_environment):
     daemon = WhatsAppDaemon(agent_id="agent-update-test")
     os.makedirs(daemon.data_dir, exist_ok=True)
 
-    with patch("requests.get") as mock_get:
+    import hashlib
+    bundle_bytes = b"console.log('wppconnect wa-js bundle');" * 2000  # > 50KB
+    expected_sha = hashlib.sha256(bundle_bytes).hexdigest()
+    with patch("requests.get") as mock_get, patch("core.whatsapp_daemon.WPP_EXPECTED_SHA256", expected_sha):
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.content = b"console.log('wppconnect wa-js bundle');" * 2000  # > 50KB
+        mock_response.content = bundle_bytes
         mock_get.return_value = mock_response
 
         updated = daemon.update_engine_asset(force=True)

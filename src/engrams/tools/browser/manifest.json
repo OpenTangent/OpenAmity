@@ -8,7 +8,7 @@
   "author_uid": "",
   "ed25519_signature": "",
   "display_name": "BrowserSkill",
-  "description": "Stealth Camoufox interactive browser with Set-of-Marks",
+  "description": "DuckDuckGo web search, local Markdown page viewing, image downloading, and stealth Camoucat interactive browsing",
   "required_capabilities": [
     "network",
     "filesystem_agent"
@@ -27,5 +27,9 @@
     "cognitive_organs": []
   },
   "loading": "deferred",
-  "directory_summary": "Camoufox browser: navigate, click, type, upload, screenshot, tabs"
+  "hot_commands": [
+    "search",
+    "view_page"
+  ],
+  "directory_summary": "Camoucat interactive browser & image download: navigate, click, type, upload, screenshot, tabs, download_image"
 }

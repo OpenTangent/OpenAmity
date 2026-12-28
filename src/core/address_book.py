@@ -96,15 +96,34 @@ class AddressBookManager:
 
         # Remove common characters, WhatsApp suffixes, and leading zeros
         def clean_num(n):
+            if not isinstance(n, str):
+                return ""
             n = n.replace(" ", "").replace("+", "").replace("-", "")
             n = n.replace("@c.us", "").replace("@g.us", "").replace("@lid", "")
-            return n.lstrip('0')
+            return n.lstrip("0").strip()
 
         p_clean = clean_num(phone_number)
+        if not p_clean:
+            return None
+
+        p_is_digits = p_clean.isascii() and p_clean.isdigit()
 
         for c in data["contacts"]:
-            c_clean = clean_num(c["phone_number"])
-            if c_clean == p_clean or p_clean.endswith(c_clean) or c_clean.endswith(p_clean):
+            c_clean = clean_num(c.get("phone_number", ""))
+            if not c_clean:
+                continue
+            if c_clean == p_clean:
+                return c
+            # Allow local-vs-international suffix matching ONLY for numeric phone
+            # numbers with at least 7 significant digits (prevents empty/short-code
+            # substring collisions and protects non-numeric +OA- UIDs).
+            if (
+                p_is_digits
+                and c_clean.isascii()
+                and c_clean.isdigit()
+                and min(len(c_clean), len(p_clean)) >= 7
+                and (p_clean.endswith(c_clean) or c_clean.endswith(p_clean))
+            ):
                 return c
         return None
 

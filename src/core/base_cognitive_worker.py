@@ -16,8 +16,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import json
 import logging
 import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 
 from core.engram_manager import EngramManager
@@ -27,6 +29,56 @@ from core.prompt_context import MemoryContextWorkerMixin
 logger = logging.getLogger("core.base_cognitive_worker")
 
 VALID_EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "max")
+
+
+def parse_tool_call_arguments(tool_name: str, raw_args: Any) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Safely parses streamed/raw tool-call JSON arguments without silently dropping them to {}.
+
+    Returns `(parsed_dict, error_message)`. When `error_message` is non-None, callers should
+    surface it directly to the agent instead of executing the tool with empty `{}` arguments.
+    """
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, dict):
+        return dict(raw_args), None
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {}, None
+        try:
+            parsed = json.loads(raw_args)
+        except Exception as exc:
+            logger.warning(
+                "Malformed JSON tool arguments for '%s' (len=%d): %s",
+                tool_name,
+                len(raw_args),
+                exc,
+            )
+            return {}, (
+                f"Error: Tool call arguments for '{tool_name}' could not be parsed as valid JSON "
+                f"({exc}; raw length={len(raw_args)} chars). Long string arguments may have been "
+                "truncated or contained unescaped quotes/newlines. Retry with valid, properly "
+                "escaped (or shorter) JSON arguments."
+            )
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "Non-object JSON tool arguments for '%s' (type=%s, len=%d)",
+                tool_name,
+                type(parsed).__name__,
+                len(raw_args),
+            )
+            return {}, (
+                f"Error: Tool call arguments for '{tool_name}' decoded to {type(parsed).__name__} "
+                f"instead of a JSON object (raw length={len(raw_args)} chars). Retry with a valid JSON object."
+            )
+        return parsed, None
+    logger.warning(
+        "Unexpected tool arguments type for '%s': %s",
+        tool_name,
+        type(raw_args).__name__,
+    )
+    return {}, (
+        f"Error: Unexpected tool call arguments type '{type(raw_args).__name__}' for '{tool_name}'."
+    )
 
 
 def safe_nonneg_int(val: Any) -> int:
@@ -43,11 +95,13 @@ def compute_effective_billed_tokens(
     cache_write_tokens: int = 0,
     output_tokens: int = 0,
     additive_thoughts_tokens: int = 0,
+    cache_read_multiplier: float = 0.10,
+    cache_write_multiplier: float = 1.25,
 ) -> int:
     """Computes cache-weighted effective billed tokens across LLM providers.
 
     Formula:
-        uncached_in + int(round(1.25 * cache_write)) + int(round(0.10 * cached_read))
+        uncached_in + int(round(write_mult * cache_write)) + int(round(read_mult * cached_read))
         + output + additive_thoughts
 
     `additive_thoughts_tokens` should only be non-zero for providers whose reported
@@ -58,7 +112,45 @@ def compute_effective_billed_tokens(
     c_write = safe_nonneg_int(cache_write_tokens)
     out = safe_nonneg_int(output_tokens)
     add_th = safe_nonneg_int(additive_thoughts_tokens)
-    return u_in + int(round(1.25 * c_write)) + int(round(0.10 * c_read)) + out + add_th
+    read_mult = max(0.0, float(cache_read_multiplier))
+    write_mult = max(0.0, float(cache_write_multiplier))
+    return u_in + int(round(write_mult * c_write)) + int(round(read_mult * c_read)) + out + add_th
+
+
+def get_cache_billing_multipliers(
+    provider_id: str,
+    model_id: str,
+    *,
+    static_ttl: str = "5m",
+) -> Tuple[float, float]:
+    """Returns `(cache_read_multiplier, cache_write_multiplier)` for provider + model."""
+    prov = str(provider_id or "").strip().lower()
+    raw_model = str(model_id or "").strip().lower().lstrip("~")
+    if "/" in raw_model:
+        upstream, base_model = raw_model.split("/", 1)
+    else:
+        upstream, base_model = "", raw_model
+    base_model = base_model.split(":", 1)[0]
+    m_norm = base_model.replace(".", "-")
+    ttl = str(static_ttl or "5m").strip().lower()
+
+    if base_model.startswith("gemini-4"):
+        return (0.05, 1.25)
+
+    if prov == "claude" or upstream == "anthropic" or base_model.startswith("claude-"):
+        write_mult = 2.0 if ttl == "1h" else 1.25
+        if m_norm.startswith(("claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2")):
+            read_mult = 0.025
+        elif m_norm.startswith(("claude-opus-5-5", "claude-sonnet-5-5")):
+            read_mult = 0.05
+        else:
+            read_mult = 0.10
+        return (read_mult, write_mult)
+
+    if m_norm.startswith(("gpt-6-3-astra", "gpt-6-2-astra", "gpt-6-2-sol", "gpt-6-1-sol", "gpt-6-1-terra")):
+        return (0.05, 1.25)
+
+    return (0.10, 1.25)
 
 
 @dataclass(frozen=True)
@@ -206,6 +298,14 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
         self._turn_media_culled_types: List[str] = []
         self._turn_media_culled_bytes: int = 0
         self._turn_cache_miss_tokens: int = 0
+        # Phase 3: Prompt-cache-aware media culling state & telemetry
+        self._last_api_call_monotonic: Optional[float] = None
+        self._user_turn_count: int = 0
+        self._media_culler: Optional[Any] = None
+        self._total_cull_sweeps: int = 0
+        self._total_cache_busts_avoided: int = 0
+        self._turn_cull_sweeps: int = 0
+        self._turn_cache_busts_avoided: int = 0
 
     def _get_perception_lock(self) -> threading.RLock:
         lock = getattr(self, "_perception_lock", None)
@@ -314,6 +414,137 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
             self._turn_media_culled_bytes = 0
             self._turn_media_culled_types = []
             return {"count": count, "types": types_list, "dropped_bytes": dropped_bytes}
+
+    # --- Phase 3: Prompt-Cache-Aware Media Culling Helpers ---
+
+    def _get_media_culler(self) -> Any:
+        """Return (or lazily create) the worker's ``MediaCuller`` from settings."""
+        from core.media_culling import MediaCuller, MediaCullingConfig
+
+        with self._get_perception_lock():
+            culler = getattr(self, "_media_culler", None)
+            settings = getattr(self, "settings", None)
+            if culler is None:
+                culler = MediaCuller.from_settings(settings, auto_refresh_from_settings=True)
+                self._media_culler = culler
+            elif getattr(culler, "_auto_refresh_from_settings", False) and settings is not None:
+                culler.config = MediaCullingConfig.from_settings(settings)
+            return culler
+
+    def _reset_media_culling_state(self) -> None:
+        """Reset media culling turn counters, API timestamp, and sidecar registry."""
+        with self._get_perception_lock():
+            self._last_api_call_monotonic = None
+            self._user_turn_count = 0
+            self._turn_cull_sweeps = 0
+            self._turn_cache_busts_avoided = 0
+            culler = getattr(self, "_media_culler", None)
+            if culler is not None and hasattr(culler, "reset"):
+                culler.reset()
+
+    def _advance_user_turn(self) -> int:
+        """Increment the actual user-prompt turn counter (NOT tool-result follow-ups)."""
+        with self._get_perception_lock():
+            nxt = int(getattr(self, "_user_turn_count", 0) or 0) + 1
+            self._user_turn_count = nxt
+            return nxt
+
+    def _get_user_turn_count(self) -> int:
+        """Return the current count of actual user prompt turns in this session."""
+        return int(getattr(self, "_user_turn_count", 0) or 0)
+
+    def _mark_api_call_completed(self, timestamp: Optional[float] = None) -> float:
+        """Stamp ``_last_api_call_monotonic`` when an API request finishes."""
+        ts = time.monotonic() if timestamp is None else float(timestamp)
+        self._last_api_call_monotonic = ts
+        return ts
+
+    def _register_media_attachment(self, part: Any, **kwargs) -> Any:
+        """Register sidecar metadata for an attached media part without mutating wire dicts."""
+        culler = self._get_media_culler()
+        if "user_turn" not in kwargs or kwargs["user_turn"] is None:
+            kwargs["user_turn"] = max(1, self._get_user_turn_count())
+        return culler.register_attachment(part, **kwargs)
+
+    def record_media_culling_telemetry(
+        self,
+        *,
+        cull_sweeps: int = 0,
+        cache_busts_avoided: int = 0,
+    ) -> None:
+        """Record hysteresis culling telemetry (`cull_sweeps`, `cache_busts_avoided`)."""
+        sweeps = max(0, int(cull_sweeps or 0))
+        avoided = max(0, int(cache_busts_avoided or 0))
+        if sweeps <= 0 and avoided <= 0:
+            return
+        with self._get_perception_lock():
+            self._total_cull_sweeps = int(getattr(self, "_total_cull_sweeps", 0) or 0) + sweeps
+            self._turn_cull_sweeps = int(getattr(self, "_turn_cull_sweeps", 0) or 0) + sweeps
+            self._total_cache_busts_avoided = (
+                int(getattr(self, "_total_cache_busts_avoided", 0) or 0) + avoided
+            )
+            self._turn_cache_busts_avoided = (
+                int(getattr(self, "_turn_cache_busts_avoided", 0) or 0) + avoided
+            )
+
+    def get_media_culling_telemetry(self) -> Dict[str, int]:
+        """Return cumulative media-culling telemetry for this worker."""
+        with self._get_perception_lock():
+            return {
+                "cull_sweeps": int(getattr(self, "_total_cull_sweeps", 0) or 0),
+                "cache_busts_avoided": int(getattr(self, "_total_cache_busts_avoided", 0) or 0),
+            }
+
+    def consume_media_culling_telemetry(self) -> Dict[str, int]:
+        """Drain and return per-turn hysteresis culling telemetry."""
+        with self._get_perception_lock():
+            sweeps = int(getattr(self, "_turn_cull_sweeps", 0) or 0)
+            avoided = int(getattr(self, "_turn_cache_busts_avoided", 0) or 0)
+            self._turn_cull_sweeps = 0
+            self._turn_cache_busts_avoided = 0
+            return {"cull_sweeps": sweeps, "cache_busts_avoided": avoided}
+
+    def _run_media_cull_sweep(
+        self,
+        history: list,
+        *,
+        history_format: str,
+        pending_parts: Optional[Any] = None,
+        collapse_text_only: bool = False,
+        text_part_factory: Optional[Any] = None,
+        on_evict: Optional[Any] = None,
+        notify_dict_history: bool = True,
+    ) -> Any:
+        """Execute a unified prompt-cache-aware media cull check/sweep and update telemetry."""
+        culler = self._get_media_culler()
+        result = culler.maybe_sweep(
+            history,
+            history_format=history_format,
+            current_user_turn=self._get_user_turn_count(),
+            last_api_call_monotonic=getattr(self, "_last_api_call_monotonic", None),
+            pending_parts=pending_parts,
+            collapse_text_only=collapse_text_only,
+            text_part_factory=text_part_factory,
+            on_evict=on_evict,
+        )
+        if result.swept and result.culled_count > 0:
+            self.record_media_culling_telemetry(cull_sweeps=1)
+            if notify_dict_history:
+                self._notify_history_media_culled(
+                    history,
+                    result.culled_count,
+                    result.culled_types,
+                    dropped_bytes=result.dropped_bytes,
+                )
+            else:
+                self.record_media_culling(
+                    result.culled_count,
+                    result.culled_types,
+                    dropped_bytes=result.dropped_bytes,
+                )
+        elif result.cache_bust_avoided:
+            self.record_media_culling_telemetry(cache_busts_avoided=1)
+        return result
 
     def record_cache_miss_tokens(self, tokens: int) -> None:
         """Records prompt-cache miss tokens (e.g. during `System_contemplate` depth escalation)."""
@@ -476,10 +707,9 @@ class BaseCognitiveWorker(MemoryContextWorkerMixin, ABC):
                 provider = self.provider_id or str(settings.get("core.api-provider", "gemini")).lower()
                 if provider == "openai":
                     provider = "chatgpt"
-                low = bool(settings.get("core.low-token-mode", False))
-                model = getattr(self, "current_model", None) or settings.get(
-                    f"core.{provider}.{'light-model' if low else 'model'}", ""
-                )
+                from core.cognitive_tiers import resolve_provider_tier_config
+                tier_cfg = resolve_provider_tier_config(settings, provider)
+                model = getattr(self, "current_model", None) or tier_cfg["model"]
                 limits = settings.get("core.provider_context_limits", {}) or {}
                 if isinstance(limits, dict):
                     entry = limits.get(

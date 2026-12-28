@@ -71,7 +71,7 @@ def test_mempalace_get_self_perception_limit_24(temp_environment):
         mirrors[f"Perspective_{i:02d}"]["last_updated"] = timestamp
         mp._save_mirrors(mirrors)
 
-    self_perception = mp.get_self_perception(limit=24)
+    self_perception = mp.get_self_perception(limit=24, include_outer_spheres=True)
 
     # Perspectives 06 to 29 (24 most recent) should be present
     for i in range(6, 30):

@@ -237,11 +237,11 @@ def test_invalid_uid_and_agent_not_found(mock_amity_env):
     assert status == 400
     assert data["error"]["code"] == "INVALID_UID"
 
-    # 2. Non-existent UID (valid Crockford format but unknown agent)
+    # 2. Non-existent UID (valid Crockford format but unknown agent) -> uniform 401 (WS1-10 anti-enumeration)
     url_unknown_uid = f"http://127.0.0.1:{port}/api/v1/agents/+OA-0000-0000/pulses"
     status2, data2, _ = request_json(url_unknown_uid, method="POST", headers=headers, data=payload)
-    assert status2 == 404
-    assert data2["error"]["code"] == "AGENT_NOT_FOUND"
+    assert status2 == 401
+    assert data2["error"]["code"] == "INVALID_API_KEY"
 
 
 def test_paused_agent_rejected(mock_amity_env):

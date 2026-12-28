@@ -1,4 +1,5 @@
 import contextlib
+import hmac
 import os
 import re
 import stat
@@ -33,13 +34,35 @@ DISALLOWED_SENSITIVE_HOME_ENTRIES = (
     ".bashrc",
     ".bash_profile",
     ".bash_history",
+    ".bash_login",
     ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
     ".profile",
+    ".xprofile",
+    ".xinitrc",
+    ".gitconfig",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
     ".gnupg",
     ".config",
     ".local",
     ".var",
+    "bin",
 )
+
+# Files excluded from agent-initiated backups by default (WS1-01)
+AGENT_BACKUP_EXCLUDED_FILES = frozenset({".env", "api_keys.json"})
+
+# Decompression-bomb ceilings for .oaa archives (WS2-05)
+MAX_OAA_ENTRIES = 50_000
+MAX_OAA_METADATA_BYTES = 2 * 1024 * 1024                # 2 MiB for JSON manifests/settings
+MAX_OAA_MEMBER_BYTES = 512 * 1024 * 1024                # 512 MiB single member
+MAX_OAA_TOTAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB cumulative uncompressed
+MAX_OAA_COMPRESSION_RATIO = 100.0
+_OAA_RATIO_CHECK_MIN_BYTES = 1024 * 1024                # 1 MiB threshold before ratio check applies
 
 SNAPSHOT_MANIFEST_VERSION = 4
 PENDING_WAKING_NOTIFICATIONS_FILE = "pending_system_notifications.json"
@@ -99,36 +122,391 @@ def format_bytes(b: float) -> str:
 
 
 
+def _has_disallowed_home_component(rel_parts: List[str]) -> bool:
+    """Returns True if any relative path component under `~` is hidden, executable, or autostart."""
+    if not rel_parts:
+        return True
+    # Reject ALL hidden dotfiles and dotdirectories anywhere under ~ (WS2-02)
+    for part in rel_parts:
+        if not part or part.startswith("."):
+            return True
+    # Reject ~/bin and anything inside it
+    if rel_parts[0] == "bin":
+        return True
+    # Reject .desktop launcher files under ~/Desktop
+    if rel_parts[0].lower() == "desktop" and rel_parts[-1].lower().endswith(".desktop"):
+        return True
+    return False
+
+
 def is_safe_external_backup_path(path: str) -> bool:
     """
     Validates that a path is safe for external backup target flagging or restoration.
-    The path MUST be within the user's home directory, cannot be the home directory itself,
-    cannot reside in root/system directories, and cannot match sensitive user dotfiles/directories.
+
+    Enforces (WS2-02):
+      - Strictly within the user's canonical home directory (`os.path.realpath`), not `~` itself
+      - Zero symlink ancestors or symlink target anywhere from `~` to the path
+      - Rejects ALL hidden dotfiles/dotdirectories (any component starting with `.`)
+      - Rejects `~/bin/*`, `~/Desktop/*.desktop`, and root/system directories
     """
-    if not path:
+    if not path or not isinstance(path, str) or "\x00" in path:
         return False
 
-    abs_p = os.path.abspath(os.path.expanduser(path.strip()))
-    home_dir = os.path.abspath(os.path.expanduser("~"))
+    stripped = path.strip()
+    if not stripped:
+        return False
 
-    # Must be strictly within user's home directory
-    if abs_p == home_dir or not abs_p.startswith(home_dir + os.sep):
+    home_abs = os.path.abspath(os.path.expanduser("~"))
+    home_real = os.path.realpath(home_abs)
+    abs_p = os.path.abspath(os.path.expanduser(stripped))
+
+    # Must be strictly within user's home directory (lexical check first)
+    if abs_p == home_abs or not abs_p.startswith(home_abs + os.sep):
+        return False
+
+    rel_lexical = os.path.relpath(abs_p, home_abs).split(os.sep)
+    if _has_disallowed_home_component(rel_lexical):
+        return False
+
+    # Reject any symlink along every path ancestor from home_abs down to abs_p
+    curr = home_abs
+    for part in rel_lexical:
+        curr = os.path.join(curr, part)
+        if os.path.islink(curr):
+            return False
+
+    # Resolve canonical target via realpath and re-verify containment & components
+    real_p = os.path.realpath(abs_p)
+    if real_p == home_real or not real_p.startswith(home_real + os.sep):
         return False
 
     # Disallow root and system directories
-    if abs_p in DISALLOWED_SYSTEM_DIRS:
+    if real_p in DISALLOWED_SYSTEM_DIRS or abs_p in DISALLOWED_SYSTEM_DIRS:
         return False
     for sys_dir in DISALLOWED_SYSTEM_DIRS:
-        if sys_dir != "/" and (abs_p == sys_dir or abs_p.startswith(sys_dir.rstrip(os.sep) + os.sep)):
+        if sys_dir != "/" and (
+            real_p == sys_dir
+            or real_p.startswith(sys_dir.rstrip(os.sep) + os.sep)
+            or abs_p == sys_dir
+            or abs_p.startswith(sys_dir.rstrip(os.sep) + os.sep)
+        ):
             return False
 
-    # Disallow sensitive user paths and dotfiles under the home directory
+    rel_real = os.path.relpath(real_p, home_real).split(os.sep)
+    if _has_disallowed_home_component(rel_real):
+        return False
+
+    # Explicit belt-and-suspenders check against sensitive home entries
     for pattern in DISALLOWED_SENSITIVE_HOME_ENTRIES:
-        sensitive_abs = os.path.abspath(os.path.join(home_dir, pattern))
-        if abs_p == sensitive_abs or abs_p.startswith(sensitive_abs + os.sep):
+        sensitive_real = os.path.realpath(os.path.join(home_real, pattern))
+        if real_p == sensitive_real or real_p.startswith(sensitive_real + os.sep):
             return False
 
     return True
+
+
+def is_within_approved_backup_root(
+    destination_dir: str,
+    approved_root: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Validates that `destination_dir` resolves strictly inside the approved backup root (WS1-01).
+
+    Rejects path traversal, arbitrary host paths, and symlinks escaping the backup root.
+    Returns `(True, canonical_dest_path)` on success or `(False, error_message)` on failure.
+    """
+    if not destination_dir or not isinstance(destination_dir, str) or "\x00" in destination_dir:
+        return False, "Backup destination directory must be a non-empty valid path."
+
+    raw_dest = destination_dir.strip()
+    if not raw_dest:
+        return False, "Backup destination directory must be a non-empty valid path."
+
+    raw_root = (approved_root or get_default_backup_location()).strip()
+    root_abs = os.path.abspath(os.path.expanduser(raw_root))
+    root_real = os.path.realpath(root_abs)
+
+    dest_abs = os.path.abspath(os.path.expanduser(raw_dest))
+    # Reject symlinks anywhere along the target path under or equal to the backup root
+    if os.path.islink(dest_abs):
+        return False, f"Backup destination must not be a symlink: '{destination_dir}'"
+
+    dest_real = os.path.realpath(dest_abs)
+    if not (dest_real == root_real or dest_real.startswith(root_real + os.sep)):
+        return (
+            False,
+            f"Backup destination '{destination_dir}' is outside the approved backup directory "
+            f"('{root_real}').",
+        )
+
+    # Walk relative components from root_real to catch intermediate symlinks
+    if dest_abs.startswith(root_abs + os.sep):
+        rel_parts = os.path.relpath(dest_abs, root_abs).split(os.sep)
+        curr = root_abs
+        for part in rel_parts:
+            curr = os.path.join(curr, part)
+            if os.path.islink(curr):
+                return False, f"Backup destination contains a symlink component: '{destination_dir}'"
+
+    return True, dest_real
+
+
+def _strip_portal_restore_tokens(settings_data: Any) -> bool:
+    """Strips Wayland desktop portal restore tokens from an exported settings dict (WS6-09)."""
+    if not isinstance(settings_data, dict):
+        return False
+    changed = False
+    core_sec = settings_data.get("core")
+    if isinstance(core_sec, dict):
+        desktop_sec = core_sec.get("desktop")
+        if isinstance(desktop_sec, dict):
+            if desktop_sec.get("restore_token"):
+                desktop_sec["restore_token"] = ""
+                changed = True
+            if "portal_restore_token" in desktop_sec:
+                desktop_sec.pop("portal_restore_token", None)
+                changed = True
+    desktop_top = settings_data.get("desktop")
+    if isinstance(desktop_top, dict):
+        if desktop_top.get("restore_token"):
+            desktop_top["restore_token"] = ""
+            changed = True
+        if "portal_restore_token" in desktop_top:
+            desktop_top.pop("portal_restore_token", None)
+            changed = True
+    if "portal_restore_token" in settings_data:
+        settings_data.pop("portal_restore_token", None)
+        changed = True
+    return changed
+
+
+def _check_oaa_compression_ratio(
+    member_name: str,
+    uncompressed_bytes: int,
+    compressed_bytes: int,
+    max_ratio: float = MAX_OAA_COMPRESSION_RATIO,
+) -> Optional[str]:
+    if uncompressed_bytes <= _OAA_RATIO_CHECK_MIN_BYTES:
+        return None
+    if compressed_bytes <= 0:
+        return (
+            f"Decompression bomb rejected in '{member_name}': "
+            f"uncompressed size ({uncompressed_bytes} bytes) with zero compressed size"
+        )
+    ratio = uncompressed_bytes / float(compressed_bytes)
+    if ratio > max_ratio:
+        return (
+            f"Decompression bomb rejected in '{member_name}': "
+            f"compression ratio {ratio:.1f}x exceeds limit {max_ratio:.1f}x"
+        )
+    return None
+
+
+def _is_oaa_settings_candidate(norm_path: str) -> bool:
+    parts = norm_path.split("/")
+    if not parts or parts[-1] != "settings.json":
+        return False
+    for seg in parts[:-1]:
+        if seg in ("engrams", "_external_targets"):
+            return False
+    return True
+
+
+def _validate_oaa_zip_and_resolve_root(
+    zf: zipfile.ZipFile,
+    *,
+    max_entries: Optional[int] = None,
+    max_member_bytes: int = MAX_OAA_MEMBER_BYTES,
+    max_total_bytes: int = MAX_OAA_TOTAL_UNCOMPRESSED_BYTES,
+    max_ratio: float = MAX_OAA_COMPRESSION_RATIO,
+) -> Tuple[bool, str, str, List[zipfile.ZipInfo]]:
+    """Pre-decompression security validator & canonical root resolver for `.oaa` archives.
+
+    Shared by `inspect_backup`, `verify_snapshot_restore`, and `restore_agent_backup`
+    to eliminate parser differentials (WS2-06) and block decompression bombs BEFORE any
+    decompression or `testzip()` call (WS2-05).
+
+    Returns `(ok, error, root_prefix, file_members)`.
+    """
+    from core.oap_archive import is_safe_archive_relpath
+
+    infolist = zf.infolist()
+    if not infolist:
+        return False, "Archive is empty", "", []
+
+    if max_entries is None:
+        max_entries = MAX_OAA_ENTRIES
+    if len(infolist) > max_entries:
+        return (
+            False,
+            f"Archive entry count ({len(infolist)}) exceeds maximum allowed limit ({max_entries})",
+            "",
+            [],
+        )
+
+    seen_files = set()
+    file_members: List[zipfile.ZipInfo] = []
+    settings_candidates: List[str] = []
+    declared_total_bytes = 0
+
+    for item in infolist:
+        raw_name = item.filename
+        ok_path, path_err = is_safe_archive_relpath(raw_name)
+        if not ok_path:
+            return False, f"Unsafe archive path: {path_err}", "", []
+
+        mode = (item.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            return False, f"Archive symlink not allowed: {raw_name}", "", []
+
+        if item.is_dir():
+            continue
+
+        norm = raw_name.rstrip("/")
+        if norm in seen_files:
+            return False, f"Duplicate archive member detected: {norm}", "", []
+        seen_files.add(norm)
+
+        if item.file_size > max_member_bytes:
+            return (
+                False,
+                f"Archive member '{norm}' declared size ({item.file_size} bytes) "
+                f"exceeds per-member limit ({max_member_bytes} bytes)",
+                "",
+                [],
+            )
+
+        ratio_err = _check_oaa_compression_ratio(norm, item.file_size, item.compress_size, max_ratio)
+        if ratio_err:
+            return False, ratio_err, "", []
+
+        declared_total_bytes += item.file_size
+        if declared_total_bytes > max_total_bytes:
+            return (
+                False,
+                f"Archive declared uncompressed size ({declared_total_bytes} bytes) "
+                f"exceeds total limit ({max_total_bytes} bytes)",
+                "",
+                [],
+            )
+
+        if _is_oaa_settings_candidate(norm):
+            settings_candidates.append(norm)
+
+        file_members.append(item)
+
+    if not file_members:
+        return False, "Archive is empty", "", []
+
+    if len(settings_candidates) == 0:
+        return False, "Archive is missing required settings.json", "", []
+
+    if len(settings_candidates) > 1:
+        return (
+            False,
+            f"Ambiguous archive: multiple settings.json entries detected ({', '.join(sorted(settings_candidates))})",
+            "",
+            [],
+        )
+
+    settings_rel = settings_candidates[0]
+    parts = settings_rel.split("/")
+    if len(parts) > 2:
+        return False, f"Unsupported nested settings.json location: {settings_rel}", "", []
+
+    root_prefix = "" if len(parts) == 1 else f"{parts[0]}/"
+    if root_prefix:
+        for item in file_members:
+            norm = item.filename.rstrip("/")
+            if not norm.startswith(root_prefix):
+                return (
+                    False,
+                    f"Archive member '{norm}' sits outside top-level wrapper '{root_prefix}'",
+                    "",
+                    [],
+                )
+
+    return True, "", root_prefix, file_members
+
+
+def _read_oaa_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int = MAX_OAA_METADATA_BYTES,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Reads an `.oaa` metadata member with a strict actual-byte ceiling (WS2-05)."""
+    chunks: List[bytes] = []
+    total = 0
+    with zf.open(info, mode="r") as src:
+        while True:
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"Archive metadata member '{info.filename}' exceeds maximum allowed size "
+                    f"({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _apply_safe_restored_permissions(out_path: str, external_attr: int) -> None:
+    """Applies safe POSIX permissions without setuid/setgid/sticky/world-write or 0o000 (WS2-09)."""
+    raw_perm = (external_attr >> 16) & 0o775
+    try:
+        os.chmod(out_path, raw_perm | 0o600)
+    except OSError as chmod_err:
+        logging.debug(f"BackupManager: Could not set permissions on {out_path}: {chmod_err}")
+
+
+def _extract_oaa_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    out_path: str,
+    *,
+    max_member_bytes: int = MAX_OAA_MEMBER_BYTES,
+    remaining_total_bytes: int = MAX_OAA_TOTAL_UNCOMPRESSED_BYTES,
+    max_ratio: float = MAX_OAA_COMPRESSION_RATIO,
+    chunk_size: int = 65536,
+) -> int:
+    """Stream-extracts a single `.oaa` member with strict actual-byte caps and safe permissions."""
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    written = 0
+    try:
+        with zf.open(info, mode="r") as src, open(out_path, "wb") as dst:
+            while True:
+                chunk = src.read(chunk_size)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_member_bytes:
+                    raise ValueError(
+                        f"Archive member '{info.filename}' decompressed size exceeds "
+                        f"per-member limit ({max_member_bytes} bytes)"
+                    )
+                if written > remaining_total_bytes:
+                    raise ValueError(
+                        "Archive cumulative decompressed size exceeds maximum allowed limit"
+                    )
+                dst.write(chunk)
+        ratio_err = _check_oaa_compression_ratio(
+            info.filename, written, info.compress_size, max_ratio
+        )
+        if ratio_err:
+            raise ValueError(ratio_err)
+    except Exception:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise
+
+    _apply_safe_restored_permissions(out_path, info.external_attr)
+    return written
 
 
 def to_portable_path(path: str) -> str:
@@ -942,7 +1320,11 @@ def _verify_staged_tier2_engrams(
       - `RuntimeGovernanceGuard.validate_capabilities()` against the agent's capability ceiling
       - Isolated entrypoint/preset smoke validation (`_smoke_validate_engram_dir`, zero sys.modules leak)
     """
-    from core.engram_manager import EngramManager, _smoke_validate_engram_dir
+    from core.engram_manager import (
+        EngramManager,
+        _smoke_validate_engram_dir,
+        _static_security_check_engram_dir,
+    )
     from core.oap_archive import (
         compute_file_sha256,
         parse_checksums,
@@ -1129,13 +1511,21 @@ def _verify_staged_tier2_engrams(
                 verified_count,
             )
 
-        # Canary smoke-validate entrypoints / preset JSON in throwaway namespace
+        # Static AST entrypoint & syntax validation (ZERO in-process code execution — WS2-01)
         try:
             _smoke_validate_engram_dir(eng_path, eng_manifest)
+            _static_security_check_engram_dir(
+                eng_path,
+                eng_manifest,
+                governance=governance,
+                agent_id=agent_ref,
+                tier=EngramTier.AGENT_PRIVATE,
+                settings_manager=restored_settings,
+            )
         except Exception as smoke_exc:
             return (
                 False,
-                f"Bundled Tier 2 Engram '{eid}' failed canary validation: {smoke_exc}",
+                f"Bundled Tier 2 Engram '{eid}' failed static canary validation: {smoke_exc}",
                 verified_count,
             )
 
@@ -1144,10 +1534,27 @@ def _verify_staged_tier2_engrams(
     return True, "", verified_count
 
 
-def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
-                        progress_callback=None, cancel_event=None):
+def create_agent_backup(
+    agent_id,
+    destination_dir=None,
+    agent_manager=None,
+    progress_callback=None,
+    cancel_event=None,
+    *,
+    agent_initiated: bool = False,
+    include_secrets: Optional[bool] = None,
+):
     """Capture coherent participating state under barrier; archive outside it."""
     from core.state_barrier import state_barrier
+
+    if agent_initiated and destination_dir:
+        ok_dest, dest_or_err = is_within_approved_backup_root(destination_dir)
+        if not ok_dest:
+            raise PermissionError(dest_or_err)
+        destination_dir = dest_or_err
+
+    strip_secrets = (not include_secrets) if include_secrets is not None else bool(agent_initiated)
+
     source = paths.get_agent_data_dir(agent_id)
     if not os.path.isdir(source):
         raise FileNotFoundError(f"Agent data directory not found: {source}")
@@ -1165,6 +1572,8 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Backup cancelled during capture")
                     if name in EXCLUDED_FILE_NAMES or name.endswith(tuple(EXCLUDED_FILE_SUFFIXES)) or name.endswith(".lock"):
+                        continue
+                    if strip_secrets and rel_norm == "" and name in AGENT_BACKUP_EXCLUDED_FILES:
                         continue
                     original = os.path.join(directory, name)
                     if os.path.islink(original):
@@ -1196,8 +1605,28 @@ def create_agent_backup(agent_id, destination_dir=None, agent_manager=None,
             capture = {"barrier": "cooperative-state-v1", "captured_at": datetime.now().isoformat(),
                        "external_writers": "must be quiesced; not covered"}
             atomic_json_write(os.path.join(stage, "_state_capture.json"), capture)
-        return _create_agent_backup_from_source(agent_id, destination_dir, agent_manager,
-                                               progress_callback, cancel_event, source_dir=stage)
+
+        # Strip host-bound desktop portal restore tokens from staged settings.json copy (WS6-09)
+        staged_settings_path = os.path.join(stage, "settings.json")
+        if os.path.isfile(staged_settings_path):
+            try:
+                with open(staged_settings_path, "r", encoding="utf-8") as sf:
+                    s_obj = json.load(sf)
+                if _strip_portal_restore_tokens(s_obj):
+                    atomic_json_write(staged_settings_path, s_obj)
+            except Exception as strip_err:
+                logging.debug(f"BackupManager: Skipped portal token stripping on staged settings.json: {strip_err}")
+
+        return _create_agent_backup_from_source(
+            agent_id,
+            destination_dir,
+            agent_manager,
+            progress_callback,
+            cancel_event,
+            source_dir=stage,
+            agent_initiated=agent_initiated,
+            include_secrets=include_secrets,
+        )
 
 
 def _create_agent_backup_from_source(
@@ -1206,7 +1635,10 @@ def _create_agent_backup_from_source(
     agent_manager: Optional[Any] = None,
     progress_callback: Optional[Any] = None,
     cancel_event: Optional[threading.Event] = None,
-    source_dir: Optional[str] = None
+    source_dir: Optional[str] = None,
+    *,
+    agent_initiated: bool = False,
+    include_secrets: Optional[bool] = None,
 ) -> str:
     """
     Creates a single compressed .oaa snapshot of an entire agent directory.
@@ -1217,12 +1649,16 @@ def _create_agent_backup_from_source(
         agent_manager: Optional AgentManager instance.
         progress_callback: Optional callback receiving (filename: str, current_file_index: int, total_files: int)
         cancel_event: Optional threading.Event to cooperatively abort backup execution.
+        agent_initiated: True when triggered by the runtime LLM tool (enforces approved root & excludes secrets).
+        include_secrets: Override secret inclusion (.env / api_keys.json). Defaults to False when agent_initiated=True.
 
     Returns:
         The absolute path to the created .oaa backup file.
     """
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Backup cancelled by request.")
+
+    strip_secrets = (not include_secrets) if include_secrets is not None else bool(agent_initiated)
 
     agent_dir = source_dir or paths.get_agent_data_dir(agent_id)
     if not os.path.exists(agent_dir):
@@ -1239,9 +1675,16 @@ def _create_agent_backup_from_source(
         except Exception:
             agent_name = agent_id
 
-    # Resolve destination directory
-    dest_dir = destination_dir or get_default_backup_location()
-    dest_dir = os.path.expanduser(dest_dir.strip())
+    # Resolve & validate destination directory
+    if agent_initiated:
+        candidate_dest = destination_dir or get_default_backup_location()
+        ok_dest, dest_or_err = is_within_approved_backup_root(candidate_dest)
+        if not ok_dest:
+            raise PermissionError(dest_or_err)
+        dest_dir = dest_or_err
+    else:
+        dest_dir = destination_dir or get_default_backup_location()
+        dest_dir = os.path.realpath(os.path.abspath(os.path.expanduser(dest_dir.strip())))
     os.makedirs(dest_dir, exist_ok=True)
 
     # Clean up any stale staging artifacts from previous interrupted runs
@@ -1269,6 +1712,8 @@ def _create_agent_backup_from_source(
         for file in files:
             if file in EXCLUDED_FILE_NAMES:
                 continue
+            if strip_secrets and rel_norm == "" and file in AGENT_BACKUP_EXCLUDED_FILES:
+                continue
             if any(file.endswith(sfx) for sfx in EXCLUDED_FILE_SUFFIXES):
                 continue
 
@@ -1280,7 +1725,7 @@ def _create_agent_backup_from_source(
 
             eligible_internal_files.append(full_file_path)
 
-    # Discover external flagged targets
+    # Discover external flagged targets (WS2-10: never follow live symlinks)
     eligible_external_files: List[Tuple[str, str]] = []  # (full_path, arcname)
     external_manifest: Dict[str, Any] = {"version": 1, "targets": []}
 
@@ -1290,6 +1735,12 @@ def _create_agent_backup_from_source(
 
         t_path = from_portable_path(target["path"])
         t_type = target.get("type", "file")
+        if os.path.islink(t_path) or not is_safe_external_backup_path(t_path):
+            logging.warning(
+                f"BackupManager: Skipping symlink or unsafe external backup target '{t_path}'."
+            )
+            continue
+
         archive_prefix = f"_external_targets/target_{idx}"
         manifest_entry = {
             "target_id": idx,
@@ -1299,7 +1750,7 @@ def _create_agent_backup_from_source(
         }
 
         if t_type == "file":
-            if os.path.isfile(t_path):
+            if not os.path.islink(t_path) and os.path.isfile(t_path):
                 basename = os.path.basename(t_path)
                 manifest_entry["basename"] = basename
                 arcname = f"{archive_prefix}/{basename}"
@@ -1308,19 +1759,35 @@ def _create_agent_backup_from_source(
             else:
                 logging.warning(f"BackupManager: Flagged file '{t_path}' does not exist during backup, skipping.")
         elif t_type == "directory":
-            if os.path.isdir(t_path):
+            if not os.path.islink(t_path) and os.path.isdir(t_path):
+                real_t_dir = os.path.realpath(t_path)
                 manifest_entry["dir_name"] = os.path.basename(t_path.rstrip("/\\"))
-                for root, dirs, files in os.walk(t_path):
+                for root, dirs, files in os.walk(t_path, followlinks=False):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Backup cancelled by request.")
-                    dirs[:] = [d for d in dirs if d not in EXCLUDED_EXTERNAL_DIR_NAMES]
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if d not in EXCLUDED_EXTERNAL_DIR_NAMES
+                        and not os.path.islink(os.path.join(root, d))
+                    ]
                     for f in files:
                         if f in EXCLUDED_FILE_NAMES:
                             continue
                         fpath = os.path.join(root, f)
-                        if os.path.islink(fpath) and not os.path.exists(fpath):
+                        # Reject ALL symlinks (both live and broken) to prevent secret exfiltration (WS2-10)
+                        if os.path.islink(fpath):
+                            logging.warning(
+                                f"BackupManager: Skipping symlink inside external backup target: '{fpath}'"
+                            )
                             continue
-                        rel = os.path.relpath(fpath, t_path)
+                        real_f = os.path.realpath(fpath)
+                        if not real_f.startswith(real_t_dir + os.sep) or not is_safe_external_backup_path(fpath):
+                            logging.warning(
+                                f"BackupManager: Skipping external file outside target root: '{fpath}'"
+                            )
+                            continue
+                        rel = os.path.relpath(fpath, t_path).replace(os.sep, "/")
                         arcname = f"{archive_prefix}/{rel}"
                         eligible_external_files.append((fpath, arcname))
                 external_manifest["targets"].append(manifest_entry)
@@ -1529,8 +1996,16 @@ def _create_agent_backup_from_source(
             snapshot_manifest["skipped"] = skipped_files
             zip_file.writestr("_snapshot_manifest.json", json.dumps(snapshot_manifest, indent=2))
 
-        # Atomically replace or move into destination
+        # Enforce owner-only 0o600 permissions before and after atomic cutover (WS1-01)
+        try:
+            os.chmod(temp_backup_path, 0o600)
+        except OSError:
+            pass
         os.replace(temp_backup_path, backup_path)
+        try:
+            os.chmod(backup_path, 0o600)
+        except OSError:
+            pass
     except Exception as e:
         if os.path.exists(temp_backup_path):
             try:
@@ -1608,23 +2083,20 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
 
     try:
         with zipfile.ZipFile(backup_path, 'r') as zip_file:
-            namelist = zip_file.namelist()
-            if not namelist:
-                return {"valid": False, "error": "Archive is empty"}
+            ok_zip, zip_err, root_prefix, file_members = _validate_oaa_zip_and_resolve_root(zip_file)
+            if not ok_zip:
+                return {"valid": False, "error": zip_err}
 
-            # Locate settings.json
-            settings_entry = None
-            for name in namelist:
-                norm = name.replace("\\", "/").strip("/")
-                if norm == "settings.json" or norm.endswith("/settings.json"):
-                    settings_entry = name
-                    break
+            member_map = {m.filename.rstrip("/"): m for m in file_members}
+            settings_key = f"{root_prefix}settings.json"
+            settings_info = member_map.get(settings_key)
+            if not settings_info:
+                return {"valid": False, "error": "Archive is missing required settings.json"}
 
-            if not settings_entry:
-                return {"valid": False, "error": "Archive does not contain settings.json"}
-
-            with zip_file.open(settings_entry) as f:
-                settings_data = json.load(f)
+            settings_raw = _read_oaa_member_bounded(
+                zip_file, settings_info, max_bytes=MAX_OAA_METADATA_BYTES
+            )
+            settings_data = json.loads(settings_raw.decode("utf-8"))
 
             agent_info = settings_data.get("core", {}).get("agent", {})
             uid = agent_info.get("uid", "")
@@ -1635,31 +2107,31 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
             if not uid:
                 return {"valid": False, "error": "settings.json is missing core.agent.uid"}
 
-            # Check for _external_manifest.json
+            # Check for _external_manifest.json at the canonical archive root
             external_manifest = None
-            for entry_name in namelist:
-                norm = entry_name.replace("\\", "/").strip("/")
-                if norm == "_external_manifest.json" or norm.endswith("/_external_manifest.json"):
-                    try:
-                        with zip_file.open(entry_name) as mf:
-                            external_manifest = json.load(mf)
-                    except Exception:
-                        pass
-                    break
+            ext_info = member_map.get(f"{root_prefix}_external_manifest.json")
+            if ext_info is not None:
+                try:
+                    ext_raw = _read_oaa_member_bounded(
+                        zip_file, ext_info, max_bytes=MAX_OAA_METADATA_BYTES
+                    )
+                    external_manifest = json.loads(ext_raw.decode("utf-8"))
+                except Exception:
+                    pass
 
-            # Check for _snapshot_manifest.json (v3/v4 metadata)
+            # Check for _snapshot_manifest.json (v3/v4 metadata) at the canonical archive root
             snap_manifest = None
-            for entry_name in namelist:
-                norm = entry_name.replace("\\", "/").strip("/")
-                if norm == "_snapshot_manifest.json" or norm.endswith("/_snapshot_manifest.json"):
-                    try:
-                        with zip_file.open(entry_name) as smf:
-                            snap_manifest = json.load(smf)
-                    except Exception:
-                        pass
-                    break
+            snap_info = member_map.get(f"{root_prefix}_snapshot_manifest.json")
+            if snap_info is not None:
+                try:
+                    snap_raw = _read_oaa_member_bounded(
+                        zip_file, snap_info, max_bytes=MAX_OAA_METADATA_BYTES
+                    )
+                    snap_manifest = json.loads(snap_raw.decode("utf-8"))
+                except Exception:
+                    pass
 
-            ext_targets = external_manifest.get("targets", []) if external_manifest else []
+            ext_targets = external_manifest.get("targets", []) if isinstance(external_manifest, dict) else []
 
             return {
                 "valid": True,
@@ -1667,7 +2139,7 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
                 "name": name,
                 "archetype": archetype,
                 "creation_date": creation_date,
-                "file_count": len(namelist),
+                "file_count": len(file_members),
                 "archive_size": os.path.getsize(backup_path),
                 "settings": settings_data,
                 "external_targets": ext_targets,
@@ -1682,18 +2154,26 @@ def inspect_backup(backup_path: str) -> Dict[str, Any]:
 
 def restore_agent_backup(
     backup_path: str,
-    agent_manager: Optional[Any] = None
+    agent_manager: Optional[Any] = None,
+    *,
+    restore_external_targets: bool = False,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     Restores an agent from an .oaa backup archive.
 
-    If the agent's UID matches an existing agent, performs a rollback restore
-    (fully deleting all existing stateful files before extracting).
+    If the agent's UID matches an existing agent, performs an atomic rollback restore
+    (renaming live state to a recoverable sibling backup before cutover under `state_barrier`).
     Otherwise, restores the agent as a new instance.
+
+    External targets (`_external_targets/`) are NOT extracted to host `~` by default
+    (`restore_external_targets=False` — WS2-02). When explicitly opted in, external writes
+    are strictly validated and deferred until AFTER staging validation and atomic cutover succeed.
 
     Returns:
         Tuple of (success: bool, message: str, details: dict)
     """
+    from core.state_barrier import state_barrier
+
     if agent_manager is None:
         from core.agent_manager import AgentManager
         agent_manager = AgentManager()
@@ -1725,58 +2205,53 @@ def restore_agent_backup(
 
     try:
         os.makedirs(staging_dir, exist_ok=True)
+        real_staging = os.path.realpath(staging_dir)
 
-        # Extract archive contents into staging directory first (canary restore)
+        external_manifest = None
+        pending_external_writes: List[Tuple[str, str]] = []  # (zip_member_filename, validated_out_path)
+        restored_ext_target_ids = set()
+
+        # Extract internal archive contents into staging directory first (canary restore)
         with zipfile.ZipFile(backup_path, 'r') as zip_file:
-            # Check if there is a common root directory prefix in the zip
-            namelist = [n.replace("\\", "/") for n in zip_file.namelist()]
+            ok_zip, zip_err, settings_prefix, file_members = _validate_oaa_zip_and_resolve_root(zip_file)
+            if not ok_zip:
+                raise RuntimeError(zip_err)
 
-            # Find the path prefix of settings.json
-            settings_prefix = ""
-            for n in namelist:
-                if n == "settings.json":
-                    settings_prefix = ""
-                    break
-                elif n.endswith("/settings.json"):
-                    settings_prefix = n[:-len("settings.json")]
-                    break
-
-            # Find _external_manifest.json if present
-            external_manifest = None
-            for n in namelist:
-                norm = n.strip("/")
-                if norm == "_external_manifest.json" or norm.endswith("/_external_manifest.json"):
-                    try:
-                        with zip_file.open(n) as mf:
-                            external_manifest = json.load(mf)
-                    except Exception as me:
-                        logging.warning(f"BackupManager: Could not read _external_manifest.json: {me}")
-                    break
+            member_map = {m.filename.rstrip("/"): m for m in file_members}
+            ext_info = member_map.get(f"{settings_prefix}_external_manifest.json")
+            if ext_info is not None:
+                try:
+                    ext_raw = _read_oaa_member_bounded(
+                        zip_file, ext_info, max_bytes=MAX_OAA_METADATA_BYTES
+                    )
+                    external_manifest = json.loads(ext_raw.decode("utf-8"))
+                except Exception as me:
+                    logging.warning(f"BackupManager: Could not read _external_manifest.json: {me}")
 
             ext_target_map = {}
-            if external_manifest and "targets" in external_manifest:
+            if isinstance(external_manifest, dict) and isinstance(external_manifest.get("targets"), list):
                 for t in external_manifest["targets"]:
-                    prefix = t.get("archive_prefix", "").strip("/")
-                    if prefix:
-                        ext_target_map[prefix] = t
+                    if isinstance(t, dict):
+                        prefix = str(t.get("archive_prefix", "")).strip("/")
+                        if prefix:
+                            ext_target_map[prefix] = t
 
-            for member in zip_file.infolist():
-                norm_name = member.filename.replace("\\", "/")
-
-                # Strip prefix if needed
+            extracted_total_bytes = 0
+            for member in file_members:
+                norm_name = member.filename.rstrip("/")
                 if settings_prefix and norm_name.startswith(settings_prefix):
                     rel_name = norm_name[len(settings_prefix):]
                 else:
                     rel_name = norm_name
 
-                if not rel_name or rel_name.endswith("/"):
+                if not rel_name or rel_name == "_external_manifest.json":
                     continue
 
-                if rel_name == "_external_manifest.json":
-                    continue
-
-                # Check if this member is an external target
+                # Defer _external_targets/ writes until AFTER staging validation & cutover succeed (WS2-02)
                 if rel_name.startswith("_external_targets/"):
+                    if not restore_external_targets:
+                        continue
+
                     matched_target = None
                     matched_prefix = None
                     for pfx, tgt in ext_target_map.items():
@@ -1795,61 +2270,53 @@ def restore_agent_backup(
 
                     if target_type == "directory":
                         sub_rel = rel_name[len(matched_prefix) + 1:]
-                        out_path = os.path.abspath(os.path.join(dest_base, sub_rel))
-                        # Prevent Zip Slip / escaping dest_base
+                        out_path = os.path.abspath(os.path.join(dest_base, *sub_rel.split("/")))
                         if not (out_path == dest_base or out_path.startswith(dest_base + os.sep)):
                             logging.warning(f"BackupManager: Skipping unsafe path {member.filename} escaping {dest_base}")
                             continue
                     else:  # file
                         out_path = dest_base
 
-                    # Prevent writing to disallowed system directories and sensitive user paths
                     if not is_safe_external_backup_path(out_path):
                         logging.warning(f"BackupManager: Skipping restoration to disallowed or unsafe path: {out_path}")
                         continue
 
-                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                    with zip_file.open(member) as src, open(out_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-
-                    attr = (member.external_attr >> 16) & 0xFFFF
-                    if attr:
-                        try:
-                            os.chmod(out_path, attr)
-                        except Exception as chmod_err:
-                            logging.debug(f"BackupManager: Could not set permissions on {out_path}: {chmod_err}")
+                    pending_external_writes.append((member.filename, out_path))
+                    restored_ext_target_ids.add(matched_target.get("target_id", matched_prefix))
                     continue
 
                 # Ensure safe target path for internal state files inside staging_dir
-                out_path = os.path.abspath(os.path.join(staging_dir, rel_name))
-                abs_staging = os.path.abspath(staging_dir)
-                if not (out_path == abs_staging or out_path.startswith(abs_staging + os.sep)):
+                out_path = os.path.realpath(os.path.join(real_staging, *rel_name.split("/")))
+                if not out_path.startswith(real_staging + os.sep):
                     logging.warning(f"BackupManager: Skipping unsafe archive path {member.filename}")
                     continue
 
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                with zip_file.open(member) as src, open(out_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-
-                # Restore POSIX file permissions if available in member external_attr
-                attr = (member.external_attr >> 16) & 0xFFFF
-                if attr:
-                    try:
-                        os.chmod(out_path, attr)
-                    except Exception as chmod_err:
-                        logging.debug(f"BackupManager: Could not set permissions on {out_path}: {chmod_err}")
+                remaining = MAX_OAA_TOTAL_UNCOMPRESSED_BYTES - extracted_total_bytes
+                written = _extract_oaa_member_bounded(
+                    zip_file,
+                    member,
+                    out_path,
+                    max_member_bytes=MAX_OAA_MEMBER_BYTES,
+                    remaining_total_bytes=remaining,
+                    max_ratio=MAX_OAA_COMPRESSION_RATIO,
+                )
+                extracted_total_bytes += written
 
         # Ensure .env exists in staging
         env_path = os.path.join(staging_dir, ".env")
         if not os.path.exists(env_path):
             with open(env_path, "w") as f:
                 f.write("")
+            try:
+                os.chmod(env_path, 0o600)
+            except OSError:
+                pass
 
         # Ensure settings.json was successfully extracted into staging before proceeding
         if not os.path.exists(os.path.join(staging_dir, "settings.json")):
             raise RuntimeError("Restoration staging validation failed: settings.json missing from extracted files")
 
-        # Canary-verify bundled Tier 2 Engrams inside staging_dir before touching live state
+        # Static AST canary-verify bundled Tier 2 Engrams inside staging_dir before touching live state
         staged_manifest = None
         staged_manifest_path = os.path.join(staging_dir, "_snapshot_manifest.json")
         if os.path.isfile(staged_manifest_path):
@@ -1885,7 +2352,8 @@ def restore_agent_backup(
                 notif_payload,
             )
 
-        # BP4: Teardown & Cutover — only executed after successful extraction and verification into staging
+        # BP4 / WS2-04: Atomic teardown & cutover under state_barrier with recoverable rollback backup
+        backup_old_dir: Optional[str] = None
         if is_rollback:
             if hasattr(agent_manager, 'orchestrators') and target_agent_id in agent_manager.orchestrators:
                 orch = agent_manager.orchestrators.pop(target_agent_id)
@@ -1895,16 +2363,64 @@ def restore_agent_backup(
                 except Exception as shutdown_err:
                     logging.warning(f"BackupManager: Warning during agent shutdown: {shutdown_err}")
 
-            if os.path.exists(target_dir):
-                logging.info(f"BackupManager: Fully deleting existing agent state at {target_dir} before cutover...")
-                shutil.rmtree(target_dir, ignore_errors=True)
-
         from core.settings_manager import SettingsManager
         SettingsManager.remove_instance(target_agent_id)
 
-        os.replace(staging_dir, target_dir)
+        os.makedirs(os.path.dirname(os.path.abspath(target_dir)), exist_ok=True)
+        if os.path.exists(target_dir):
+            backup_old_dir = os.path.abspath(target_dir + f".rollback_old_{uuid.uuid4().hex[:8]}")
+            moved_old = False
+            with state_barrier(target_dir):
+                try:
+                    os.replace(target_dir, backup_old_dir)
+                    moved_old = True
+                    os.replace(staging_dir, target_dir)
+                except Exception:
+                    if moved_old and os.path.exists(backup_old_dir):
+                        if os.path.exists(target_dir):
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                        try:
+                            os.replace(backup_old_dir, target_dir)
+                        except OSError as restore_err:
+                            logging.error(
+                                f"BackupManager: Failed to restore rollback backup '{backup_old_dir}': {restore_err}"
+                            )
+                    raise
+            # Cutover succeeded and barrier lock released — safe to remove old state backup
+            if backup_old_dir and os.path.exists(backup_old_dir):
+                shutil.rmtree(backup_old_dir, ignore_errors=True)
+        else:
+            os.replace(staging_dir, target_dir)
 
-        ext_count = len(external_manifest.get("targets", [])) if external_manifest else 0
+        # Deferred external target extraction: ONLY runs after atomic cutover succeeds (WS2-02)
+        if restore_external_targets and pending_external_writes:
+            with zipfile.ZipFile(backup_path, 'r') as zip_file:
+                ext_extracted_bytes = 0
+                for member_name, out_path in pending_external_writes:
+                    if not is_safe_external_backup_path(out_path):
+                        logging.warning(
+                            f"BackupManager: Skipping deferred restoration to unsafe path: {out_path}"
+                        )
+                        continue
+                    member = zip_file.getinfo(member_name)
+                    remaining = MAX_OAA_TOTAL_UNCOMPRESSED_BYTES - ext_extracted_bytes
+                    written = _extract_oaa_member_bounded(
+                        zip_file,
+                        member,
+                        out_path,
+                        max_member_bytes=MAX_OAA_MEMBER_BYTES,
+                        remaining_total_bytes=remaining,
+                        max_ratio=MAX_OAA_COMPRESSION_RATIO,
+                    )
+                    ext_extracted_bytes += written
+
+        total_ext_targets = (
+            len(external_manifest.get("targets", []))
+            if isinstance(external_manifest, dict) and isinstance(external_manifest.get("targets"), list)
+            else 0
+        )
+        ext_count = len(restored_ext_target_ids) if restore_external_targets else 0
+        ext_skipped = total_ext_targets - ext_count
         details = {
             "agent_id": target_agent_id,
             "is_rollback": is_rollback,
@@ -1912,6 +2428,7 @@ def restore_agent_backup(
             "name": agent_name,
             "target_dir": target_dir,
             "external_targets_restored": ext_count,
+            "external_targets_skipped": ext_skipped,
             "bundled_tier2_restored": bundled_t2_count,
             "restore_warnings": restore_warnings,
             "waking_notification": waking_notification,
@@ -1921,6 +2438,8 @@ def restore_agent_backup(
         msg = f"Agent '{agent_name}' ({uid}) was successfully {action_word}."
         if ext_count > 0:
             msg += f" (Restored {ext_count} external backup target(s))."
+        elif ext_skipped > 0:
+            msg += f" ({ext_skipped} external target(s) skipped by default)."
         if restore_warnings:
             msg += f" Warning: {len(restore_warnings)} required Tier 1 Engram(s) missing or mismatched."
         logging.info(f"BackupManager: {msg}")
@@ -1937,40 +2456,80 @@ def restore_agent_backup(
                 pass
 
 
-def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) -> dict:
+def verify_snapshot_restore(
+    backup_path: str,
+    target_dir: Optional[str] = None,
+    *,
+    max_entries: Optional[int] = None,
+    max_member_bytes: int = MAX_OAA_MEMBER_BYTES,
+    max_total_bytes: int = MAX_OAA_TOTAL_UNCOMPRESSED_BYTES,
+    max_ratio: float = MAX_OAA_COMPRESSION_RATIO,
+) -> dict:
     """
     M3 & BP3: Test restores a .oaa backup snapshot into target_dir (or isolated temp dir)
     to verify archive integrity, required inventory completeness, SQLite database consistency,
     and JSON state validity.
+
+    Enforces:
+      - Pre-decompression bomb & path validation + canonical root resolution (WS2-05 / WS2-06)
+      - Bounded streaming extraction with CRC-32 validation & safe permissions (WS2-05 / WS2-09)
+      - Strict manifest path containment + `_external_targets/` SHA-256 verification (WS2-02 / WS2-06)
+      - Pure static AST validation for bundled Tier 2 Engrams (NEVER executes Python — WS2-01)
     """
+    from core.oap_archive import is_safe_archive_relpath
+
     if not os.path.exists(backup_path):
         return {"valid": False, "error": f"Backup file not found: {backup_path}"}
 
     use_temp = target_dir is None
     extract_dir = target_dir or tempfile.mkdtemp(prefix="openamity_verify_restore_")
     try:
-        with zipfile.ZipFile(backup_path, 'r') as zf:
-            bad_crc = zf.testzip()
-            if bad_crc:
-                return {"valid": False, "error": f"Corrupt archive CRC in {bad_crc}"}
-            archive_names = []
-            for item in zf.infolist():
-                name = item.filename.replace("\\", "/")
-                if name.startswith("/") or ".." in name.split("/") or ":" in name.split("/")[0]:
-                    return {"valid": False, "error": f"Unsafe archive path: {name}"}
-                if stat.S_ISLNK(item.external_attr >> 16):
-                    return {"valid": False, "error": f"Archive symlink not allowed: {name}"}
-                if not item.is_dir(): archive_names.append(name)
-            if len(archive_names) != len(set(archive_names)):
-                return {"valid": False, "error": "Duplicate archive members"}
-            zf.extractall(extract_dir)
+        os.makedirs(extract_dir, exist_ok=True)
+        real_extract = os.path.realpath(extract_dir)
+        archive_names: List[str] = []
+        root_prefix = ""
 
-        # Check for top-level folder wrapper if present
-        actual_root = extract_dir
-        for root, dirs, files in os.walk(extract_dir):
-            if "settings.json" in files:
-                actual_root = root
-                break
+        with zipfile.ZipFile(backup_path, 'r') as zf:
+            ok_zip, zip_err, root_prefix, file_members = _validate_oaa_zip_and_resolve_root(
+                zf,
+                max_entries=max_entries,
+                max_member_bytes=max_member_bytes,
+                max_total_bytes=max_total_bytes,
+                max_ratio=max_ratio,
+            )
+            if not ok_zip:
+                return {"valid": False, "error": zip_err}
+
+            extracted_total = 0
+            for item in file_members:
+                norm_name = item.filename.rstrip("/")
+                archive_names.append(norm_name)
+                out_path = os.path.realpath(os.path.join(real_extract, *norm_name.split("/")))
+                if not out_path.startswith(real_extract + os.sep):
+                    return {"valid": False, "error": f"Unsafe archive path escaping extract root: {norm_name}"}
+                remaining = max_total_bytes - extracted_total
+                try:
+                    written = _extract_oaa_member_bounded(
+                        zf,
+                        item,
+                        out_path,
+                        max_member_bytes=max_member_bytes,
+                        remaining_total_bytes=remaining,
+                        max_ratio=max_ratio,
+                    )
+                except zipfile.BadZipFile as crc_exc:
+                    return {"valid": False, "error": f"Corrupt archive CRC in {norm_name}: {crc_exc}"}
+                except ValueError as lim_exc:
+                    return {"valid": False, "error": str(lim_exc)}
+                extracted_total += written
+
+        # Canonical root matching inspect_backup() and restore_agent_backup() (WS2-06)
+        actual_root = (
+            os.path.join(real_extract, *root_prefix.rstrip("/").split("/"))
+            if root_prefix
+            else real_extract
+        )
+        real_actual_root = os.path.realpath(actual_root)
 
         # Verify ALL discovered SQLite databases (*.db, *.sqlite*)
         dbs_checked = 0
@@ -2013,8 +2572,23 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                     m_data = json.load(mf)
                 manifest_version = m_data.get("manifest_version")
                 file_hashes = m_data.get("file_hashes", {})
+                if not isinstance(file_hashes, dict):
+                    return {"valid": False, "error": "Invalid file_hashes in _snapshot_manifest.json"}
                 for rel_path, expected_hash in file_hashes.items():
-                    extracted_file = os.path.join(actual_root, rel_path)
+                    ok_rel, rel_err = is_safe_archive_relpath(rel_path)
+                    if not ok_rel:
+                        return {
+                            "valid": False,
+                            "error": f"Unsafe path in snapshot manifest file_hashes: {rel_err}",
+                        }
+                    extracted_file = os.path.realpath(
+                        os.path.join(real_actual_root, *rel_path.split("/"))
+                    )
+                    if not extracted_file.startswith(real_actual_root + os.sep):
+                        return {
+                            "valid": False,
+                            "error": f"Manifest path escapes archive root: {rel_path}",
+                        }
                     if not os.path.exists(extracted_file):
                         return {"valid": False, "error": f"Manifest file missing from extraction: {rel_path}"}
                     hasher = hashlib.sha256()
@@ -2025,11 +2599,11 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                                 break
                             hasher.update(chunk)
                     actual_hash = hasher.hexdigest()
-                    if actual_hash != expected_hash:
+                    if not isinstance(expected_hash, str) or not hmac.compare_digest(actual_hash, expected_hash):
                         return {"valid": False, "error": f"Cryptographic checksum mismatch for {rel_path}"}
                     hashes_verified += 1
 
-                # BP3 / v4: Check required inventory defined in manifest (v3 & v4 compatible)
+                # BP3 / v4 / WS2-02: Check required inventory AND include _external_targets/ in inventory check
                 required_inventory = set(m_data.get("required_inventory", [])) | {"settings.json"}
                 if (m_data.get("manifest_version") or 0) >= 3:
                     with open(os.path.join(actual_root, "settings.json"), encoding="utf-8") as sf:
@@ -2037,17 +2611,30 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                         uid = restored_settings.get("core", {}).get("agent", {}).get("uid")
                     if not is_valid_agent_uid(uid):
                         return {"valid": False, "error": "Invalid agent UID in settings.json"}
-                    wrapper = os.path.relpath(actual_root, extract_dir)
-                    prefix = "" if wrapper == "." else wrapper.replace(os.sep, "/") + "/"
-                    actual_files = {name[len(prefix):] for name in archive_names
-                                    if name.startswith(prefix) and name[len(prefix):] not in
-                                    ("_snapshot_manifest.json", "_external_manifest.json") and
-                                    not name[len(prefix):].startswith("_external_targets/")}
-                    if actual_files != {name for name in file_hashes if not name.startswith("_external_targets/")}:
+                    actual_files = {
+                        name[len(root_prefix):]
+                        for name in archive_names
+                        if name.startswith(root_prefix)
+                        and name[len(root_prefix):] not in ("_snapshot_manifest.json", "_external_manifest.json")
+                    }
+                    if actual_files != set(file_hashes.keys()):
                         return {"valid": False, "error": "Archive contents differ from manifest inventory"}
                 missing_required = []
                 for req_item in required_inventory:
-                    req_path = os.path.join(actual_root, req_item)
+                    ok_req, req_err = is_safe_archive_relpath(req_item)
+                    if not ok_req:
+                        return {
+                            "valid": False,
+                            "error": f"Unsafe path in snapshot manifest required_inventory: {req_err}",
+                        }
+                    req_path = os.path.realpath(
+                        os.path.join(real_actual_root, *req_item.split("/"))
+                    )
+                    if not req_path.startswith(real_actual_root + os.sep):
+                        return {
+                            "valid": False,
+                            "error": f"Required inventory path escapes archive root: {req_item}",
+                        }
                     if not os.path.exists(req_path) or os.path.getsize(req_path) == 0:
                         missing_required.append(req_item)
                 if missing_required:

@@ -14,8 +14,9 @@ class SubagentSkill(Tool):
         "do not share context, and are not persistent. They default to cheap 'light' models. "
         "Use this to parallelize research, offload isolated thinking, or delegate scoped file tasks. "
         "When a subagent finishes, its response will be added to your context via a [System Feedback] message. "
-        "Subagents only have access to DateTime/WebSearch tools, plus optional File_read/File_edit access "
-        "strictly limited to paths you permit via allowed_files."
+        "Subagents only have access to DateTime and read-only Browser web tools "
+        "(Browser_search, Browser_view_page, Browser_download_image), plus optional "
+        "File_read/File_edit access strictly limited to paths you permit via allowed_files."
     )
     commands = ["spawn", "message", "dispose", "status"]
 

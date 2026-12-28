@@ -94,6 +94,7 @@ PROVIDER_MODELS = {
             "gemini-flash-lite-latest",
             "Custom..."
         ],
+        "default_powerful_model": "gemini-3.1-pro-preview",
         "default_model": "gemini-3.8-flash",
         "default_light_model": "gemini-3.5-flash-lite"
     },
@@ -109,6 +110,7 @@ PROVIDER_MODELS = {
             "claude-sonnet-5",
             "Custom..."
         ],
+        "default_powerful_model": "claude-opus-5-5",
         "default_model": "claude-fable-5-1",
         "default_light_model": "claude-haiku-4-5"
     },
@@ -125,6 +127,7 @@ PROVIDER_MODELS = {
             "gpt-5.6-luna",
             "Custom..."
         ],
+        "default_powerful_model": "gpt-6-astra",
         "default_model": "gpt-6-astra",
         "default_light_model": "gpt-6-luna"
     },
@@ -141,6 +144,7 @@ PROVIDER_MODELS = {
             "deepseek-chat",
             "Custom..."
         ],
+        "default_powerful_model": "deepseek-v4-pro",
         "default_model": "deepseek-v4-pro",
         "default_light_model": "deepseek-flash"
     },
@@ -174,6 +178,7 @@ PROVIDER_MODELS = {
             "openrouter/free",
             "Custom..."
         ],
+        "default_powerful_model": "anthropic/claude-3.7-sonnet",
         "default_model": "MiMo-V2.6-Pro",
         "default_light_model": "gpt-6-luna"
     }
@@ -963,6 +968,7 @@ class MediaAccordionCard(AccordionCard):
 class SettingsPanelWidget(QWidget):
     close_requested = Signal()
     wizard_finished = Signal()
+    wizard_cancelled = Signal()
     settings_saved = Signal()
     oauth_finished = Signal(bool, str, str)
     agent_restored = Signal(str, bool)
@@ -972,10 +978,14 @@ class SettingsPanelWidget(QWidget):
     openrouter_models_fetched = Signal(object, object)
     provider_models_fetched = Signal(str, object, object)
     openrouter_image_models_fetched = Signal(object, object)
+    gemini_image_models_fetched = Signal(object, object)
+    gemini_voice_models_fetched = Signal(object, object)
+    piper_voice_models_fetched = Signal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.wizard_mode = False
+        self.wizard_cancel_allowed = False
         self.oauth_finished.connect(self._handle_oauth_result)
         self.whatsapp_status_updated.connect(self._on_whatsapp_status_updated)
         self.sample_synth_ready.connect(self._play_temp_sample_file)
@@ -983,7 +993,11 @@ class SettingsPanelWidget(QWidget):
         self.openrouter_models_fetched.connect(self._on_openrouter_models_fetched)
         self.provider_models_fetched.connect(self._on_provider_models_fetched)
         self.openrouter_image_models_fetched.connect(self._on_openrouter_image_models_fetched)
+        self.gemini_image_models_fetched.connect(self._on_gemini_image_models_fetched)
+        self.gemini_voice_models_fetched.connect(self._on_gemini_voice_models_fetched)
+        self.piper_voice_models_fetched.connect(self._on_piper_voice_models_fetched)
         self._openrouter_models_list = self._load_cached_openrouter_models()
+        self._openrouter_powerful_models_list = list(self._openrouter_models_list)
         self._openrouter_light_models_list = list(self._openrouter_models_list)
         self._openrouter_image_models_list = self._load_cached_openrouter_image_models()
         self._temp_sample_files = []
@@ -997,6 +1011,7 @@ class SettingsPanelWidget(QWidget):
         self.save_buttons = []
         self.close_buttons = []
         self.back_buttons = []
+        self.cancel_buttons = []
         self.preset_cards = {}
         self.voice_cards = {}
         self.media_cards = {}
@@ -1041,6 +1056,27 @@ class SettingsPanelWidget(QWidget):
         elif status == "waiting":
             self.ui_qr_code.setPixmap(QPixmap())
             self.ui_qr_code.setText("[Waiting for QR...]")
+        elif status == "autostart":
+            # WS7-06: Mutate settings & reload skills strictly on the Qt main thread
+            try:
+                from core.whatsapp_daemon import WhatsAppDaemon
+                aid = payload or (self.settings.agent_id if hasattr(self, "settings") and self.settings else None)
+                if self.agent_manager and aid:
+                    orch = self.agent_manager.get_orchestrator(aid)
+                    if orch and hasattr(orch, "cerebrum") and "WhatsApp" not in orch.cerebrum.tools:
+                        if self.settings:
+                            self.settings.set("core.tools.whatsapp", True)
+                        orch.cerebrum.reload_skills()
+                    daemon = WhatsAppDaemon.get_instance(aid)
+                    if daemon and getattr(daemon, "is_downloading_chrome", False):
+                        self.ui_qr_code.setPixmap(QPixmap())
+                        self.ui_qr_code.setText("[Downloading WhatsApp\nBrowser Engine...]")
+                        return
+                self.ui_qr_code.setPixmap(QPixmap())
+                self.ui_qr_code.setText("[Waiting for QR...]")
+            except Exception:
+                self.ui_qr_code.setPixmap(QPixmap())
+                self.ui_qr_code.setText("[WhatsApp Bridge Not Running]")
         elif status == "offline":
             self.ui_qr_code.setPixmap(QPixmap())
             self.ui_qr_code.setText("[WhatsApp Bridge Not Running]")
@@ -1069,7 +1105,12 @@ class SettingsPanelWidget(QWidget):
                     return
 
                 port = WhatsAppDaemon.get_port_for_agent(agent_id)
-                res = requests.get(f"http://localhost:{port}/status", timeout=1)
+                headers = WhatsAppDaemon.get_auth_headers(agent_id)
+                res = requests.get(
+                    f"http://localhost:{port}/status",
+                    headers=headers,
+                    timeout=1,
+                )
                 if res.status_code == 200:
                     data = res.json()
                     if data.get("ready"):
@@ -1084,18 +1125,11 @@ class SettingsPanelWidget(QWidget):
                 # If the user just toggled WhatsApp on in the Social Accounts panel and the bridge
                 # hasn't been started yet, auto-start it via the agent's orchestrator so the QR code appears.
                 try:
-                    from core.whatsapp_daemon import WhatsAppDaemon
                     if self.agent_manager and agent_id:
                         orch = self.agent_manager.get_orchestrator(agent_id)
                         if orch and hasattr(orch, "cerebrum") and "WhatsApp" not in orch.cerebrum.tools:
-                            if self.settings:
-                                self.settings.set("core.tools.whatsapp", True)
-                            orch.cerebrum.reload_skills()
-                            daemon = WhatsAppDaemon.get_instance(agent_id)
-                            if daemon and getattr(daemon, "is_downloading_chrome", False):
-                                self.whatsapp_status_updated.emit("downloading", "")
-                            else:
-                                self.whatsapp_status_updated.emit("waiting", "")
+                            # WS7-06: Defer settings mutation & reload_skills() to the Qt main thread
+                            self.whatsapp_status_updated.emit("autostart", str(agent_id))
                             return
                 except Exception:
                     pass
@@ -1374,6 +1408,13 @@ class SettingsPanelWidget(QWidget):
         layout.addWidget(scroll, 1)
 
         btn_layout = QHBoxLayout()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("settingsCancelBtn")
+        cancel_btn.setMinimumWidth(100)
+        cancel_btn.clicked.connect(self.on_cancel_clicked)
+        cancel_btn.setVisible(False)
+        btn_layout.addWidget(cancel_btn)
+
         back_btn = QPushButton("Back")
         back_btn.setObjectName("settingsBackBtn")
         back_btn.setMinimumWidth(100)
@@ -1388,6 +1429,7 @@ class SettingsPanelWidget(QWidget):
         btn_layout.addWidget(save_btn)
         layout.addLayout(btn_layout)
 
+        self.cancel_buttons.append(cancel_btn)
         self.back_buttons.append(back_btn)
         self.save_buttons.append(save_btn)
 
@@ -1656,8 +1698,33 @@ class SettingsPanelWidget(QWidget):
         card_piper.body_layout.addWidget(guide_piper)
 
         card_piper.body_layout.addWidget(QLabel("Piper Voice Model:"))
+        piper_model_row = QHBoxLayout()
+        piper_model_row.setSpacing(6)
+        self.ui_voice_piper_model = QComboBox()
+        self.configure_combobox(self.ui_voice_piper_model)
+        self.ui_voice_piper_model.addItems(self._load_cached_piper_voice_models())
+        piper_model_row.addWidget(self.ui_voice_piper_model, 1)
+
+        self.ui_voice_piper_fetch_btn = QPushButton("🔄")
+        self.ui_voice_piper_fetch_btn.setObjectName("iconBtn")
+        self.ui_voice_piper_fetch_btn.setFixedSize(32, 32)
+        self.ui_voice_piper_fetch_btn.setCursor(Qt.PointingHandCursor)
+        self.ui_voice_piper_fetch_btn.setToolTip("Fetch and refresh the list of available voice models from Piper")
+        self.ui_voice_piper_fetch_btn.clicked.connect(self._fetch_piper_voice_models)
+        piper_model_row.addWidget(self.ui_voice_piper_fetch_btn)
+        card_piper.body_layout.addLayout(piper_model_row)
+
+        self.ui_voice_piper_fetch_status = QLabel("")
+        self.ui_voice_piper_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
+        card_piper.body_layout.addWidget(self.ui_voice_piper_fetch_status)
+
         self.ui_fallback_voice = QLineEdit()
+        self.ui_fallback_voice.setPlaceholderText("Enter custom Piper voice model identifier (e.g. en_GB-cori-high)...")
+        self.ui_fallback_voice.setVisible(False)
         card_piper.body_layout.addWidget(self.ui_fallback_voice)
+        self._syncing_piper_voice = False
+        self.ui_voice_piper_model.currentTextChanged.connect(self._on_piper_model_combo_changed)
+        self.ui_fallback_voice.textChanged.connect(self._on_piper_fallback_text_changed)
         card_piper.body_layout.addWidget(self.create_tip(
             "To find more Piper TTS voice model strings go to: <a href='https://rhasspy.github.io/piper-samples/#en_GB-cori-high'>Piper Samples</a>"))
         card_piper.clicked.connect(lambda: self._select_voice_provider("piper"))
@@ -1688,6 +1755,35 @@ class SettingsPanelWidget(QWidget):
         guide_gemini.setWordWrap(True)
         guide_gemini.setStyleSheet("background-color: transparent;")
         card_gemini.body_layout.addWidget(guide_gemini)
+
+        card_gemini.body_layout.addSpacing(6)
+        card_gemini.body_layout.addWidget(QLabel("Gemini TTS Model:"))
+        gemini_tts_model_row = QHBoxLayout()
+        gemini_tts_model_row.setSpacing(6)
+        self.ui_voice_gemini_model = QComboBox()
+        self.configure_combobox(self.ui_voice_gemini_model)
+        self.ui_voice_gemini_model.addItems(self._load_cached_gemini_voice_models())
+        gemini_tts_model_row.addWidget(self.ui_voice_gemini_model, 1)
+
+        self.ui_voice_gemini_fetch_btn = QPushButton("🔄")
+        self.ui_voice_gemini_fetch_btn.setObjectName("iconBtn")
+        self.ui_voice_gemini_fetch_btn.setFixedSize(32, 32)
+        self.ui_voice_gemini_fetch_btn.setCursor(Qt.PointingHandCursor)
+        self.ui_voice_gemini_fetch_btn.setToolTip("Fetch and refresh the list of available voice models from Gemini")
+        self.ui_voice_gemini_fetch_btn.clicked.connect(self._fetch_gemini_voice_models)
+        gemini_tts_model_row.addWidget(self.ui_voice_gemini_fetch_btn)
+        card_gemini.body_layout.addLayout(gemini_tts_model_row)
+
+        self.ui_voice_gemini_fetch_status = QLabel("")
+        self.ui_voice_gemini_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
+        card_gemini.body_layout.addWidget(self.ui_voice_gemini_fetch_status)
+
+        self.ui_voice_gemini_custom_model = QLineEdit()
+        self.ui_voice_gemini_custom_model.setPlaceholderText("Enter custom Gemini TTS model identifier (e.g. gemini-3.8-flash-tts)...")
+        self.ui_voice_gemini_custom_model.setVisible(False)
+        self.ui_voice_gemini_model.currentTextChanged.connect(
+            lambda text: self.ui_voice_gemini_custom_model.setVisible(text == "Custom..."))
+        card_gemini.body_layout.addWidget(self.ui_voice_gemini_custom_model)
 
         card_gemini.body_layout.addSpacing(6)
 
@@ -2236,18 +2332,8 @@ class SettingsPanelWidget(QWidget):
         self.ui_media_openrouter_api_key.setEchoMode(QLineEdit.Password)
         card_openrouter.body_layout.addWidget(self.ui_media_openrouter_api_key)
 
-        # OpenRouter Image Model controls
+        # OpenRouter Image Model controls (includes inline refresh button & status label)
         self._setup_openrouter_image_model_controls(card_openrouter.body_layout)
-
-        fetch_layout = QHBoxLayout()
-        self.ui_media_openrouter_fetch_btn = QPushButton("🔄 Fetch Available Image Models from OpenRouter")
-        self.ui_media_openrouter_fetch_status = QLabel("")
-        self.ui_media_openrouter_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
-        self.ui_media_openrouter_fetch_btn.clicked.connect(self._fetch_openrouter_image_models)
-        fetch_layout.addWidget(self.ui_media_openrouter_fetch_btn)
-        fetch_layout.addWidget(self.ui_media_openrouter_fetch_status)
-        fetch_layout.addStretch()
-        card_openrouter.body_layout.addLayout(fetch_layout)
 
         card_openrouter.clicked.connect(lambda: self._select_media_provider("openrouter"))
         self.media_cards["openrouter"] = card_openrouter
@@ -2277,11 +2363,26 @@ class SettingsPanelWidget(QWidget):
 
         card_gemini.body_layout.addSpacing(6)
         card_gemini.body_layout.addWidget(QLabel("Image Generation Model:"))
+        gemini_media_row = QHBoxLayout()
+        gemini_media_row.setSpacing(6)
         self.ui_media_gemini_model = QComboBox()
         self.configure_combobox(self.ui_media_gemini_model)
-        gemini_image_models = ["gemini-3.1-flash-image", "gemini-3-pro-image", "Custom..."]
+        gemini_image_models = self._load_cached_gemini_image_models()
         self.ui_media_gemini_model.addItems(gemini_image_models)
-        card_gemini.body_layout.addWidget(self.ui_media_gemini_model)
+        gemini_media_row.addWidget(self.ui_media_gemini_model, 1)
+
+        self.ui_media_gemini_fetch_btn = QPushButton("🔄")
+        self.ui_media_gemini_fetch_btn.setObjectName("iconBtn")
+        self.ui_media_gemini_fetch_btn.setFixedSize(32, 32)
+        self.ui_media_gemini_fetch_btn.setCursor(Qt.PointingHandCursor)
+        self.ui_media_gemini_fetch_btn.setToolTip("Fetch and refresh the list of available image models from Gemini")
+        self.ui_media_gemini_fetch_btn.clicked.connect(self._fetch_gemini_image_models)
+        gemini_media_row.addWidget(self.ui_media_gemini_fetch_btn)
+        card_gemini.body_layout.addLayout(gemini_media_row)
+
+        self.ui_media_gemini_fetch_status = QLabel("")
+        self.ui_media_gemini_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
+        card_gemini.body_layout.addWidget(self.ui_media_gemini_fetch_status)
 
         self.ui_media_gemini_custom_model = QLineEdit()
         self.ui_media_gemini_custom_model.setPlaceholderText("Enter custom model identifier (e.g. gemini-3.1-flash-image)...")
@@ -2938,6 +3039,86 @@ class SettingsPanelWidget(QWidget):
 
         main_layout.addWidget(card1)
 
+        # Desktop Control Card
+        card_desktop, layout_desktop = self.create_card_container()
+        lbl_desktop = QLabel("<b>Desktop Control (GUI Automation)</b>")
+        lbl_desktop.setStyleSheet(
+            "background-color: transparent; font-size: 16px;")
+        layout_desktop.addWidget(lbl_desktop)
+
+        self._desktop_engram_active = True
+        self.ui_use_desktop = QCheckBox("Allow desktop interactions")
+        self.ui_use_desktop.setChecked(True)
+        layout_desktop.addWidget(self.ui_use_desktop)
+        self.ui_desktop_engram_notice = QLabel(
+            "Desktop Engram is deactivated for this agent in Engram Manager."
+        )
+        self.ui_desktop_engram_notice.setWordWrap(True)
+        self.ui_desktop_engram_notice.setStyleSheet(
+            "color: #E09F3E; font-size: 12px; background-color: transparent;"
+        )
+        self.ui_desktop_engram_notice.hide()
+        layout_desktop.addWidget(self.ui_desktop_engram_notice)
+        layout_desktop.addWidget(self.create_tip(
+            "When checked, this agent can click, drag, scroll, and type on your desktop. "
+            "When unticked, the Desktop tool remains active in view-only mode (screen viewing only—no mouse or keyboard control). "
+            "To completely remove Desktop access for this agent, deactivate the Desktop Engram in Engram Manager."))
+
+        self.ui_desktop_persist_session = QCheckBox("Remember Screen & Input Permission (Persist Session)")
+        self.ui_desktop_persist_session.setChecked(True)
+        layout_desktop.addWidget(self.ui_desktop_persist_session)
+
+        layout_desktop.addWidget(QLabel("Global Override Shortcut:"))
+        self.ui_desktop_override_shortcut = QLineEdit("CTRL+SHIFT+Escape")
+        layout_desktop.addWidget(self.ui_desktop_override_shortcut)
+        layout_desktop.addWidget(self.create_tip(
+            "System-wide emergency stop shortcut registered with the desktop portal (default: CTRL+SHIFT+Escape)."))
+
+        desktop_nums_row = QHBoxLayout()
+        desktop_nums_row.addWidget(QLabel("Screenshot Max Dimension (px):"))
+        self.ui_desktop_screenshot_max_dim = QSpinBox()
+        self.ui_desktop_screenshot_max_dim.setFocusPolicy(Qt.StrongFocus)
+        self.ui_desktop_screenshot_max_dim.wheelEvent = lambda event: event.ignore()
+        self.ui_desktop_screenshot_max_dim.setRange(256, 4096)
+        self.ui_desktop_screenshot_max_dim.setSingleStep(64)
+        self.ui_desktop_screenshot_max_dim.setValue(854)
+        desktop_nums_row.addWidget(self.ui_desktop_screenshot_max_dim)
+
+        desktop_nums_row.addWidget(QLabel("Idle Timeout:"))
+        self.ui_desktop_idle_timeout = QSpinBox()
+        self.ui_desktop_idle_timeout.setFocusPolicy(Qt.StrongFocus)
+        self.ui_desktop_idle_timeout.wheelEvent = lambda event: event.ignore()
+        self.ui_desktop_idle_timeout.setRange(0, 120)
+        self.ui_desktop_idle_timeout.setSuffix(" min")
+        self.ui_desktop_idle_timeout.setValue(10)
+        desktop_nums_row.addWidget(self.ui_desktop_idle_timeout)
+        desktop_nums_row.addStretch()
+        layout_desktop.addLayout(desktop_nums_row)
+
+        desktop_token_row = QHBoxLayout()
+        self.ui_desktop_reset_token_btn = QPushButton("Reset Saved Screen Permission")
+        self.ui_desktop_reset_token_btn.clicked.connect(self.on_reset_desktop_restore_token)
+        desktop_token_row.addWidget(self.ui_desktop_reset_token_btn)
+        self.ui_desktop_token_status = QLabel("")
+        self.ui_desktop_token_status.setStyleSheet("color: #AAA; font-size: 12px; background-color: transparent;")
+        desktop_token_row.addWidget(self.ui_desktop_token_status, 1)
+        layout_desktop.addLayout(desktop_token_row)
+
+        def _sync_desktop_inputs(checked: bool = True):
+            del checked
+            engram_active = bool(getattr(self, "_desktop_engram_active", True))
+            self.ui_use_desktop.setEnabled(engram_active)
+            if hasattr(self, "ui_desktop_engram_notice"):
+                self.ui_desktop_engram_notice.setVisible(not engram_active)
+            self.ui_desktop_persist_session.setEnabled(engram_active)
+            self.ui_desktop_override_shortcut.setEnabled(engram_active)
+            self.ui_desktop_screenshot_max_dim.setEnabled(engram_active)
+            self.ui_desktop_idle_timeout.setEnabled(engram_active)
+            self.ui_desktop_reset_token_btn.setEnabled(engram_active)
+
+        self._sync_desktop_inputs = _sync_desktop_inputs
+        self.ui_use_desktop.toggled.connect(_sync_desktop_inputs)
+        main_layout.addWidget(card_desktop)
 
         main_layout.addStretch()
 
@@ -3039,6 +3220,26 @@ class SettingsPanelWidget(QWidget):
         main_layout.addStretch()
 
         self.stack.addWidget(panel)
+
+    def _is_desktop_engram_enabled_for_current_agent(self) -> bool:
+        agent_id = getattr(self.settings, "agent_id", None) if self.settings is not None else None
+        if not agent_id:
+            return True
+        try:
+            from core.engram_manager import EngramManager
+            em = EngramManager()
+            state = em.load_agent_state(agent_id)
+            disabled = set(state.get("disabled_engrams", []) or [])
+            return "desktop" not in disabled
+        except Exception:
+            return True
+
+    def on_reset_desktop_restore_token(self):
+        if self.settings is not None:
+            self.settings.set("core.desktop.restore_token", "")
+            self.settings.save()
+        if hasattr(self, "ui_desktop_token_status"):
+            self.ui_desktop_token_status.setText("Saved screen permission cleared.")
 
     def on_browse_backup_location(self):
         current_loc = self.ui_backup_location.text().strip() or "~/Documents/OpenAmity/Backups"
@@ -3358,11 +3559,12 @@ class SettingsPanelWidget(QWidget):
         for item in list_widget.selectedItems():
             list_widget.takeItem(list_widget.row(item))
 
-    def set_wizard_mode(self, enabled):
-        self.wizard_mode = enabled
+    def set_wizard_mode(self, enabled, allow_cancel=False):
+        self.wizard_mode = bool(enabled)
+        self.wizard_cancel_allowed = bool(enabled and allow_cancel)
         for btn in self.close_buttons:
-            btn.setVisible(not enabled)
-        if enabled:
+            btn.setVisible(not self.wizard_mode)
+        if self.wizard_mode:
             for i, btn in enumerate(self.save_buttons):
                 if i < 6:
                     btn.setText("Next")
@@ -3376,6 +3578,8 @@ class SettingsPanelWidget(QWidget):
                 btn.setText("Save")
             for btn in self.back_buttons:
                 btn.setVisible(False)
+            for btn in self.cancel_buttons:
+                btn.setVisible(False)
 
     def _update_wizard_nav_buttons(self):
         for i, btn in enumerate(self.back_buttons):
@@ -3383,6 +3587,22 @@ class SettingsPanelWidget(QWidget):
                 btn.setVisible(1 <= i <= 6)
             else:
                 btn.setVisible(False)
+        for i, btn in enumerate(self.cancel_buttons):
+            if self.wizard_mode and self.wizard_cancel_allowed and self.current_section_index == i:
+                btn.setVisible(0 <= i <= 6)
+            else:
+                btn.setVisible(False)
+
+    def on_cancel_clicked(self):
+        if not (self.wizard_mode and self.wizard_cancel_allowed):
+            return
+        if hasattr(self, '_sample_player') and self._sample_player:
+            try:
+                self._sample_player.stop()
+            except Exception:
+                pass
+        self._cleanup_temp_samples()
+        self.wizard_cancelled.emit()
 
     def on_back_clicked(self):
         if self.wizard_mode and self.current_section_index > 0:
@@ -3617,14 +3837,18 @@ class SettingsPanelWidget(QWidget):
         # Permanently cache the fetched models, overwriting the provided list
         self._save_cached_openrouter_models(models)
 
+        cur_pow_model = self._get_openrouter_current_value("powerful_model")
         cur_p_model = self._get_openrouter_current_value("model")
         cur_l_model = self._get_openrouter_current_value("light_model")
 
+        self._openrouter_powerful_models_list = list(models)
         self._openrouter_models_list = list(models)
         self._openrouter_light_models_list = list(models)
 
         self._refresh_openrouter_provider_dropdowns()
 
+        if cur_pow_model:
+            self._select_openrouter_model_by_slug("powerful_model", cur_pow_model)
         if cur_p_model:
             self._select_openrouter_model_by_slug("model", cur_p_model)
         if cur_l_model:
@@ -3708,6 +3932,8 @@ class SettingsPanelWidget(QWidget):
             env_var = env_map.get(provider_id, "")
             if env_var:
                 api_key = self.settings.get_env(env_var, "")
+            if not api_key and provider_id == "claude":
+                api_key = self.settings.get_env("CLAUDE_API_KEY", "")
 
         if not api_key:
             if btn:
@@ -3772,48 +3998,35 @@ class SettingsPanelWidget(QWidget):
 
         self._save_cached_provider_models(provider_id, unique_models)
 
-        combo_model = getattr(self, f"ui_{provider_id}_model", None)
-        custom_model = getattr(self, f"ui_{provider_id}_custom_model", None)
-        if combo_model:
-            cur_text = combo_model.currentText()
-            combo_model.blockSignals(True)
-            combo_model.clear()
-            combo_model.addItems(unique_models)
-            idx = combo_model.findText(cur_text)
+        for tier_suffix, merge_existing in (("powerful_model", False), ("model", False), ("light_model", True)):
+            combo = getattr(self, f"ui_{provider_id}_{tier_suffix}", None)
+            custom = getattr(self, f"ui_{provider_id}_custom_{tier_suffix}", None)
+            if not combo:
+                continue
+            cur_text = custom.text().strip() if (combo.currentText() == "Custom..." and custom) else combo.currentText()
+            if merge_existing:
+                existing_items = [combo.itemText(i) for i in range(combo.count()) if combo.itemText(i) != "Custom..."]
+                items_to_set = list(dict.fromkeys(existing_items + [m for m in unique_models if m != "Custom..."]))
+                items_to_set.append("Custom...")
+            else:
+                items_to_set = list(unique_models)
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(items_to_set)
+            idx = combo.findText(cur_text)
             if idx >= 0:
-                combo_model.setCurrentIndex(idx)
+                combo.setCurrentIndex(idx)
+                if custom:
+                    custom.setVisible(False)
             else:
-                c_idx = combo_model.findText("Custom...")
+                c_idx = combo.findText("Custom...")
                 if c_idx >= 0:
-                    combo_model.setCurrentIndex(c_idx)
-                if custom_model:
-                    custom_model.setText(cur_text)
-                    custom_model.setVisible(True)
-            combo_model.blockSignals(False)
-            self.configure_combobox(combo_model)
-
-        combo_light = getattr(self, f"ui_{provider_id}_light_model", None)
-        custom_light = getattr(self, f"ui_{provider_id}_custom_light_model", None)
-        if combo_light:
-            cur_light = combo_light.currentText()
-            existing_items = [combo_light.itemText(i) for i in range(combo_light.count()) if combo_light.itemText(i) != "Custom..."]
-            all_light = list(dict.fromkeys(existing_items + [m for m in unique_models if m != "Custom..."]))
-            all_light.append("Custom...")
-            combo_light.blockSignals(True)
-            combo_light.clear()
-            combo_light.addItems(all_light)
-            idx_l = combo_light.findText(cur_light)
-            if idx_l >= 0:
-                combo_light.setCurrentIndex(idx_l)
-            else:
-                c_idx = combo_light.findText("Custom...")
-                if c_idx >= 0:
-                    combo_light.setCurrentIndex(c_idx)
-                if custom_light:
-                    custom_light.setText(cur_light)
-                    custom_light.setVisible(True)
-            combo_light.blockSignals(False)
-            self.configure_combobox(combo_light)
+                    combo.setCurrentIndex(c_idx)
+                if custom:
+                    custom.setText(cur_text)
+                    custom.setVisible(True)
+            combo.blockSignals(False)
+            self.configure_combobox(combo)
 
         if status:
             status.setText(f"✓ Fetched {len(unique_models) - 1} models.")
@@ -3842,44 +4055,39 @@ class SettingsPanelWidget(QWidget):
         sorted_provs = sorted(list(providers), key=lambda s: s.lower())
         return ["(All Providers)"] + sorted_provs
 
-    def _refresh_openrouter_provider_dropdowns(self):
-        # Refresh primary providers
-        p_provs = self._get_openrouter_providers(getattr(self, "_openrouter_models_list", []))
-        p_combo = getattr(self, "ui_openrouter_provider", None)
-        if p_combo:
-            cur = p_combo.currentText()
-            p_combo.blockSignals(True)
-            p_combo.clear()
-            p_combo.addItems(p_provs)
-            idx = p_combo.findText(cur)
-            if idx >= 0:
-                p_combo.setCurrentIndex(idx)
-            elif "xiaomi" in p_provs:
-                p_combo.setCurrentIndex(p_combo.findText("xiaomi"))
-            elif len(p_provs) > 1:
-                p_combo.setCurrentIndex(1)
-            p_combo.blockSignals(False)
-            self.configure_combobox(p_combo)
-            self._populate_openrouter_models_for_provider("model", p_combo.currentText())
+    def _openrouter_role_provider_attr(self, role: str) -> str:
+        if role == "powerful_model":
+            return "ui_openrouter_powerful_provider"
+        if role == "light_model":
+            return "ui_openrouter_light_provider"
+        return "ui_openrouter_provider"
 
-        # Refresh light providers
-        l_provs = self._get_openrouter_providers(getattr(self, "_openrouter_light_models_list", []))
-        l_combo = getattr(self, "ui_openrouter_light_provider", None)
-        if l_combo:
-            cur_l = l_combo.currentText()
-            l_combo.blockSignals(True)
-            l_combo.clear()
-            l_combo.addItems(l_provs)
-            idx_l = l_combo.findText(cur_l)
-            if idx_l >= 0:
-                l_combo.setCurrentIndex(idx_l)
-            elif "openai" in l_provs:
-                l_combo.setCurrentIndex(l_combo.findText("openai"))
-            elif len(l_provs) > 1:
-                l_combo.setCurrentIndex(1)
-            l_combo.blockSignals(False)
-            self.configure_combobox(l_combo)
-            self._populate_openrouter_models_for_provider("light_model", l_combo.currentText())
+    def _refresh_openrouter_provider_dropdowns(self):
+        role_specs = (
+            ("powerful_model", "ui_openrouter_powerful_provider", "_openrouter_powerful_models_list", "anthropic"),
+            ("model", "ui_openrouter_provider", "_openrouter_models_list", "xiaomi"),
+            ("light_model", "ui_openrouter_light_provider", "_openrouter_light_models_list", "openai"),
+        )
+        for role, combo_attr, list_attr, pref_prov in role_specs:
+            models_src = getattr(self, list_attr, None) or getattr(self, "_openrouter_models_list", [])
+            provs = self._get_openrouter_providers(models_src)
+            combo = getattr(self, combo_attr, None)
+            if not combo:
+                continue
+            cur = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(provs)
+            idx = combo.findText(cur)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            elif pref_prov in provs:
+                combo.setCurrentIndex(combo.findText(pref_prov))
+            elif len(provs) > 1:
+                combo.setCurrentIndex(1)
+            combo.blockSignals(False)
+            self.configure_combobox(combo)
+            self._populate_openrouter_models_for_provider(role, combo.currentText())
 
     def _populate_openrouter_models_for_provider(self, role: str, selected_provider: str):
         combo_model = getattr(self, f"ui_openrouter_{role}", None)
@@ -3891,7 +4099,7 @@ class SettingsPanelWidget(QWidget):
         current_sel_data = combo_model.currentData()
         current_slug = current_sel_data or current_sel_text
 
-        raw_list = getattr(self, f"_openrouter_{role}s_list", [])
+        raw_list = getattr(self, f"_openrouter_{role}s_list", None) or getattr(self, "_openrouter_models_list", [])
 
         from core.openrouter_worker import OpenRouterWorker
 
@@ -3949,7 +4157,7 @@ class SettingsPanelWidget(QWidget):
             custom_model.setVisible(combo_model.currentText() == "Custom...")
 
     def _select_openrouter_model_by_slug(self, role: str, slug: str):
-        combo_prov = getattr(self, "ui_openrouter_provider" if role == "model" else "ui_openrouter_light_provider", None)
+        combo_prov = getattr(self, self._openrouter_role_provider_attr(role), None)
         combo_model = getattr(self, f"ui_openrouter_{role}", None)
         custom_model = getattr(self, f"ui_openrouter_custom_{role}", None)
         if not combo_prov or not combo_model:
@@ -4004,7 +4212,7 @@ class SettingsPanelWidget(QWidget):
     def _get_openrouter_current_value(self, role: str) -> str:
         combo_model = getattr(self, f"ui_openrouter_{role}", None)
         custom_model = getattr(self, f"ui_openrouter_custom_{role}", None)
-        combo_prov = getattr(self, "ui_openrouter_provider" if role == "model" else "ui_openrouter_light_provider", None)
+        combo_prov = getattr(self, self._openrouter_role_provider_attr(role), None)
         if not combo_model:
             return ""
         if combo_model.currentText() == "Custom...":
@@ -4023,28 +4231,18 @@ class SettingsPanelWidget(QWidget):
 
         if not getattr(self, "_openrouter_models_list", None):
             self._openrouter_models_list = self._load_cached_openrouter_models()
+        if not getattr(self, "_openrouter_powerful_models_list", None):
+            self._openrouter_powerful_models_list = list(self._openrouter_models_list)
         if not getattr(self, "_openrouter_light_models_list", None):
             self._openrouter_light_models_list = list(self._openrouter_models_list)
 
-        # 1. Primary AI Model (Provider + Model)
         layout.addSpacing(6)
-        row_model = QHBoxLayout()
-        row_model.setSpacing(10)
-
-        col_prov = QVBoxLayout()
-        col_prov.addWidget(QLabel("Provider:"))
-        combo_provider = QComboBox()
-        self.configure_combobox(combo_provider)
-        col_prov.addWidget(combo_provider)
-        row_model.addLayout(col_prov, 1)
-
-        col_model = QVBoxLayout()
-        col_model.addWidget(QLabel("Model:"))
-        model_input_row = QHBoxLayout()
-        model_input_row.setSpacing(6)
-        combo_model = QComboBox()
-        self.configure_combobox(combo_model)
-        model_input_row.addWidget(combo_model, 1)
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
+        hdr_lbl = QLabel("<b>Cognitive Model Tiers & Effort</b>")
+        hdr_lbl.setStyleSheet("background-color: transparent; font-size: 13px;")
+        hdr_row.addWidget(hdr_lbl)
+        hdr_row.addStretch()
 
         self.ui_openrouter_fetch_btn = QPushButton("🔄")
         self.ui_openrouter_fetch_btn.setObjectName("iconBtn")
@@ -4052,118 +4250,139 @@ class SettingsPanelWidget(QWidget):
         self.ui_openrouter_fetch_btn.setCursor(Qt.PointingHandCursor)
         self.ui_openrouter_fetch_btn.setToolTip("Fetch and refresh the list of available models from OpenRouter")
         self.ui_openrouter_fetch_btn.clicked.connect(self._fetch_openrouter_models)
-        model_input_row.addWidget(self.ui_openrouter_fetch_btn)
-        col_model.addLayout(model_input_row)
-
-        row_model.addLayout(col_model, 2)
-
-        layout.addLayout(row_model)
+        hdr_row.addWidget(self.ui_openrouter_fetch_btn)
+        layout.addLayout(hdr_row)
 
         self.ui_openrouter_fetch_status = QLabel("")
         self.ui_openrouter_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
         layout.addWidget(self.ui_openrouter_fetch_status)
 
-        custom_model = QLineEdit()
-        custom_model.setPlaceholderText("Enter custom model identifier (e.g. xiaomi/mimo-v2.6-pro)...")
-        custom_model.setVisible(False)
-        combo_model.currentTextChanged.connect(
-            lambda text, cm=custom_model: cm.setVisible(text == "Custom..."))
-        layout.addWidget(custom_model)
+        tier_defs = (
+            ("powerful_model", "Powerful Tier", "powerful", "high", "Enter custom powerful model identifier (e.g. anthropic/claude-3.7-sonnet)..."),
+            ("model", "Balanced Tier (Default)", "balanced", "low", "Enter custom balanced model identifier (e.g. xiaomi/mimo-v2.6-pro)..."),
+            ("light_model", "Light Tier", "light", "low", "Enter custom light model identifier (e.g. openai/gpt-6-luna)..."),
+        )
 
-        # 2. Thinking Level
-        layout.addSpacing(4)
-        layout.addWidget(QLabel("Thinking Level:"))
-        combo_thinking = QComboBox()
-        combo_thinking.addItems(THINKING_LEVELS)
-        combo_thinking.setCurrentText("low")
-        self.configure_combobox(combo_thinking)
-        layout.addWidget(combo_thinking)
+        for role, title, tier_key, default_effort, placeholder in tier_defs:
+            layout.addSpacing(4)
+            tier_lbl = QLabel(f"<b>{title}</b>")
+            tier_lbl.setStyleSheet("background-color: transparent; color: #DDD; font-size: 12px;")
+            layout.addWidget(tier_lbl)
+
+            row = QHBoxLayout()
+            row.setSpacing(8)
+
+            col_prov = QVBoxLayout()
+            col_prov.setSpacing(2)
+            col_prov.addWidget(QLabel("Provider:"))
+            combo_prov = QComboBox()
+            self.configure_combobox(combo_prov)
+            col_prov.addWidget(combo_prov)
+            row.addLayout(col_prov, 1)
+
+            col_model = QVBoxLayout()
+            col_model.setSpacing(2)
+            col_model.addWidget(QLabel("Model:"))
+            combo_model = QComboBox()
+            self.configure_combobox(combo_model)
+            col_model.addWidget(combo_model)
+            row.addLayout(col_model, 2)
+
+            col_effort = QVBoxLayout()
+            col_effort.setSpacing(2)
+            col_effort.addWidget(QLabel("Effort:"))
+            combo_effort = QComboBox()
+            combo_effort.addItems(THINKING_LEVELS)
+            combo_effort.setCurrentText(default_effort)
+            self.configure_combobox(combo_effort)
+            combo_effort.setFixedWidth(105)
+            col_effort.addWidget(combo_effort)
+            row.addLayout(col_effort, 0)
+
+            layout.addLayout(row)
+
+            custom_edit = QLineEdit()
+            custom_edit.setPlaceholderText(placeholder)
+            custom_edit.setVisible(False)
+            combo_model.currentTextChanged.connect(
+                lambda text, ce=custom_edit: ce.setVisible(text == "Custom..."))
+            layout.addWidget(custom_edit)
+
+            prov_attr = self._openrouter_role_provider_attr(role)
+            setattr(self, prov_attr, combo_prov)
+            setattr(self, f"ui_openrouter_{role}", combo_model)
+            setattr(self, f"ui_openrouter_custom_{role}", custom_edit)
+            if tier_key == "balanced":
+                setattr(self, "ui_openrouter_balanced_provider", combo_prov)
+                setattr(self, "ui_openrouter_balanced_model", combo_model)
+                setattr(self, "ui_openrouter_custom_balanced_model", custom_edit)
+                setattr(self, "ui_openrouter_thinking_level", combo_effort)
+                setattr(self, "ui_openrouter_balanced_thinking_level", combo_effort)
+            else:
+                setattr(self, f"ui_openrouter_{tier_key}_thinking_level", combo_effort)
+
+            combo_prov.currentTextChanged.connect(
+                lambda prov, r=role: self._populate_openrouter_models_for_provider(r, prov))
+
         tip_thinking = self.create_tip(
             "Low thinking tends to perform better and agents are able to contemplate within the Open Amity framework anyway which has the benefit of audit trails.")
         layout.addWidget(tip_thinking)
-
-        # 3. Light Model (Provider + Model)
-        layout.addSpacing(4)
-        row_light = QHBoxLayout()
-        row_light.setSpacing(10)
-
-        col_l_prov = QVBoxLayout()
-        col_l_prov.addWidget(QLabel("Light Model Provider:"))
-        combo_light_provider = QComboBox()
-        self.configure_combobox(combo_light_provider)
-        col_l_prov.addWidget(combo_light_provider)
-        row_light.addLayout(col_l_prov, 1)
-
-        col_l_model = QVBoxLayout()
-        col_l_model.addWidget(QLabel("Light Model:"))
-        combo_light = QComboBox()
-        self.configure_combobox(combo_light)
-        col_l_model.addWidget(combo_light)
-        row_light.addLayout(col_l_model, 2)
-
-        layout.addLayout(row_light)
-
-        custom_light = QLineEdit()
-        custom_light.setPlaceholderText("Enter custom light model identifier (e.g. openai/gpt-6-luna)...")
-        custom_light.setVisible(False)
-        combo_light.currentTextChanged.connect(
-            lambda text, cl=custom_light: cl.setVisible(text == "Custom..."))
-        layout.addWidget(custom_light)
-
         tip_light = self.create_tip(
             "The light model is used for low token mode, background subagents, rapid utility tasks (such as query reformulation), and acts as an automatic fallback if the primary model encounters rate limits or errors.")
         layout.addWidget(tip_light)
-
-        setattr(self, "ui_openrouter_provider", combo_provider)
-        setattr(self, "ui_openrouter_model", combo_model)
-        setattr(self, "ui_openrouter_custom_model", custom_model)
-        setattr(self, "ui_openrouter_thinking_level", combo_thinking)
         setattr(self, "ui_openrouter_thinking_tip", tip_thinking)
-        setattr(self, "ui_openrouter_light_provider", combo_light_provider)
-        setattr(self, "ui_openrouter_light_model", combo_light)
-        setattr(self, "ui_openrouter_custom_light_model", custom_light)
         setattr(self, "ui_openrouter_light_model_tip", tip_light)
-
-        combo_provider.currentTextChanged.connect(
-            lambda prov: self._populate_openrouter_models_for_provider("model", prov))
-        combo_light_provider.currentTextChanged.connect(
-            lambda prov: self._populate_openrouter_models_for_provider("light_model", prov))
 
         self._refresh_openrouter_provider_dropdowns()
 
     def _load_openrouter_model_controls(self):
         cfg = PROVIDER_MODELS["openrouter"]
-        combo_thinking = getattr(self, "ui_openrouter_thinking_level", None)
 
-        model_val = self.settings.get("core.openrouter.model", "")
-        if not model_val:
-            model_val = cfg["default_model"]
+        pow_val = self.settings.get("core.openrouter.powerful-model", "") or cfg["default_powerful_model"]
+        self._select_openrouter_model_by_slug("powerful_model", pow_val)
+
+        model_val = self.settings.get("core.openrouter.model", "") or self.settings.get("core.openrouter.balanced-model", "") or cfg["default_model"]
         self._select_openrouter_model_by_slug("model", model_val)
 
-        thinking_val = str(self.settings.get("core.openrouter.thinking-level", "low")).lower()
-        if combo_thinking:
-            t_idx = combo_thinking.findText(thinking_val)
-            if t_idx >= 0:
-                combo_thinking.setCurrentIndex(t_idx)
-            else:
-                combo_thinking.setCurrentText("low")
-
-        light_val = self.settings.get("core.openrouter.light-model", "")
-        if not light_val:
-            light_val = cfg["default_light_model"]
+        light_val = self.settings.get("core.openrouter.light-model", "") or cfg["default_light_model"]
         self._select_openrouter_model_by_slug("light_model", light_val)
+
+        effort_specs = (
+            ("ui_openrouter_powerful_thinking_level", "core.openrouter.powerful-thinking-level", "high"),
+            ("ui_openrouter_thinking_level", "core.openrouter.thinking-level", "low"),
+            ("ui_openrouter_light_thinking_level", "core.openrouter.light-thinking-level", "low"),
+        )
+        for attr, key, default_val in effort_specs:
+            cb = getattr(self, attr, None)
+            if not cb:
+                continue
+            val = str(self.settings.get(key, default_val) or default_val).lower()
+            idx = cb.findText(val)
+            cb.setCurrentIndex(idx if idx >= 0 else cb.findText(default_val))
 
     def _save_openrouter_model_controls(self):
         cfg = PROVIDER_MODELS["openrouter"]
-        combo_thinking = getattr(self, "ui_openrouter_thinking_level", None)
 
-        primary_model = self._get_openrouter_current_value("model") or cfg["default_model"]
-        thinking = (combo_thinking.currentText().strip().lower() if combo_thinking else "low") or "low"
+        powerful_model = self._get_openrouter_current_value("powerful_model") or cfg["default_powerful_model"]
+        balanced_model = self._get_openrouter_current_value("model") or cfg["default_model"]
         light_model = self._get_openrouter_current_value("light_model") or cfg["default_light_model"]
 
-        self.settings.set("core.openrouter.model", primary_model)
-        self.settings.set("core.openrouter.thinking-level", thinking)
+        pow_cb = getattr(self, "ui_openrouter_powerful_thinking_level", None)
+        bal_cb = getattr(self, "ui_openrouter_thinking_level", None)
+        lig_cb = getattr(self, "ui_openrouter_light_thinking_level", None)
+
+        pow_effort = (pow_cb.currentText().strip().lower() if pow_cb else "high") or "high"
+        bal_effort = (bal_cb.currentText().strip().lower() if bal_cb else "low") or "low"
+        lig_effort = (lig_cb.currentText().strip().lower() if lig_cb else "low") or "low"
+
+        self.settings.set("core.openrouter.powerful-model", powerful_model)
+        self.settings.set("core.openrouter.powerful-thinking-level", pow_effort)
+        self.settings.set("core.openrouter.model", balanced_model)
+        self.settings.set("core.openrouter.balanced-model", balanced_model)
+        self.settings.set("core.openrouter.thinking-level", bal_effort)
+        self.settings.set("core.openrouter.balanced-thinking-level", bal_effort)
         self.settings.set("core.openrouter.light-model", light_model)
+        self.settings.set("core.openrouter.light-thinking-level", lig_effort)
 
     @staticmethod
     def _load_cached_openrouter_image_models() -> list:
@@ -4245,9 +4464,9 @@ class SettingsPanelWidget(QWidget):
         if not hasattr(self, 'ui_media_openrouter_fetch_btn'):
             return
         self.ui_media_openrouter_fetch_btn.setEnabled(False)
-        self.ui_media_openrouter_fetch_btn.setText("⏳ Fetching models...")
+        self.ui_media_openrouter_fetch_btn.setText("⏳")
         if hasattr(self, 'ui_media_openrouter_fetch_status'):
-            self.ui_media_openrouter_fetch_status.setText("")
+            self.ui_media_openrouter_fetch_status.setText("Fetching available image models...")
 
         api_key = self.ui_media_openrouter_api_key.text().strip() if hasattr(self, 'ui_media_openrouter_api_key') else ""
         if not api_key and hasattr(self, 'ui_openrouter_api_key'):
@@ -4270,7 +4489,7 @@ class SettingsPanelWidget(QWidget):
     def _on_openrouter_image_models_fetched(self, models: list, error: str = None):
         if hasattr(self, 'ui_media_openrouter_fetch_btn'):
             self.ui_media_openrouter_fetch_btn.setEnabled(True)
-            self.ui_media_openrouter_fetch_btn.setText("🔄 Fetch Available Image Models from OpenRouter")
+            self.ui_media_openrouter_fetch_btn.setText("🔄")
 
         if error:
             if hasattr(self, 'ui_media_openrouter_fetch_status'):
@@ -4312,12 +4531,27 @@ class SettingsPanelWidget(QWidget):
 
         col_model = QVBoxLayout()
         col_model.addWidget(QLabel("Image Model:"))
+        model_input_row = QHBoxLayout()
+        model_input_row.setSpacing(6)
         self.ui_media_openrouter_model = QComboBox()
         self.configure_combobox(self.ui_media_openrouter_model)
-        col_model.addWidget(self.ui_media_openrouter_model)
+        model_input_row.addWidget(self.ui_media_openrouter_model, 1)
+
+        self.ui_media_openrouter_fetch_btn = QPushButton("🔄")
+        self.ui_media_openrouter_fetch_btn.setObjectName("iconBtn")
+        self.ui_media_openrouter_fetch_btn.setFixedSize(32, 32)
+        self.ui_media_openrouter_fetch_btn.setCursor(Qt.PointingHandCursor)
+        self.ui_media_openrouter_fetch_btn.setToolTip("Fetch and refresh the list of available image models from OpenRouter")
+        self.ui_media_openrouter_fetch_btn.clicked.connect(self._fetch_openrouter_image_models)
+        model_input_row.addWidget(self.ui_media_openrouter_fetch_btn)
+        col_model.addLayout(model_input_row)
         row_model.addLayout(col_model, 2)
 
         layout.addLayout(row_model)
+
+        self.ui_media_openrouter_fetch_status = QLabel("")
+        self.ui_media_openrouter_fetch_status.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(self.ui_media_openrouter_fetch_status)
 
         self.ui_media_openrouter_custom_model = QLineEdit()
         self.ui_media_openrouter_custom_model.setPlaceholderText(
@@ -4436,6 +4670,357 @@ class SettingsPanelWidget(QWidget):
         sorted_provs = sorted(list(providers), key=lambda s: s.lower())
         return ["(All Providers)"] + sorted_provs
 
+    def _load_cached_gemini_image_models(self) -> list:
+        try:
+            from config import paths
+        except ImportError:
+            import paths
+        cache_file = paths.get_provider_models_cache_file("gemini_media")
+        if cache_file and os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                loaded = data.get("models", []) if isinstance(data, dict) else data
+                if isinstance(loaded, list) and loaded:
+                    result = [m for m in loaded if m and m != "Custom..."]
+                    result.append("Custom...")
+                    return result
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(
+                    f"Error loading cached Gemini image models: {e}")
+        return ["gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3-pro-image", "Custom..."]
+
+    def _save_cached_gemini_image_models(self, models: list) -> bool:
+        return self._save_cached_provider_models("gemini_media", models)
+
+    def _fetch_gemini_image_models(self):
+        btn = getattr(self, "ui_media_gemini_fetch_btn", None)
+        status = getattr(self, "ui_media_gemini_fetch_status", None)
+        if btn:
+            btn.setEnabled(False)
+            btn.setText("⏳")
+        if status:
+            status.setText("Fetching available image models...")
+
+        api_key = ""
+        for attr in ("ui_media_gemini_api_key", "ui_gemini_api_key", "ui_gemini_tts_api_key"):
+            w = getattr(self, attr, None)
+            if w and w.text().strip():
+                api_key = w.text().strip()
+                break
+        if not api_key and self.settings:
+            api_key = (
+                self.settings.get_env("GEMINI_IMAGE_API_KEY", "")
+                or self.settings.get_env("GEMINI_API_KEY", "")
+                or self.settings.get_env("GEMINI_TTS_API_KEY", "")
+            )
+        if not api_key:
+            if btn:
+                btn.setEnabled(True)
+                btn.setText("🔄")
+            if status:
+                status.setText("❌ Please enter an API key first.")
+            return None
+
+        def worker():
+            try:
+                from engrams.media.gemini_media.engram.worker import GeminiMediaWorker
+                models = GeminiMediaWorker.fetch_available_models(api_key=api_key)
+                self.gemini_image_models_fetched.emit(models, None)
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(f"Failed to fetch Gemini image models: {e}")
+                self.gemini_image_models_fetched.emit([], str(e))
+
+        t = threading.Thread(target=worker, daemon=True)
+        self._fetch_gemini_image_models_thread = t
+        t.start()
+        return t
+
+    def _on_gemini_image_models_fetched(self, models: list, error: str = None):
+        btn = getattr(self, "ui_media_gemini_fetch_btn", None)
+        status = getattr(self, "ui_media_gemini_fetch_status", None)
+        if btn:
+            btn.setEnabled(True)
+            btn.setText("🔄")
+        if error:
+            if status:
+                status.setText(f"❌ Error: {error}")
+            return
+        if not models:
+            if status:
+                status.setText("No image models found.")
+            return
+
+        unique_models = [m for m in dict.fromkeys(models) if m and m != "Custom..."]
+        unique_models.append("Custom...")
+        self._save_cached_gemini_image_models(unique_models)
+
+        combo = getattr(self, "ui_media_gemini_model", None)
+        custom = getattr(self, "ui_media_gemini_custom_model", None)
+        if combo:
+            cur_text = custom.text().strip() if (combo.currentText() == "Custom..." and custom) else combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(unique_models)
+            idx = combo.findText(cur_text)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+                if custom:
+                    custom.setVisible(False)
+            else:
+                c_idx = combo.findText("Custom...")
+                if c_idx >= 0:
+                    combo.setCurrentIndex(c_idx)
+                if custom:
+                    custom.setText(cur_text)
+                    custom.setVisible(True)
+            combo.blockSignals(False)
+            self.configure_combobox(combo)
+
+        if status:
+            status.setText(f"✓ Fetched {len(unique_models) - 1} image models.")
+
+    def _load_cached_gemini_voice_models(self) -> list:
+        try:
+            from config import paths
+        except ImportError:
+            import paths
+        cache_file = paths.get_provider_models_cache_file("gemini_tts")
+        if cache_file and os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                loaded = data.get("models", []) if isinstance(data, dict) else data
+                if isinstance(loaded, list) and loaded:
+                    result = [m for m in loaded if m and m != "Custom..."]
+                    result.append("Custom...")
+                    return result
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(
+                    f"Error loading cached Gemini TTS models: {e}")
+        return [
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts",
+            "gemini-3.1-flash-tts-preview",
+            "Custom...",
+        ]
+
+    def _save_cached_gemini_voice_models(self, models: list) -> bool:
+        return self._save_cached_provider_models("gemini_tts", models)
+
+    def _fetch_gemini_voice_models(self):
+        btn = getattr(self, "ui_voice_gemini_fetch_btn", None)
+        status = getattr(self, "ui_voice_gemini_fetch_status", None)
+        if btn:
+            btn.setEnabled(False)
+            btn.setText("⏳")
+        if status:
+            status.setText("Fetching available voice models...")
+
+        api_key = ""
+        for attr in ("ui_gemini_tts_api_key", "ui_gemini_api_key", "ui_media_gemini_api_key"):
+            w = getattr(self, attr, None)
+            if w and w.text().strip():
+                api_key = w.text().strip()
+                break
+        if not api_key and self.settings:
+            api_key = (
+                self.settings.get_env("GEMINI_TTS_API_KEY", "")
+                or self.settings.get_env("GEMINI_API_KEY", "")
+            )
+        if not api_key:
+            if btn:
+                btn.setEnabled(True)
+                btn.setText("🔄")
+            if status:
+                status.setText("❌ Please enter an API key first.")
+            return None
+
+        def worker():
+            try:
+                from engrams.voice.gemini_tts.engram.worker import GeminiTTSWorker
+                models = GeminiTTSWorker.fetch_available_models(api_key=api_key)
+                self.gemini_voice_models_fetched.emit(models, None)
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(f"Failed to fetch Gemini voice models: {e}")
+                self.gemini_voice_models_fetched.emit([], str(e))
+
+        t = threading.Thread(target=worker, daemon=True)
+        self._fetch_gemini_voice_models_thread = t
+        t.start()
+        return t
+
+    def _on_gemini_voice_models_fetched(self, models: list, error: str = None):
+        btn = getattr(self, "ui_voice_gemini_fetch_btn", None)
+        status = getattr(self, "ui_voice_gemini_fetch_status", None)
+        if btn:
+            btn.setEnabled(True)
+            btn.setText("🔄")
+        if error:
+            if status:
+                status.setText(f"❌ Error: {error}")
+            return
+        if not models:
+            if status:
+                status.setText("No voice models found.")
+            return
+
+        unique_models = [m for m in dict.fromkeys(models) if m and m != "Custom..."]
+        unique_models.append("Custom...")
+        self._save_cached_gemini_voice_models(unique_models)
+
+        combo = getattr(self, "ui_voice_gemini_model", None)
+        custom = getattr(self, "ui_voice_gemini_custom_model", None)
+        if combo:
+            cur_text = custom.text().strip() if (combo.currentText() == "Custom..." and custom) else combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(unique_models)
+            idx = combo.findText(cur_text)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+                if custom:
+                    custom.setVisible(False)
+            else:
+                c_idx = combo.findText("Custom...")
+                if c_idx >= 0:
+                    combo.setCurrentIndex(c_idx)
+                if custom:
+                    custom.setText(cur_text)
+                    custom.setVisible(True)
+            combo.blockSignals(False)
+            self.configure_combobox(combo)
+
+        if status:
+            status.setText(f"✓ Fetched {len(unique_models) - 1} voice models.")
+
+    def _load_cached_piper_voice_models(self) -> list:
+        try:
+            from config import paths
+        except ImportError:
+            import paths
+        cache_file = paths.get_provider_models_cache_file("piper_tts")
+        if cache_file and os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                loaded = data.get("models", []) if isinstance(data, dict) else data
+                if isinstance(loaded, list) and loaded:
+                    result = [m for m in loaded if m and m != "Custom..."]
+                    result.append("Custom...")
+                    return result
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(
+                    f"Error loading cached Piper voice models: {e}")
+        return ["en_GB-cori-high", "en_US-lessac-high", "en_GB-alan-low", "Custom..."]
+
+    def _save_cached_piper_voice_models(self, models: list) -> bool:
+        return self._save_cached_provider_models("piper_tts", models)
+
+    def _on_piper_model_combo_changed(self, text: str):
+        if getattr(self, "_syncing_piper_voice", False):
+            return
+        self._syncing_piper_voice = True
+        try:
+            if text == "Custom...":
+                if hasattr(self, "ui_fallback_voice"):
+                    self.ui_fallback_voice.setVisible(True)
+            else:
+                if hasattr(self, "ui_fallback_voice"):
+                    self.ui_fallback_voice.setVisible(False)
+                    self.ui_fallback_voice.setText(text)
+        finally:
+            self._syncing_piper_voice = False
+
+    def _on_piper_fallback_text_changed(self, text: str):
+        if getattr(self, "_syncing_piper_voice", False) or not hasattr(self, "ui_voice_piper_model"):
+            return
+        val = (text or "").strip()
+        self._syncing_piper_voice = True
+        try:
+            idx = self.ui_voice_piper_model.findText(val)
+            if idx >= 0:
+                self.ui_voice_piper_model.setCurrentIndex(idx)
+                self.ui_fallback_voice.setVisible(False)
+            elif val:
+                c_idx = self.ui_voice_piper_model.findText("Custom...")
+                if c_idx >= 0:
+                    self.ui_voice_piper_model.setCurrentIndex(c_idx)
+                self.ui_fallback_voice.setVisible(True)
+        finally:
+            self._syncing_piper_voice = False
+
+    def _fetch_piper_voice_models(self):
+        btn = getattr(self, "ui_voice_piper_fetch_btn", None)
+        status = getattr(self, "ui_voice_piper_fetch_status", None)
+        if btn:
+            btn.setEnabled(False)
+            btn.setText("⏳")
+        if status:
+            status.setText("Fetching available Piper voices...")
+
+        def worker():
+            try:
+                from engrams.voice.piper_tts.engram.worker import PiperTTSWorker
+                models = PiperTTSWorker.fetch_available_models()
+                self.piper_voice_models_fetched.emit(models, None)
+            except Exception as e:
+                logging.getLogger("gui.SettingsPanel").warning(f"Failed to fetch Piper voice models: {e}")
+                self.piper_voice_models_fetched.emit([], str(e))
+
+        t = threading.Thread(target=worker, daemon=True)
+        self._fetch_piper_voice_models_thread = t
+        t.start()
+        return t
+
+    def _on_piper_voice_models_fetched(self, models: list, error: str = None):
+        btn = getattr(self, "ui_voice_piper_fetch_btn", None)
+        status = getattr(self, "ui_voice_piper_fetch_status", None)
+        if btn:
+            btn.setEnabled(True)
+            btn.setText("🔄")
+        if error:
+            if status:
+                status.setText(f"❌ Error: {error}")
+            return
+        if not models:
+            if status:
+                status.setText("No voice models found.")
+            return
+
+        unique_models = [m for m in dict.fromkeys(models) if m and m != "Custom..."]
+        unique_models.append("Custom...")
+        self._save_cached_piper_voice_models(unique_models)
+
+        combo = getattr(self, "ui_voice_piper_model", None)
+        fallback = getattr(self, "ui_fallback_voice", None)
+        if combo:
+            cur_val = (fallback.text().strip() if fallback else "") or combo.currentText()
+            self._syncing_piper_voice = True
+            try:
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItems(unique_models)
+                idx = combo.findText(cur_val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                    if fallback:
+                        fallback.setVisible(False)
+                else:
+                    c_idx = combo.findText("Custom...")
+                    if c_idx >= 0:
+                        combo.setCurrentIndex(c_idx)
+                    if fallback:
+                        fallback.setText(cur_val)
+                        fallback.setVisible(True)
+                combo.blockSignals(False)
+                self.configure_combobox(combo)
+            finally:
+                self._syncing_piper_voice = False
+
+        if status:
+            status.setText(f"✓ Fetched {len(unique_models) - 1} voice models.")
+
     def _get_voice_radio(self, voice_provider_id: str):
         radio_map = {
             "piper": getattr(self, "ui_use_piper_tts", None),
@@ -4472,80 +5057,129 @@ class SettingsPanelWidget(QWidget):
             return
 
         cfg = PROVIDER_MODELS[provider_id]
-
-        layout.addSpacing(6)
-        layout.addWidget(QLabel("AI Model:"))
-
-        model_row = QHBoxLayout()
-        model_row.setSpacing(6)
-
-        combo_model = QComboBox()
-        self.configure_combobox(combo_model)
-        models = self._load_cached_provider_models(provider_id)
-        combo_model.addItems(models)
-        model_row.addWidget(combo_model, 1)
-
-        btn_refresh = QPushButton("🔄")
-        btn_refresh.setObjectName("iconBtn")
-        btn_refresh.setFixedSize(32, 32)
-        btn_refresh.setCursor(Qt.PointingHandCursor)
         provider_title = {
             "gemini": "Gemini",
             "claude": "Claude",
             "chatgpt": "OpenAI / ChatGPT",
             "deepseek": "DeepSeek"
         }.get(provider_id, provider_id.capitalize())
+
+        layout.addSpacing(6)
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
+        hdr_lbl = QLabel("<b>Cognitive Model Tiers & Effort</b>")
+        hdr_lbl.setStyleSheet("background-color: transparent; font-size: 13px;")
+        hdr_row.addWidget(hdr_lbl)
+        hdr_row.addStretch()
+
+        btn_refresh = QPushButton("🔄")
+        btn_refresh.setObjectName("iconBtn")
+        btn_refresh.setFixedSize(32, 32)
+        btn_refresh.setCursor(Qt.PointingHandCursor)
         btn_refresh.setToolTip(f"Fetch and refresh the list of available models from {provider_title}")
         btn_refresh.clicked.connect(lambda _, p=provider_id: self._fetch_provider_models(p))
-        model_row.addWidget(btn_refresh)
-        layout.addLayout(model_row)
+        hdr_row.addWidget(btn_refresh)
+        layout.addLayout(hdr_row)
 
         status_lbl = QLabel("")
         status_lbl.setStyleSheet("color: #888888; font-size: 11px;")
         layout.addWidget(status_lbl)
 
-        custom_model = QLineEdit()
-        custom_model.setPlaceholderText(f"Enter custom {provider_title} model identifier...")
-        custom_model.setVisible(False)
-        combo_model.currentTextChanged.connect(
-            lambda text, cm=custom_model: cm.setVisible(text == "Custom..."))
-        layout.addWidget(custom_model)
+        cached_models = self._load_cached_provider_models(provider_id)
+        light_models = list(dict.fromkeys(
+            [m for m in cfg["light_models"] if m != "Custom..."]
+            + [m for m in cached_models if m != "Custom..."]
+        )) + ["Custom..."]
 
-        layout.addSpacing(4)
-        layout.addWidget(QLabel("Thinking Level:"))
-        combo_thinking = QComboBox()
-        self.configure_combobox(combo_thinking)
-        combo_thinking.addItems(THINKING_LEVELS)
-        combo_thinking.setCurrentText("low")
-        layout.addWidget(combo_thinking)
+        tier_defs = (
+            ("powerful_model", "Powerful Tier", "powerful", cached_models, "high", f"Enter custom powerful {provider_title} model identifier..."),
+            ("model", "Balanced Tier (Default)", "balanced", cached_models, "low", f"Enter custom balanced {provider_title} model identifier..."),
+            ("light_model", "Light Tier", "light", light_models, "low", "Enter custom light model identifier..."),
+        )
+
+        for suffix, title, tier_key, items_list, default_effort, placeholder in tier_defs:
+            layout.addSpacing(4)
+            tier_lbl = QLabel(f"<b>{title}</b>")
+            tier_lbl.setStyleSheet("background-color: transparent; color: #DDD; font-size: 12px;")
+            layout.addWidget(tier_lbl)
+
+            row = QHBoxLayout()
+            row.setSpacing(8)
+
+            col_model = QVBoxLayout()
+            col_model.setSpacing(2)
+            col_model.addWidget(QLabel("Model:"))
+            combo_model = QComboBox()
+            self.configure_combobox(combo_model)
+            combo_model.addItems(items_list)
+            col_model.addWidget(combo_model)
+            row.addLayout(col_model, 3)
+
+            col_effort = QVBoxLayout()
+            col_effort.setSpacing(2)
+            col_effort.addWidget(QLabel("Effort:"))
+            combo_effort = QComboBox()
+            self.configure_combobox(combo_effort)
+            combo_effort.addItems(THINKING_LEVELS)
+            combo_effort.setCurrentText(default_effort)
+            combo_effort.setFixedWidth(110)
+            col_effort.addWidget(combo_effort)
+            row.addLayout(col_effort, 0)
+
+            layout.addLayout(row)
+
+            custom_edit = QLineEdit()
+            custom_edit.setPlaceholderText(placeholder)
+            custom_edit.setVisible(False)
+            combo_model.currentTextChanged.connect(
+                lambda text, ce=custom_edit: ce.setVisible(text == "Custom..."))
+            layout.addWidget(custom_edit)
+
+            setattr(self, f"ui_{provider_id}_{suffix}", combo_model)
+            setattr(self, f"ui_{provider_id}_custom_{suffix}", custom_edit)
+            if tier_key == "balanced":
+                setattr(self, f"ui_{provider_id}_balanced_model", combo_model)
+                setattr(self, f"ui_{provider_id}_custom_balanced_model", custom_edit)
+                setattr(self, f"ui_{provider_id}_thinking_level", combo_effort)
+                setattr(self, f"ui_{provider_id}_balanced_thinking_level", combo_effort)
+            else:
+                setattr(self, f"ui_{provider_id}_{tier_key}_thinking_level", combo_effort)
+
         tip_thinking = self.create_tip(
             "Low thinking tends to perform better and agents are able to contemplate within the Open Amity framework anyway which has the benefit of audit trails.")
         layout.addWidget(tip_thinking)
-
-        layout.addWidget(QLabel("Light Model:"))
-        combo_light = QComboBox()
-        self.configure_combobox(combo_light)
-        combo_light.addItems(cfg["light_models"])
-        custom_light = QLineEdit()
-        custom_light.setPlaceholderText("Enter custom light model identifier...")
-        custom_light.setVisible(False)
-        combo_light.currentTextChanged.connect(
-            lambda text, cl=custom_light: cl.setVisible(text == "Custom..."))
-        layout.addWidget(combo_light)
-        layout.addWidget(custom_light)
         tip_light = self.create_tip(
             "The light model is used for low token mode, background subagents, rapid utility tasks (such as query reformulation), and acts as an automatic fallback if the primary model encounters rate limits or errors.")
         layout.addWidget(tip_light)
 
-        setattr(self, f"ui_{provider_id}_model", combo_model)
         setattr(self, f"ui_{provider_id}_fetch_btn", btn_refresh)
         setattr(self, f"ui_{provider_id}_fetch_status", status_lbl)
-        setattr(self, f"ui_{provider_id}_custom_model", custom_model)
-        setattr(self, f"ui_{provider_id}_thinking_level", combo_thinking)
         setattr(self, f"ui_{provider_id}_thinking_tip", tip_thinking)
-        setattr(self, f"ui_{provider_id}_light_model", combo_light)
-        setattr(self, f"ui_{provider_id}_custom_light_model", custom_light)
         setattr(self, f"ui_{provider_id}_light_model_tip", tip_light)
+
+    def _set_combo_or_custom(self, combo, custom_edit, value: str):
+        if not combo:
+            return
+        idx = combo.findText(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+            if custom_edit:
+                custom_edit.setText("")
+                custom_edit.setVisible(False)
+        else:
+            c_idx = combo.findText("Custom...")
+            if c_idx >= 0:
+                combo.setCurrentIndex(c_idx)
+            if custom_edit:
+                custom_edit.setText(value)
+                custom_edit.setVisible(True)
+
+    def _read_combo_or_custom(self, combo, custom_edit, default_val: str) -> str:
+        if not combo:
+            return default_val
+        if combo.currentText() == "Custom...":
+            return (custom_edit.text().strip() if custom_edit else "") or default_val
+        return combo.currentText().strip() or default_val
 
     def _load_provider_model_controls(self, provider_id):
         if provider_id == "openrouter":
@@ -4555,17 +5189,17 @@ class SettingsPanelWidget(QWidget):
         cfg = PROVIDER_MODELS.get(provider_id)
         if not cfg:
             return
-        combo_model = getattr(self, f"ui_{provider_id}_model", None)
-        custom_model = getattr(self, f"ui_{provider_id}_custom_model", None)
-        combo_thinking = getattr(self, f"ui_{provider_id}_thinking_level", None)
-        combo_light = getattr(self, f"ui_{provider_id}_light_model", None)
-        custom_light = getattr(self, f"ui_{provider_id}_custom_light_model", None)
 
-        if not combo_model:
-            return
+        # 1. Powerful Tier
+        pow_val = self.settings.get(f"core.{provider_id}.powerful-model", "") or cfg["default_powerful_model"]
+        self._set_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_powerful_model", None),
+            getattr(self, f"ui_{provider_id}_custom_powerful_model", None),
+            pow_val,
+        )
 
-        # 1. Primary Model
-        model_val = self.settings.get(f"core.{provider_id}.model", "")
+        # 2. Balanced Tier (canonical synced with core.<provider>.model)
+        model_val = self.settings.get(f"core.{provider_id}.model", "") or self.settings.get(f"core.{provider_id}.balanced-model", "")
         if not model_val:
             legacy_key = f"core.{provider_id}.{provider_id}-models"
             legacy = self.settings.get(legacy_key, [])
@@ -4575,31 +5209,13 @@ class SettingsPanelWidget(QWidget):
                 model_val = legacy
         if not model_val:
             model_val = cfg["default_model"]
+        self._set_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_model", None),
+            getattr(self, f"ui_{provider_id}_custom_model", None),
+            model_val,
+        )
 
-        idx = combo_model.findText(model_val)
-        if idx >= 0:
-            combo_model.setCurrentIndex(idx)
-            if custom_model:
-                custom_model.setText("")
-                custom_model.setVisible(False)
-        else:
-            c_idx = combo_model.findText("Custom...")
-            if c_idx >= 0:
-                combo_model.setCurrentIndex(c_idx)
-            if custom_model:
-                custom_model.setText(model_val)
-                custom_model.setVisible(True)
-
-        # 2. Thinking Level
-        thinking_val = str(self.settings.get(f"core.{provider_id}.thinking-level", "low")).lower()
-        if combo_thinking:
-            t_idx = combo_thinking.findText(thinking_val)
-            if t_idx >= 0:
-                combo_thinking.setCurrentIndex(t_idx)
-            else:
-                combo_thinking.setCurrentText("low")
-
-        # 3. Light Model
+        # 3. Light Tier
         light_val = self.settings.get(f"core.{provider_id}.light-model", "")
         if not light_val:
             legacy_light = self.settings.get(f"core.{provider_id}.light-models", [])
@@ -4609,21 +5225,25 @@ class SettingsPanelWidget(QWidget):
                 light_val = legacy_light
         if not light_val:
             light_val = cfg["default_light_model"]
+        self._set_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_light_model", None),
+            getattr(self, f"ui_{provider_id}_custom_light_model", None),
+            light_val,
+        )
 
-        if combo_light:
-            idx_l = combo_light.findText(light_val)
-            if idx_l >= 0:
-                combo_light.setCurrentIndex(idx_l)
-                if custom_light:
-                    custom_light.setText("")
-                    custom_light.setVisible(False)
-            else:
-                c_idx = combo_light.findText("Custom...")
-                if c_idx >= 0:
-                    combo_light.setCurrentIndex(c_idx)
-                if custom_light:
-                    custom_light.setText(light_val)
-                    custom_light.setVisible(True)
+        # 4. Effort levels for all 3 tiers
+        effort_specs = (
+            (f"ui_{provider_id}_powerful_thinking_level", f"core.{provider_id}.powerful-thinking-level", "high"),
+            (f"ui_{provider_id}_thinking_level", f"core.{provider_id}.thinking-level", "low"),
+            (f"ui_{provider_id}_light_thinking_level", f"core.{provider_id}.light-thinking-level", "low"),
+        )
+        for attr, key, default_val in effort_specs:
+            cb = getattr(self, attr, None)
+            if not cb:
+                continue
+            val = str(self.settings.get(key, default_val) or default_val).lower()
+            idx = cb.findText(val)
+            cb.setCurrentIndex(idx if idx >= 0 else cb.findText(default_val))
 
     def _save_provider_model_controls(self, provider_id):
         if provider_id == "openrouter":
@@ -4633,38 +5253,44 @@ class SettingsPanelWidget(QWidget):
         cfg = PROVIDER_MODELS.get(provider_id)
         if not cfg:
             return
-        combo_model = getattr(self, f"ui_{provider_id}_model", None)
-        custom_model = getattr(self, f"ui_{provider_id}_custom_model", None)
-        combo_thinking = getattr(self, f"ui_{provider_id}_thinking_level", None)
-        combo_light = getattr(self, f"ui_{provider_id}_light_model", None)
-        custom_light = getattr(self, f"ui_{provider_id}_custom_light_model", None)
-
-        if not combo_model:
+        if not getattr(self, f"ui_{provider_id}_model", None):
             return
 
-        # Primary Model
-        if combo_model.currentText() == "Custom...":
-            primary_model = (custom_model.text().strip() if custom_model else "") or cfg["default_model"]
-        else:
-            primary_model = combo_model.currentText().strip() or cfg["default_model"]
+        powerful_model = self._read_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_powerful_model", None),
+            getattr(self, f"ui_{provider_id}_custom_powerful_model", None),
+            cfg["default_powerful_model"],
+        )
+        balanced_model = self._read_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_model", None),
+            getattr(self, f"ui_{provider_id}_custom_model", None),
+            cfg["default_model"],
+        )
+        light_model = self._read_combo_or_custom(
+            getattr(self, f"ui_{provider_id}_light_model", None),
+            getattr(self, f"ui_{provider_id}_custom_light_model", None),
+            cfg["default_light_model"],
+        )
 
-        # Thinking Level
-        thinking_level = (combo_thinking.currentText().strip().lower() if combo_thinking else "low") or "low"
+        pow_cb = getattr(self, f"ui_{provider_id}_powerful_thinking_level", None)
+        bal_cb = getattr(self, f"ui_{provider_id}_thinking_level", None)
+        lig_cb = getattr(self, f"ui_{provider_id}_light_thinking_level", None)
 
-        # Light Model
-        if combo_light and combo_light.currentText() == "Custom...":
-            light_model = (custom_light.text().strip() if custom_light else "") or cfg["default_light_model"]
-        elif combo_light:
-            light_model = combo_light.currentText().strip() or cfg["default_light_model"]
-        else:
-            light_model = cfg["default_light_model"]
+        pow_effort = (pow_cb.currentText().strip().lower() if pow_cb else "high") or "high"
+        bal_effort = (bal_cb.currentText().strip().lower() if bal_cb else "low") or "low"
+        lig_effort = (lig_cb.currentText().strip().lower() if lig_cb else "low") or "low"
 
-        self.settings.set(f"core.{provider_id}.model", primary_model)
-        self.settings.set(f"core.{provider_id}.thinking-level", thinking_level)
+        self.settings.set(f"core.{provider_id}.powerful-model", powerful_model)
+        self.settings.set(f"core.{provider_id}.powerful-thinking-level", pow_effort)
+        self.settings.set(f"core.{provider_id}.model", balanced_model)
+        self.settings.set(f"core.{provider_id}.balanced-model", balanced_model)
+        self.settings.set(f"core.{provider_id}.thinking-level", bal_effort)
+        self.settings.set(f"core.{provider_id}.balanced-thinking-level", bal_effort)
         self.settings.set(f"core.{provider_id}.light-model", light_model)
+        self.settings.set(f"core.{provider_id}.light-thinking-level", lig_effort)
 
         # Legacy lists synchronization for backwards compatibility
-        self.settings.set(f"core.{provider_id}.{provider_id}-models", [primary_model, light_model])
+        self.settings.set(f"core.{provider_id}.{provider_id}-models", [balanced_model, light_model])
         self.settings.set(f"core.{provider_id}.light-models", [light_model])
 
     def load_system_config(self):
@@ -4877,6 +5503,17 @@ class SettingsPanelWidget(QWidget):
                 "core.tts.gemini.model-name", "Sulafat"))
             self.ui_fallback_voice.setText(self.settings.get(
                 "core.tts.piper.model-name-piper", "en_GB-cori-high"))
+
+            if hasattr(self, "ui_voice_gemini_model"):
+                tts_model = self.settings.get("core.tts.gemini.tts-model", "")
+                if not tts_model:
+                    v_list = self.settings.get("core.gemini.voice-models", ["gemini-3.8-flash-tts"])
+                    tts_model = v_list[0] if isinstance(v_list, list) and v_list else "gemini-3.8-flash-tts"
+                self._set_combo_or_custom(
+                    self.ui_voice_gemini_model,
+                    getattr(self, "ui_voice_gemini_custom_model", None),
+                    tts_model,
+                )
 
             tts_provider = self.settings.get("core.tts.provider")
             if tts_provider is None:
@@ -5117,6 +5754,32 @@ class SettingsPanelWidget(QWidget):
             self.ui_max_memories.setValue(self.settings.get(
                 "core.agent.max-short-term-memories", 24))
 
+            # Desktop Control settings
+            if hasattr(self, 'ui_use_desktop'):
+                self._desktop_engram_active = self._is_desktop_engram_enabled_for_current_agent()
+                allow_interactions = bool(self.settings.get("core.desktop.allow_interactions", True))
+                self.ui_use_desktop.setChecked(allow_interactions)
+                if hasattr(self, '_sync_desktop_inputs'):
+                    self._sync_desktop_inputs(allow_interactions)
+                self.ui_desktop_persist_session.setChecked(
+                    bool(self.settings.get("core.desktop.persist_session", True)))
+                self.ui_desktop_override_shortcut.setText(
+                    str(self.settings.get("core.desktop.override_shortcut", "CTRL+SHIFT+Escape") or "CTRL+SHIFT+Escape"))
+                try:
+                    max_dim = int(self.settings.get("core.desktop.screenshot_max_dimension", 854))
+                except (TypeError, ValueError):
+                    max_dim = 854
+                self.ui_desktop_screenshot_max_dim.setValue(max(256, min(4096, max_dim)))
+                try:
+                    idle_min = int(self.settings.get("core.desktop.idle_timeout_minutes", 10))
+                except (TypeError, ValueError):
+                    idle_min = 10
+                self.ui_desktop_idle_timeout.setValue(max(0, min(120, idle_min)))
+                has_token = bool(str(self.settings.get("core.desktop.restore_token", "") or "").strip())
+                self.ui_desktop_token_status.setText(
+                    "Saved screen permission active." if has_token else "No saved screen permission."
+                )
+
             # Social checkboxes
             if hasattr(self, 'ui_use_email'):
                 self.ui_use_email.setChecked(
@@ -5213,6 +5876,14 @@ class SettingsPanelWidget(QWidget):
                 else:
                     self.settings.set("core.tts.gemini.model-name", auto_voice)
                     self.ui_voice.setText(auto_voice)
+
+                if hasattr(self, "ui_voice_gemini_model"):
+                    selected_tts_model = self._read_combo_or_custom(
+                        self.ui_voice_gemini_model,
+                        getattr(self, "ui_voice_gemini_custom_model", None),
+                        "gemini-3.8-flash-tts",
+                    )
+                    self.settings.set("core.tts.gemini.tts-model", selected_tts_model)
 
                 models = self.settings.get("core.gemini.voice-models")
                 self.settings.set("core.gemini.voice-models", normalize_gemini_voice_models(models))
@@ -5381,6 +6052,15 @@ class SettingsPanelWidget(QWidget):
                               self.ui_max_memories.value())
 
             # Tools
+            if hasattr(self, 'ui_use_desktop'):
+                self.settings.set("core.desktop.allow_interactions", self.ui_use_desktop.isChecked())
+                self.settings.set("core.desktop.persist_session", self.ui_desktop_persist_session.isChecked())
+                self.settings.set(
+                    "core.desktop.override_shortcut",
+                    self.ui_desktop_override_shortcut.text().strip() or "CTRL+SHIFT+Escape",
+                )
+                self.settings.set("core.desktop.screenshot_max_dimension", self.ui_desktop_screenshot_max_dim.value())
+                self.settings.set("core.desktop.idle_timeout_minutes", self.ui_desktop_idle_timeout.value())
             if hasattr(self, 'ui_use_email'):
                 self.settings.set("core.tools.email", self.ui_use_email.isChecked())
             if hasattr(self, 'ui_use_whatsapp'):
@@ -5403,6 +6083,7 @@ class SettingsPanelWidget(QWidget):
                 if self.settings:
                     self.settings.set("core.first-run", False)
                 self.save_settings()
+                self.set_wizard_mode(False)
                 self.wizard_finished.emit()
                 self.close_requested.emit()
         else:

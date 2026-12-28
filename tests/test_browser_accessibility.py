@@ -47,6 +47,14 @@ def browser_mgr(session_browser_manager, monkeypatch):
         return await real_sleep(min(float(delay), 0.02), *args, **kwargs)
 
     monkeypatch.setattr(bm.asyncio, "sleep", _fast_local_sleep)
+    orig_validate = bm.BrowserManager.validate_navigation_url
+
+    def _allow_tmp_file(self, url: str):
+        if isinstance(url, str) and url.startswith("file:///tmp/"):
+            return url, None
+        return orig_validate(self, url)
+
+    monkeypatch.setattr(bm.BrowserManager, "validate_navigation_url", _allow_tmp_file)
 
     mgr = session_browser_manager
     orig_get_setting = mgr._get_setting

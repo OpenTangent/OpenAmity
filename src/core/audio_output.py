@@ -26,6 +26,7 @@ from engrams.voice.gemini_tts.engram.worker import (
     build_gemini_tts_prompt,
     build_gemini_tts_style,
     normalize_gemini_voice_models,
+    resolve_gemini_voice_models,
     resolve_base_voice,
     synthesize_gemini_voice_sample,
     voice_to_character_profile,
@@ -443,13 +444,15 @@ def load_piper_voice(settings=None, status_callback=None):
         voice_name = "en_GB-cori-high"
         if settings:
             voice_name = settings.get("core.tts.piper.model-name-piper", "en_GB-cori-high")
-        if not voice_name or "-" not in voice_name:
-            if voice_name == "cori":
-                voice_name = "en_GB-cori-high"
-            else:
-                logging.getLogger("core.TTS.Piper").warning(
-                    f"Invalid Piper voice name '{voice_name}'. Using fallback.")
-                voice_name = "en_GB-cori-high"
+        if voice_name == "cori":
+            voice_name = "en_GB-cori-high"
+        if (
+            not isinstance(voice_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_]+-[A-Za-z0-9_]+-[A-Za-z0-9_]+", voice_name)
+        ):
+            logging.getLogger("core.TTS.Piper").warning(
+                f"Invalid or unsafe Piper voice name '{voice_name}'. Using fallback.")
+            voice_name = "en_GB-cori-high"
 
         parts = voice_name.split("-")
         if len(parts) < 3:
@@ -691,14 +694,7 @@ class TTSWorker(threading.Thread):
 
         self.voice_prompt = self.settings.get("core.tts.gemini.prompt", {})
 
-        raw_voice_models = self.settings.get(
-            "core.gemini.voice-models", [
-                "gemini-3.8-flash-tts",
-                "gemini-3.8-flash-lite-tts",
-                "gemini-3.1-flash-tts-preview"
-            ]
-        )
-        self.voice_models = normalize_gemini_voice_models(raw_voice_models)
+        self.voice_models = resolve_gemini_voice_models(self.settings)
         self.model = self.voice_models[0]
 
         self.process = None
@@ -1019,7 +1015,7 @@ class TTSWorker(threading.Thread):
                     "-f", "s16le", "-ar", "24000", "-ac", "1", "-"
                 ],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
             self.process = subprocess.Popen(
                 [
@@ -1166,14 +1162,7 @@ class TTSWorker(threading.Thread):
             http_options=types.HttpOptions(api_version="v1beta")
         )
 
-        raw_voice_models = self.settings.get(
-            "core.gemini.voice-models", [
-                "gemini-3.8-flash-tts",
-                "gemini-3.8-flash-lite-tts",
-                "gemini-3.1-flash-tts-preview"
-            ]
-        )
-        voice_models = normalize_gemini_voice_models(raw_voice_models)
+        voice_models = resolve_gemini_voice_models(self.settings)
         self.voice_models = voice_models
 
         max_attempts = max(2, len(voice_models))
@@ -1523,14 +1512,7 @@ def _synthesize_gemini_to_opus(text: str, output_path: str, settings, agent_id: 
         style = custom_style if custom_style else (settings.get("core.tts.gemini.style", "Warm & Empathetic") if settings else "Warm & Empathetic")
         resolved_voice = resolve_base_voice(gender, age, style)
 
-    raw_voice_models = settings.get(
-        "core.gemini.voice-models", [
-            "gemini-3.8-flash-tts",
-            "gemini-3.8-flash-lite-tts",
-            "gemini-3.1-flash-tts-preview"
-        ]
-    ) if settings else []
-    voice_models = normalize_gemini_voice_models(raw_voice_models)
+    voice_models = resolve_gemini_voice_models(settings)
 
     client = genai.Client(
         api_key=api_key,
@@ -1589,7 +1571,7 @@ def _synthesize_gemini_to_opus(text: str, output_path: str, settings, agent_id: 
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE
+                stderr=subprocess.DEVNULL
             )
 
             try:
@@ -1625,7 +1607,7 @@ def _synthesize_gemini_to_opus(text: str, output_path: str, settings, agent_id: 
                 if leftover_pcm:
                     proc.stdin.write(leftover_pcm + b"\x00")
                 proc.stdin.close()
-                stderr = proc.stderr.read()
+                stderr = proc.stderr.read() if proc.stderr is not None else b""
                 proc.wait(timeout=15)
                 if proc.returncode != 0:
                     raise RuntimeError(f"FFmpeg encoding error (code {proc.returncode}): {stderr.decode(errors='replace')}")
@@ -1677,14 +1659,14 @@ def _synthesize_piper_to_opus(text: str, output_path: str, settings=None, status
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE
+        stderr=subprocess.DEVNULL
     )
     try:
         for chunk in voice.synthesize(clean_text):
             if chunk and chunk.audio_int16_bytes:
                 proc.stdin.write(chunk.audio_int16_bytes)
         proc.stdin.close()
-        stderr = proc.stderr.read()
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
         proc.wait(timeout=15)
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg encoding error (code {proc.returncode}): {stderr.decode(errors='replace')}")

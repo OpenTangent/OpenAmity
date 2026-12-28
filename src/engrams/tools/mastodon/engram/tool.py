@@ -1,3 +1,4 @@
+import re
 import json
 from typing import List, Dict, Any
 from core.cerebrum import Tool
@@ -150,7 +151,22 @@ class MastodonTool(Tool):
             }
         ]
 
+    _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9_.@:~-]{1,128}$")
+
+    @classmethod
+    def _validate_path_segments(cls, kwargs: dict) -> str:
+        for key in ("status_id", "account_id", "notification_id", "tag", "list_id"):
+            val = kwargs.get(key)
+            if val is not None and str(val).strip() != "":
+                s = str(val).strip()
+                if ".." in s or not cls._SAFE_PATH_SEG_RE.match(s):
+                    return f"Error: Invalid {key} (disallowed URL path characters)."
+        return ""
+
     def execute(self, command: str, *args, **kwargs) -> str:
+        _seg_err = self._validate_path_segments(kwargs)
+        if _seg_err:
+            return _seg_err
         if not self.client:
             return "Error: Mastodon credentials not found in environment."
 

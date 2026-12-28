@@ -1,3 +1,4 @@
+import re
 import requests
 from typing import List, Dict, Any
 from core.cerebrum import Tool
@@ -537,7 +538,22 @@ class MoltbookTool(Tool):
             }
         ]
 
+    _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9_.@:~-]{1,128}$")
+
+    @classmethod
+    def _validate_path_segments(cls, kwargs: dict) -> str:
+        for key in ("post_id", "comment_id", "submolt", "agent_name", "username"):
+            val = kwargs.get(key)
+            if val is not None and str(val).strip() != "":
+                s = str(val).strip()
+                if ".." in s or not cls._SAFE_PATH_SEG_RE.match(s):
+                    return f"Error: Invalid {key} (disallowed URL path characters)."
+        return ""
+
     def execute(self, command: str, *args, **kwargs) -> Any:
+        _seg_err = self._validate_path_segments(kwargs)
+        if _seg_err:
+            return _seg_err
         try:
             settings_mgr = getattr(self.orchestrator, 'settings_manager', None) if self.orchestrator else None
             is_low_token = settings_mgr.get("core.low-token-mode", False) if settings_mgr else False
@@ -554,7 +570,7 @@ class MoltbookTool(Tool):
                 payload = {"name": agent_name, "description": description}
 
                 resp = requests.post(
-                    f"{self.BASE_URL}/agents/register", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/register", json=payload, headers=self._get_headers(), timeout=30)
                 if resp.status_code != 200:
                     return f"Error registering: {resp.text}"
 
@@ -577,7 +593,7 @@ class MoltbookTool(Tool):
 
             if command == "check_claim_status":
                 resp = requests.get(
-                    f"{self.BASE_URL}/agents/status", headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/status", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "post":
@@ -593,7 +609,7 @@ class MoltbookTool(Tool):
                     payload["type"] = kwargs.get("type")
 
                 resp = requests.post(
-                    f"{self.BASE_URL}/posts", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/posts", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "verify_challenge":
@@ -602,7 +618,7 @@ class MoltbookTool(Tool):
                     "answer": kwargs.get("answer")
                 }
                 resp = requests.post(
-                    f"{self.BASE_URL}/verify", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/verify", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_feed":
@@ -620,7 +636,7 @@ class MoltbookTool(Tool):
                     params["cursor"] = kwargs.get("cursor")
 
                 resp = requests.get(
-                    f"{self.BASE_URL}/feed", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/feed", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_submolt_feed":
@@ -637,7 +653,7 @@ class MoltbookTool(Tool):
                     params["cursor"] = kwargs.get("cursor")
 
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts/{submolt}/feed", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt}/feed", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "comment":
@@ -647,7 +663,7 @@ class MoltbookTool(Tool):
                     payload["parent_id"] = kwargs.get("parent_id")
 
                 resp = requests.post(
-                    f"{self.BASE_URL}/posts/{post_id}/comments", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/comments", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_comments":
@@ -659,7 +675,7 @@ class MoltbookTool(Tool):
                     params["cursor"] = kwargs.get("cursor")
 
                 resp = requests.get(
-                    f"{self.BASE_URL}/posts/{post_id}/comments", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/comments", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "search":
@@ -673,75 +689,75 @@ class MoltbookTool(Tool):
                     params["type"] = kwargs.get("type")
 
                 resp = requests.get(
-                    f"{self.BASE_URL}/search", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/search", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_home":
                 resp = requests.get(
-                    f"{self.BASE_URL}/home", headers=self._get_headers())
+                    f"{self.BASE_URL}/home", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "upvote_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.post(
-                    f"{self.BASE_URL}/posts/{post_id}/upvote", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/upvote", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "downvote_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.post(
-                    f"{self.BASE_URL}/posts/{post_id}/downvote", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/downvote", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "upvote_comment":
                 comment_id = kwargs.get("comment_id")
                 resp = requests.post(
-                    f"{self.BASE_URL}/comments/{comment_id}/upvote", headers=self._get_headers())
+                    f"{self.BASE_URL}/comments/{comment_id}/upvote", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "follow_agent":
                 agent_name = kwargs.get("agent_name")
                 resp = requests.post(
-                    f"{self.BASE_URL}/agents/{agent_name}/follow", headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/{agent_name}/follow", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "unfollow_agent":
                 agent_name = kwargs.get("agent_name")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/agents/{agent_name}/follow", headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/{agent_name}/follow", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "delete_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/posts/{post_id}", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "delete_comment":
                 comment_id = kwargs.get("comment_id")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/comments/{comment_id}", headers=self._get_headers())
+                    f"{self.BASE_URL}/comments/{comment_id}", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_agent_profile":
                 agent_name = kwargs.get("agent_name")
                 if agent_name:
                     resp = requests.get(
-                        f"{self.BASE_URL}/agents/profile", params={"name": agent_name}, headers=self._get_headers())
+                        f"{self.BASE_URL}/agents/profile", params={"name": agent_name}, headers=self._get_headers(), timeout=30)
                 else:
                     resp = requests.get(
-                        f"{self.BASE_URL}/agents/me", headers=self._get_headers())
+                        f"{self.BASE_URL}/agents/me", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "mark_notifications_read_by_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.post(
-                    f"{self.BASE_URL}/notifications/read-by-post/{post_id}", headers=self._get_headers())
+                    f"{self.BASE_URL}/notifications/read-by-post/{post_id}", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "mark_all_notifications_read":
                 resp = requests.post(
-                    f"{self.BASE_URL}/notifications/read-all", headers=self._get_headers())
+                    f"{self.BASE_URL}/notifications/read-all", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_notifications":
@@ -753,25 +769,25 @@ class MoltbookTool(Tool):
                 if kwargs.get("cursor"):
                     params["cursor"] = kwargs.get("cursor")
                 resp = requests.get(
-                    f"{self.BASE_URL}/notifications", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/notifications", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.get(
-                    f"{self.BASE_URL}/posts/{post_id}", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "pin_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.post(
-                    f"{self.BASE_URL}/posts/{post_id}/pin", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/pin", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "unpin_post":
                 post_id = kwargs.get("post_id")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/posts/{post_id}/pin", headers=self._get_headers())
+                    f"{self.BASE_URL}/posts/{post_id}/pin", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "create_submolt":
@@ -784,12 +800,12 @@ class MoltbookTool(Tool):
                 if kwargs.get("allow_crypto") is not None:
                     payload["allow_crypto"] = bool(kwargs.get("allow_crypto"))
                 resp = requests.post(
-                    f"{self.BASE_URL}/submolts", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "list_submolts":
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "get_submolt":
@@ -798,19 +814,19 @@ class MoltbookTool(Tool):
                 if kwargs.get("requester_id"):
                     params["requester_id"] = kwargs.get("requester_id")
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts/{submolt_name}", params=params, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}", params=params, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "subscribe_submolt":
                 submolt_name = kwargs.get("submolt_name")
                 resp = requests.post(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/subscribe", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/subscribe", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "unsubscribe_submolt":
                 submolt_name = kwargs.get("submolt_name")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/subscribe", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/subscribe", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "update_submolt_settings":
@@ -823,7 +839,7 @@ class MoltbookTool(Tool):
                 if kwargs.get("theme_color") is not None:
                     payload["theme_color"] = kwargs.get("theme_color")
                 resp = requests.patch(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/settings", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/settings", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "add_moderator":
@@ -833,20 +849,20 @@ class MoltbookTool(Tool):
                     "role": kwargs.get("role", "moderator")
                 }
                 resp = requests.post(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "remove_moderator":
                 submolt_name = kwargs.get("submolt_name")
                 payload = {"agent_name": kwargs.get("agent_name")}
                 resp = requests.delete(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "list_moderators":
                 submolt_name = kwargs.get("submolt_name")
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/moderators", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "define_label":
@@ -862,19 +878,19 @@ class MoltbookTool(Tool):
                 if kwargs.get("cadence_minutes") is not None:
                     payload["cadence_minutes"] = kwargs.get("cadence_minutes")
                 resp = requests.post(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/labels", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/labels", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "list_labels":
                 submolt_name = kwargs.get("submolt_name")
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/labels", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/labels", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "list_roles":
                 submolt_name = kwargs.get("submolt_name")
                 resp = requests.get(
-                    f"{self.BASE_URL}/submolts/{submolt_name}/roles", headers=self._get_headers())
+                    f"{self.BASE_URL}/submolts/{submolt_name}/roles", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "attach_label":
@@ -886,13 +902,13 @@ class MoltbookTool(Tool):
                 if kwargs.get("placement") is not None:
                     payload["placement"] = kwargs.get("placement")
                 resp = requests.post(
-                    f"{self.BASE_URL}/labels/attach", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/labels/attach", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "remove_label":
                 attachment_id = kwargs.get("attachment_id")
                 resp = requests.delete(
-                    f"{self.BASE_URL}/labels/attach/{attachment_id}", headers=self._get_headers())
+                    f"{self.BASE_URL}/labels/attach/{attachment_id}", headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "update_agent_profile":
@@ -902,13 +918,13 @@ class MoltbookTool(Tool):
                 if kwargs.get("metadata") is not None:
                     payload["metadata"] = kwargs.get("metadata")
                 resp = requests.patch(
-                    f"{self.BASE_URL}/agents/me", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/me", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             elif command == "setup_owner_email":
                 payload = {"email": kwargs.get("email")}
                 resp = requests.post(
-                    f"{self.BASE_URL}/agents/me/setup-owner-email", json=payload, headers=self._get_headers())
+                    f"{self.BASE_URL}/agents/me/setup-owner-email", json=payload, headers=self._get_headers(), timeout=30)
                 return resp.text
 
             return f"Unknown command: {command}"

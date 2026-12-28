@@ -650,6 +650,8 @@ class PredictionLedger:
         else:
             if isinstance(ttl_days, bool) or not isinstance(ttl_days, (int, float)):
                 raise ValueError(f"ttl_days must be a positive integer, got {ttl_days!r}.")
+            if not math.isfinite(float(ttl_days)):
+                raise ValueError(f"ttl_days must be a finite positive integer, got {ttl_days!r}.")
             eff_ttl = max(1, min(365, int(ttl_days)))
 
         clean_tag = _WHITESPACE_RE.sub(" ", str(context_tag or "").strip())[:MAX_CONTEXT_TAG_CHARS]

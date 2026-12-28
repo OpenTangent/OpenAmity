@@ -357,7 +357,7 @@ def test_identity_immutability_sleep_exemption_gating_and_kv_cache(isolated_env)
     chat.add_message("User", "Are there any unread items?")
     chat.add_message("Agent", "All clear, 0 unread messages and nothing found.")
 
-    # Verify Tier 0 discovery (49 built-in Engrams, reflective_selfhood forkable / system_protected=False)
+    # Verify Tier 0 discovery (48 built-in Engrams, reflective_selfhood forkable / system_protected=False)
     em = EngramManager(auto_reap=False)
     t0 = em.discover_tier(EngramTier.SYSTEM)
     assert "reflective_selfhood" in t0
@@ -644,7 +644,9 @@ def test_outer_sphere_slot_preserves_s1_s3_prioritizes_linked_rotates_and_bypass
     dyn = mp.wake_up_dynamic()
     assert dyn.startswith(MEMORY_BEGIN)
     assert dyn.endswith(MEMORY_END)
-    assert "Perspective: Planetary Biosphere" in dyn
+    # Turn 0 wake is scoped to S1+S2 (+active perspectives); outer spheres are not dumped.
+    assert "Perspective: Planetary Biosphere" not in dyn
+    assert "Perspective: Self" in dyn
 
 
 # ---------------------------------------------------------------------------

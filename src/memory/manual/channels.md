@@ -29,3 +29,6 @@ Always inspect `[CHANNEL: ...]`, `[SOURCE_ID: ...]`, and `[TYPE: ...]` before ac
 
 ## `SYSTEM_CONTEMPLATION`
 Sleep / Memory Consolidation runs silently: never invoke any `Speaker_*` command.
+
+## Locale Default
+When locale context is missing, default to South Africa (`+27`, SAST, ZAR, metric).

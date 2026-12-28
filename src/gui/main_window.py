@@ -1,10 +1,10 @@
 import sys
 import logging
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                               QTextEdit, QMenu, QStackedLayout,
+                               QTextEdit, QStackedLayout,
                                QStackedWidget, QMessageBox)
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeyEvent, QAction, QShortcut, QKeySequence
+from PySide6.QtGui import QKeyEvent, QShortcut, QKeySequence
 
 from gui.spellcheck import SpellCheckHighlighter
 from gui.logger_formatter import QtLoggingHandler, StreamLogger
@@ -12,6 +12,7 @@ from gui.agent_view import AgentView
 from gui.chatroom_view import ChatroomView
 from gui.chatroom_sidebar import ChatroomSidebar, SidebarAgentButton as AgentTabButton
 from gui.chatroom_editor_panel import ChatroomEditorPanel
+from gui.desktop_control_pill import DesktopControlPill
 from gui.engram_manager_panel import EngramManagerPanel
 from core.chatroom_manager import ChatroomManager
 
@@ -92,6 +93,8 @@ class MainWindow(QMainWindow):
         self.current_context = ("all", None)  # ("all", None) or ("room", chatroom_id)
         self._shutting_down = False
         self.agents_pending_shutdown = 0
+        self._desktop_managers = {}
+        self.desktop_control_pill = None
 
         self.ui_agent_busy_state_changed.connect(
             self._on_agent_busy_state_changed)
@@ -122,21 +125,32 @@ class MainWindow(QMainWindow):
             self.append_to_agent_console)
         logging.getLogger().addHandler(self.qt_logger)
 
-        # Central layout
+        # Central layout (docked Desktop Control banner above full workspace)
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
 
-        self.main_hlayout = QHBoxLayout(self.central_widget)
+        self.root_vlayout = QVBoxLayout(self.central_widget)
+        self.root_vlayout.setContentsMargins(0, 0, 0, 0)
+        self.root_vlayout.setSpacing(0)
+
+        self.desktop_control_pill = DesktopControlPill(parent=self.central_widget)
+        self.root_vlayout.addWidget(self.desktop_control_pill)
+
+        self.main_hlayout = QHBoxLayout()
         self.main_hlayout.setContentsMargins(0, 0, 0, 0)
         self.main_hlayout.setSpacing(0)
+        self.root_vlayout.addLayout(self.main_hlayout, 1)
 
         # Unified Navigation Sidebar (runs full height down the left side)
         self.chatroom_sidebar = ChatroomSidebar(self.agent_manager, self)
         self.chatroom_sidebar.agent_selected.connect(self.on_agent_tab_clicked)
         self.chatroom_sidebar.new_agent_requested.connect(self.add_new_agent)
+        self.chatroom_sidebar.agent_consolidate_sleep_requested.connect(self.consolidate_sleep_agent)
+        self.chatroom_sidebar.agent_delete_requested.connect(self.delete_agent)
         self.chatroom_sidebar.chatroom_selected.connect(self._on_sidebar_chatroom_selected)
         self.chatroom_sidebar.new_chatroom_requested.connect(self.open_new_chatroom)
         self.chatroom_sidebar.edit_chatroom_requested.connect(self.open_edit_chatroom)
+        self.chatroom_sidebar.chatroom_delete_requested.connect(self.delete_chatroom)
         self.main_hlayout.addWidget(self.chatroom_sidebar)
 
         self.left_container = QWidget()
@@ -149,71 +163,30 @@ class MainWindow(QMainWindow):
         self.consoles_stack.hide()
         self.main_hlayout.addWidget(self.consoles_stack, 1)
 
-        # Contextual Hamburger Menu (docked into sidebar bottom settings bar)
-        self.hamburger_menu = QMenu(self)
-        self.hamburger_menu.setStyleSheet(
-            "QMenu { background-color: #222; color: #FFF; border: 1px solid #444; } QMenu::item:selected { background-color: #333; }")
-
-        self.agent_menu_actions = []
-        agent_sections = [
-            "Cognitive Provider",
-            "Basic Agent Settings",
-            "Agent Values and Aspirations",
-            "Agent Voice",
-            "Media Provider",
-            "Social Accounts",
-            "Other Agent Settings"
-        ]
-
-        for i, title in enumerate(agent_sections):
-            action = QAction(title, self)
-            action.triggered.connect(
-                lambda checked=False, idx=(i + 1): self.show_settings_section(idx))
-            self.hamburger_menu.addAction(action)
-            self.agent_menu_actions.append(action)
-
-        self.action_engram_manager = QAction("Engram Manager", self)
-        self.action_engram_manager.triggered.connect(self.show_engram_manager)
-        self.hamburger_menu.addAction(self.action_engram_manager)
-        self.agent_menu_actions.append(self.action_engram_manager)
-
-        self.action_consolidate_sleep = QAction("Consolidate & Sleep", self)
-        self.action_consolidate_sleep.triggered.connect(self.consolidate_sleep_current_agent)
-        self.hamburger_menu.addAction(self.action_consolidate_sleep)
-        self.agent_menu_actions.append(self.action_consolidate_sleep)
-
-        self.action_delete_agent = QAction("Delete Agent", self)
-        self.action_delete_agent.triggered.connect(self.delete_current_agent)
-        self.hamburger_menu.addAction(self.action_delete_agent)
-        self.agent_menu_actions.append(self.action_delete_agent)
-
-        self.action_edit_chatroom = QAction("Edit Chatroom", self)
-        self.action_edit_chatroom.triggered.connect(self._on_menu_edit_chatroom)
-        self.hamburger_menu.addAction(self.action_edit_chatroom)
-
-        self.action_delete_chatroom = QAction("Delete Chatroom", self)
-        self.action_delete_chatroom.triggered.connect(self.delete_current_chatroom)
-        self.hamburger_menu.addAction(self.action_delete_chatroom)
-
-        self.chatroom_menu_actions = [self.action_edit_chatroom, self.action_delete_chatroom]
-
-        self.menu_separator = self.hamburger_menu.addSeparator()
-
-        system_settings_action = QAction("System Settings", self)
-        system_settings_action.triggered.connect(
-            lambda checked=False: self.show_settings_section(8))
-        self.hamburger_menu.addAction(system_settings_action)
-
-        exit_action = QAction("Exit", self)
-        exit_action.triggered.connect(self.close)
-        self.hamburger_menu.addAction(exit_action)
-
-        self.chatroom_sidebar.set_hamburger_menu(self.hamburger_menu)
-        self.hamburger_btn = self.chatroom_sidebar.hamburger_btn
+        # Open Amity Settings sidebar panel (cog button docked in sidebar bottom bar)
+        self.btn_open_amity_settings = self.chatroom_sidebar.btn_open_amity_settings
+        self.chatroom_sidebar.set_settings_lock_predicate(
+            lambda: bool(getattr(self.settings_panel, 'wizard_mode', False)))
+        self.chatroom_sidebar.settings_close_requested.connect(self.close_open_amity_settings)
+        self.chatroom_sidebar.settings_agent_section_requested.connect(
+            lambda aid, idx: self.show_settings_section(idx, agent_id=aid))
+        self.chatroom_sidebar.settings_agent_engram_manager_requested.connect(
+            lambda aid: self.show_engram_manager(agent_id=aid))
+        self.chatroom_sidebar.settings_agent_consolidate_sleep_requested.connect(
+            self.consolidate_sleep_agent)
+        self.chatroom_sidebar.settings_agent_delete_requested.connect(self.delete_agent)
+        self.chatroom_sidebar.settings_chatroom_edit_requested.connect(self.open_edit_chatroom)
+        self.chatroom_sidebar.settings_chatroom_delete_requested.connect(self.delete_chatroom)
+        self.chatroom_sidebar.settings_system_settings_requested.connect(
+            lambda: self.show_settings_section(8))
+        self.chatroom_sidebar.settings_exit_requested.connect(lambda: self.close())
         self.btn_add_agent = self.chatroom_sidebar.btn_add_agent
 
         self.sidebar_toggle_shortcut = QShortcut(QKeySequence("Ctrl+B"), self)
         self.sidebar_toggle_shortcut.activated.connect(self.chatroom_sidebar.toggle_collapsed)
+
+        self.settings_toggle_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
+        self.settings_toggle_shortcut.activated.connect(self.toggle_open_amity_settings)
 
         # Content Area (Stacked: Views vs Settings vs Chatroom Editor)
         self.content_container = QWidget()
@@ -234,8 +207,12 @@ class MainWindow(QMainWindow):
         from gui.settings_panel import SettingsPanelWidget
         self.settings_panel = SettingsPanelWidget()
         self.settings_panel.agent_manager = self.agent_manager
+        self._wizard_creating_agent_id = None
+        self._wizard_return_context = None
         self.settings_panel.close_requested.connect(self.hide_settings)
         self.settings_panel.wizard_finished.connect(self.on_wizard_finished)
+        if hasattr(self.settings_panel, "wizard_cancelled"):
+            self.settings_panel.wizard_cancelled.connect(self.on_wizard_cancelled)
         self.settings_panel.settings_saved.connect(self.on_settings_saved)
         self.settings_panel.agent_restored.connect(self.on_agent_restored)
         self.stacked_layout.addWidget(self.settings_panel)
@@ -327,13 +304,6 @@ class MainWindow(QMainWindow):
         self.consoles_stack.setCurrentWidget(
             self.agent_views[target_agent_id].console_log)
 
-        # Configure hamburger menu for agent
-        for action in self.agent_menu_actions:
-            action.setVisible(True)
-        for action in self.chatroom_menu_actions:
-            action.setVisible(False)
-        if hasattr(self, 'menu_separator') and self.menu_separator:
-            self.menu_separator.setVisible(True)
 
         # Update sidebar selection (deselects chatrooms, collapses room member lists, selects agent)
         self.chatroom_sidebar.set_selected_agent(target_agent_id)
@@ -344,11 +314,11 @@ class MainWindow(QMainWindow):
                 v.set_active_tab(aid == target_agent_id)
 
         # Point settings panel and local Engram manager to this agent
-        orchestrator = self.agent_views[target_agent_id].orchestrator
-        self.settings_panel.load_settings(orchestrator.settings_manager)
-        self.engram_manager_panel.set_agent_id(target_agent_id)
-
+        # (never overwrite the active wizard's target settings while a creation wizard is in progress)
         if not getattr(self.settings_panel, 'wizard_mode', False):
+            orchestrator = self.agent_views[target_agent_id].orchestrator
+            self.settings_panel.load_settings(orchestrator.settings_manager)
+            self.engram_manager_panel.set_agent_id(target_agent_id)
             if was_showing_engram_manager:
                 self.stacked_layout.setCurrentIndex(3)
             else:
@@ -377,13 +347,6 @@ class MainWindow(QMainWindow):
         self.agents_stack.setCurrentWidget(self.chatroom_view)
         self.consoles_stack.setCurrentWidget(self.chatroom_view.console_log)
 
-        # Configure hamburger menu for chatroom
-        for action in self.agent_menu_actions:
-            action.setVisible(False)
-        for action in self.chatroom_menu_actions:
-            action.setVisible(True)
-        if hasattr(self, 'menu_separator') and self.menu_separator:
-            self.menu_separator.setVisible(True)
 
         # Update sidebar selection (selects room and expands only its member agents)
         self.chatroom_sidebar.set_selected_chatroom(chatroom_id)
@@ -396,10 +359,6 @@ class MainWindow(QMainWindow):
         if not getattr(self.settings_panel, 'wizard_mode', False):
             self.hide_settings()
 
-    def _on_menu_edit_chatroom(self):
-        if self.current_context[0] == "room" and self.current_chatroom_id is not None:
-            self.open_edit_chatroom(self.current_chatroom_id)
-
     def open_new_chatroom(self):
         if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
             self.settings_panel.save_settings()
@@ -410,34 +369,44 @@ class MainWindow(QMainWindow):
         if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
             self.settings_panel.save_settings()
         self.chatroom_editor_panel.load_edit_chatroom(chatroom_id)
+        self.chatroom_sidebar.set_active_settings_item(("chatroom_edit", chatroom_id))
         self.stacked_layout.setCurrentIndex(2)
 
     def hide_chatroom_editor(self):
         self.stacked_layout.setCurrentIndex(0)
+        self.chatroom_sidebar.close_settings_panel()
         self.chatroom_sidebar.refresh_selected_room_members()
 
-    def show_engram_manager(self):
+    def _autosave_open_settings(self):
         if self.stacked_layout.currentIndex() == 1 and not getattr(self.settings_panel, 'wizard_mode', False):
             self.settings_panel.save_settings()
-        elif self.stacked_layout.currentIndex() == 2:
-            self.hide_chatroom_editor()
 
-        target_aid = (
-            self.current_agent_id
-            if self.current_agent_id in self.agent_views
-            else (
-                self.last_dm_agent_id
-                if self.last_dm_agent_id in self.agent_views
-                else (list(self.agent_views.keys())[0] if self.agent_views else None)
+    def show_engram_manager(self, agent_id: str = None):
+        self._autosave_open_settings()
+        if self.stacked_layout.currentIndex() == 2:
+            self.stacked_layout.setCurrentIndex(0)
+
+        if agent_id is not None and agent_id in self.agent_views:
+            target_aid = agent_id
+        else:
+            target_aid = (
+                self.current_agent_id
+                if self.current_agent_id in self.agent_views
+                else (
+                    self.last_dm_agent_id
+                    if self.last_dm_agent_id in self.agent_views
+                    else (list(self.agent_views.keys())[0] if self.agent_views else None)
+                )
             )
-        )
         if not target_aid:
             return
         self.engram_manager_panel.set_agent_id(target_aid)
+        self.chatroom_sidebar.set_active_settings_item(("agent_engram", target_aid))
         self.stacked_layout.setCurrentIndex(3)
 
     def hide_engram_manager(self):
         self.stacked_layout.setCurrentIndex(0)
+        self.chatroom_sidebar.close_settings_panel()
 
     def _on_engrams_changed(self, agent_id: str):
         if agent_id in self.agent_views:
@@ -448,10 +417,12 @@ class MainWindow(QMainWindow):
                     organ_host.reload()
                 except Exception as exc:
                     logging.debug(f"MainWindow: Non-fatal organ_host reload warning for '{agent_id}': {exc}")
+            self._attach_desktop_manager(agent_id, orch)
 
     def on_chatroom_saved(self, chatroom_id: int):
         self.chatroom_sidebar.refresh_rooms()
         self.switch_to_chatroom(chatroom_id)
+        self.chatroom_sidebar.close_settings_panel()
 
     def _on_editor_new_agent_requested(self):
         self.add_new_agent()
@@ -459,7 +430,10 @@ class MainWindow(QMainWindow):
     def delete_current_chatroom(self):
         if self.current_context[0] != "room" or self.current_chatroom_id is None:
             return
-        room = self.chatroom_manager.get_chatroom(self.current_chatroom_id)
+        self.delete_chatroom(self.current_chatroom_id)
+
+    def delete_chatroom(self, chatroom_id: int):
+        room = self.chatroom_manager.get_chatroom(chatroom_id)
         if not room or room.get("deleted_at") is not None:
             return
         room_name = room["name"]
@@ -470,10 +444,22 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
-        if reply == QMessageBox.Yes:
-            self.chatroom_manager.delete_chatroom(self.current_chatroom_id)
+        if reply != QMessageBox.Yes:
+            return
+        was_in_editor = (
+            self.stacked_layout.currentIndex() == 2
+            and getattr(self.chatroom_editor_panel, "current_chatroom_id", None) == chatroom_id
+        )
+        was_active = (self.current_context[0] == "room" and self.current_chatroom_id == chatroom_id)
+        self.chatroom_manager.delete_chatroom(chatroom_id)
+        if was_in_editor:
+            self.stacked_layout.setCurrentIndex(0)
+            self.chatroom_sidebar.set_active_settings_item(None)
+        if was_active:
             self.switch_to_all_agents()
-            self.chatroom_sidebar.refresh_rooms()
+        self.chatroom_sidebar.refresh_rooms()
+        if was_in_editor:
+            self.chatroom_sidebar.close_settings_panel()
 
     def _update_agent_activity_state(self, agent_id: str):
         busy, speaking = self._agent_busy_states.get(agent_id, (False, False))
@@ -606,7 +592,13 @@ class MainWindow(QMainWindow):
     def consolidate_sleep_current_agent(self):
         if not self.current_agent_id or self.current_agent_id not in self.agent_views:
             return
-        orch = self.agent_views[self.current_agent_id].orchestrator
+        self.consolidate_sleep_agent(self.current_agent_id)
+
+    def consolidate_sleep_agent(self, agent_id: str):
+        if not agent_id or agent_id not in self.agent_views:
+            return
+        self._autosave_open_settings()
+        orch = self.agent_views[agent_id].orchestrator
         if getattr(orch, "is_paused", False):
             QMessageBox.information(self, "Agent Paused", "Unpause the agent before running a sleep cycle.")
             return
@@ -618,6 +610,9 @@ class MainWindow(QMainWindow):
                 reason="Manual consolidation initiated by user",
                 trigger_source="manual_gui",
             )
+            if self.stacked_layout.currentIndex() in (1, 2, 3) and not getattr(self.settings_panel, 'wizard_mode', False):
+                self.stacked_layout.setCurrentIndex(0)
+            self.chatroom_sidebar.close_settings_panel()
 
     def navigate_to_agent_by_uid_or_id(self, target: str):
         if not target:
@@ -630,6 +625,62 @@ class MainWindow(QMainWindow):
         if aid and aid in self.agent_views:
             self.chatroom_sidebar.set_agents_collapsed(False)
             self.switch_to_all_agents(target_agent_id=aid)
+
+    @staticmethod
+    def _get_desktop_manager(orchestrator):
+        cerebrum = getattr(orchestrator, "cerebrum", None)
+        tools = getattr(cerebrum, "tools", None)
+        if not isinstance(tools, dict):
+            return None
+        desktop_tool = tools.get("Desktop")
+        if desktop_tool is None:
+            return None
+        return getattr(desktop_tool, "manager", None)
+
+    def _attach_desktop_manager(self, agent_id: str, orchestrator):
+        manager = self._get_desktop_manager(orchestrator)
+        prev = self._desktop_managers.get(agent_id)
+        if prev is manager:
+            return
+        if prev is not None:
+            self.desktop_control_pill.detach_manager(prev)
+            self._desktop_managers.pop(agent_id, None)
+        if manager is not None:
+            self.desktop_control_pill.attach_manager(manager)
+            self._desktop_managers[agent_id] = manager
+
+    def _detach_desktop_manager(self, agent_id: str):
+        manager = self._desktop_managers.pop(agent_id, None)
+        if manager is not None:
+            self.desktop_control_pill.detach_manager(manager)
+
+    def _detach_all_desktop_managers(self):
+        if hasattr(self, "_desktop_managers") and self._desktop_managers is not None:
+            self._desktop_managers.clear()
+        if hasattr(self, "desktop_control_pill") and self.desktop_control_pill is not None:
+            self.desktop_control_pill.detach_all()
+
+    def _has_active_desktop_session(self) -> bool:
+        if hasattr(self, "desktop_control_pill") and self.desktop_control_pill is not None:
+            if self.desktop_control_pill.is_desktop_active:
+                return True
+        managers = getattr(self, "_desktop_managers", None) or {}
+        return any(bool(getattr(m, "is_active", False)) for m in managers.values())
+
+    def _interrupt_active_desktop_sessions(self, trigger: str = "gui_stop_button") -> bool:
+        interrupted = False
+        if hasattr(self, "desktop_control_pill") and self.desktop_control_pill is not None:
+            interrupted = self.desktop_control_pill.trigger_stop(trigger=trigger)
+        if not interrupted:
+            managers = getattr(self, "_desktop_managers", None) or {}
+            for mgr in list(managers.values()):
+                if getattr(mgr, "is_active", False):
+                    try:
+                        mgr.interrupt_by_user(trigger=trigger)
+                        interrupted = True
+                    except Exception:
+                        logging.exception("MainWindow: failed interrupting DesktopManager")
+        return interrupted
 
     def add_agent_tab(self, agent_id):
         # Create orchestrator for agent
@@ -644,11 +695,32 @@ class MainWindow(QMainWindow):
         self.consoles_stack.addWidget(view.console_log)
 
         self._connect_orchestrator_signals(agent_id, orchestrator)
+        self._attach_desktop_manager(agent_id, orchestrator)
         self.chatroom_sidebar.refresh_agents()
         self.chatroom_sidebar.set_agent_paused(agent_id, orchestrator.is_paused)
 
+    def _set_settings_wizard_mode(self, enabled: bool, allow_cancel: bool = False):
+        try:
+            self.settings_panel.set_wizard_mode(enabled, allow_cancel=allow_cancel)
+        except TypeError:
+            self.settings_panel.set_wizard_mode(enabled)
+
     def add_new_agent(self):
+        if getattr(self.settings_panel, 'wizard_mode', False):
+            return
+        if (
+            self.current_context
+            and self.current_context[0] == "room"
+            and self.current_chatroom_id is not None
+        ):
+            self._wizard_return_context = ("room", self.current_chatroom_id)
+        elif self.current_agent_id and self.current_agent_id in self.agent_views:
+            self._wizard_return_context = ("agent", self.current_agent_id)
+        else:
+            self._wizard_return_context = None
+
         new_id = self.agent_manager.create_new_agent()
+        self._wizard_creating_agent_id = new_id
         self.add_agent_tab(new_id)
         self.switch_to_all_agents(target_agent_id=new_id)
         # Start wizard
@@ -657,22 +729,37 @@ class MainWindow(QMainWindow):
         self.check_first_launch()
 
     def delete_current_agent(self):
+        self.delete_agent(self.current_agent_id)
+
+    def delete_agent(self, aid: str):
+        if aid not in self.agent_views:
+            return
         if len(self.agent_views) <= 1:
             QMessageBox.warning(self, "Cannot Delete",
                                 "You cannot delete the last remaining agent.")
             return
 
-        agent_name = self.agent_manager.get_agent_name(self.current_agent_id)
+        agent_name = self.agent_manager.get_agent_name(aid)
         reply = QMessageBox.question(self, 'Confirm Deletion',
                                      f"Are you sure you want to permanently delete agent '{agent_name}'?\nThis will remove all their memory and state.",
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
 
         if reply == QMessageBox.Yes:
-            aid = self.current_agent_id
+            idx = self.stacked_layout.currentIndex()
+            was_open = (
+                (idx == 1 and getattr(self.settings_panel.settings, 'agent_id', None) == aid)
+                or (idx == 3 and getattr(self.engram_manager_panel, 'agent_id', None) == aid)
+            )
+            if was_open:
+                self.stacked_layout.setCurrentIndex(0)
+                self.chatroom_sidebar.set_active_settings_item(None)
 
-            # Switch away first
-            other_ids = [k for k in self.agent_views.keys() if k != aid]
-            self.switch_to_all_agents(target_agent_id=other_ids[0])
+            # Switch away first (only if the deleted agent is the active chat view)
+            if aid == self.current_agent_id:
+                other_ids = [k for k in self.agent_views.keys() if k != aid]
+                self.switch_to_all_agents(target_agent_id=other_ids[0])
+            if self.last_dm_agent_id == aid:
+                self.last_dm_agent_id = next(k for k in self.agent_views if k != aid)
 
             # Disconnect shutdown signal so deleting an individual agent does not trigger app shutdown
             orch = self.agent_manager.get_orchestrator(aid)
@@ -683,6 +770,7 @@ class MainWindow(QMainWindow):
                     pass
 
             # Remove UI elements
+            self._detach_desktop_manager(aid)
             self._agent_busy_states.pop(aid, None)
             self._agent_async_tasks.pop(aid, None)
             view = self.agent_views.pop(aid)
@@ -696,6 +784,8 @@ class MainWindow(QMainWindow):
             self.chatroom_sidebar.remove_agent(aid)
             self.chatroom_sidebar.refresh_agents()
             self.chatroom_sidebar.refresh_rooms()
+            if was_open:
+                self.chatroom_sidebar.close_settings_panel()
 
     def append_to_agent_console(self, agent_id, text):
         if agent_id == "global":
@@ -712,43 +802,161 @@ class MainWindow(QMainWindow):
             return
         settings = self.agent_views[target_aid].settings_manager
         if settings.get("core.first-run", False):
+            allow_cancel = len(self.agent_views) > 1
             self.settings_panel.load_settings(settings)
-            self.settings_panel.set_wizard_mode(True)
+            self._set_settings_wizard_mode(True, allow_cancel=allow_cancel)
             self.settings_panel.set_section(0)
+            self.chatroom_sidebar.close_settings_panel()
+            self.chatroom_sidebar.set_settings_locked(True)
             self.stacked_layout.setCurrentIndex(1)
 
-    def show_settings_section(self, index):
-        target_aid = self.current_agent_id if self.current_agent_id in self.agent_views else (list(self.agent_views.keys())[0] if self.agent_views else None)
+    def show_settings_section(self, index: int, agent_id: str = None):
+        self._autosave_open_settings()
+        if self.stacked_layout.currentIndex() == 2:
+            self.stacked_layout.setCurrentIndex(0)
+        if agent_id is not None and agent_id in self.agent_views:
+            target_aid = agent_id
+        else:
+            target_aid = self.current_agent_id if self.current_agent_id in self.agent_views else (list(self.agent_views.keys())[0] if self.agent_views else None)
         if target_aid and target_aid in self.agent_views:
             settings = self.agent_views[target_aid].settings_manager
             self.settings_panel.load_settings(settings)
         else:
             self.settings_panel.load_system_config()
-        self.settings_panel.set_wizard_mode(False)
+        self._set_settings_wizard_mode(False, allow_cancel=False)
         self.settings_panel.set_section(index)
+        if index == 8:
+            self.chatroom_sidebar.set_active_settings_item(("system_settings",))
+        elif target_aid:
+            self.chatroom_sidebar.set_active_settings_item(("agent_section", target_aid, index))
         self.stacked_layout.setCurrentIndex(1)
+
+    def open_open_amity_settings(self):
+        if getattr(self.settings_panel, 'wizard_mode', False):
+            return
+        self.chatroom_sidebar.open_settings_panel(preexpand_current=True)
+
+    def toggle_open_amity_settings(self):
+        if getattr(self.settings_panel, 'wizard_mode', False):
+            return
+        self.chatroom_sidebar.toggle_settings_panel()
+        # toggle emits settings_close_requested when closing; nothing else needed
+
+    def close_open_amity_settings(self):
+        """Close the Settings sidebar and return the main pane to the conversation view."""
+        self._autosave_open_settings()
+        if self.stacked_layout.currentIndex() in (1, 2, 3) and not getattr(self.settings_panel, 'wizard_mode', False):
+            self.stacked_layout.setCurrentIndex(0)
+            self.update_tab_names()
+        self.chatroom_sidebar.close_settings_panel()
 
     def hide_settings(self):
         self.stacked_layout.setCurrentIndex(0)
+        self.chatroom_sidebar.set_settings_locked(bool(getattr(self.settings_panel, 'wizard_mode', False)))
+        self.chatroom_sidebar.close_settings_panel()
         self.update_tab_names()
 
     def update_tab_names(self):
         self.chatroom_sidebar.update_agent_names()
 
     def on_wizard_finished(self):
+        self._wizard_creating_agent_id = None
+        self._wizard_return_context = None
+        self._set_settings_wizard_mode(False, allow_cancel=False)
+        self.chatroom_sidebar.set_settings_locked(False)
         self.hide_settings()
+        self.update_tab_names()
+
+    def on_wizard_cancelled(self):
+        if not getattr(self.settings_panel, 'wizard_mode', False):
+            return
+        aid = self._wizard_creating_agent_id or getattr(
+            getattr(self.settings_panel, 'settings', None), 'agent_id', None
+        )
+        if not aid or aid not in self.agent_views:
+            return
+        if len(self.agent_views) <= 1:
+            return
+        is_creating = (aid == self._wizard_creating_agent_id)
+        is_first_run = bool(self.agent_views[aid].settings_manager.get("core.first-run", False))
+        if not (is_creating or is_first_run):
+            return
+
+        return_ctx = self._wizard_return_context
+        self._wizard_creating_agent_id = None
+        self._wizard_return_context = None
+
+        # Exit wizard mode and leave settings view BEFORE switching so no auto-save recreates files
+        self.stacked_layout.setCurrentIndex(0)
+        self._set_settings_wizard_mode(False, allow_cancel=False)
+        self.settings_panel.settings = None
+        self.chatroom_sidebar.set_settings_locked(False)
+        self.chatroom_sidebar.set_active_settings_item(None)
+
+        other_ids = [k for k in self.agent_views.keys() if k != aid]
+        fallback_aid = other_ids[0]
+        if self.last_dm_agent_id == aid:
+            self.last_dm_agent_id = fallback_aid
+
+        if return_ctx and return_ctx[0] == "room":
+            room_id = return_ctx[1]
+            self.settings_panel.load_settings(self.agent_views[fallback_aid].settings_manager)
+            self.engram_manager_panel.set_agent_id(fallback_aid)
+            self.switch_to_chatroom(room_id)
+        else:
+            target_aid = (
+                return_ctx[1]
+                if (
+                    return_ctx
+                    and return_ctx[0] == "agent"
+                    and return_ctx[1] in self.agent_views
+                    and return_ctx[1] != aid
+                )
+                else fallback_aid
+            )
+            self.switch_to_all_agents(target_agent_id=target_aid)
+
+        # Disconnect shutdown signal so removing the cancelled agent does not trigger app shutdown
+        orch = self.agent_manager.get_orchestrator(aid)
+        if orch and hasattr(orch, 'on_shutdown_complete'):
+            try:
+                orch.on_shutdown_complete.disconnect(self.check_all_shutdown)
+            except Exception:
+                pass
+
+        # Remove UI elements for the cancelled agent only
+        self._detach_desktop_manager(aid)
+        self._agent_busy_states.pop(aid, None)
+        self._agent_async_tasks.pop(aid, None)
+        view = self.agent_views.pop(aid)
+        self.agents_stack.removeWidget(view)
+        self.consoles_stack.removeWidget(view.console_log)
+        view.cleanup()
+        view.deleteLater()
+
+        # Remove all created files and state for the cancelled agent only
+        self.agent_manager.delete_agent(aid)
+        self.chatroom_sidebar.remove_agent(aid)
+        self.chatroom_sidebar.refresh_agents()
+        self.chatroom_sidebar.refresh_rooms()
+        self.chatroom_sidebar.close_settings_panel()
         self.update_tab_names()
 
     def on_settings_saved(self):
         target_aid = getattr(self.settings_panel.settings, 'agent_id', None) or (self.current_agent_id if self.current_agent_id in self.agent_views else (list(self.agent_views.keys())[0] if self.agent_views else None))
         if target_aid and target_aid in self.agent_views:
-            orch = self.agent_views[target_aid].orchestrator
+            view = self.agent_views[target_aid]
+            orch = view.orchestrator
             orch.restart_worker()
+            self._attach_desktop_manager(target_aid, orch)
+            if hasattr(view, "refresh_tier_selector"):
+                view.refresh_tier_selector()
         self.update_tab_names()
 
     def on_agent_restored(self, agent_id: str, is_rollback: bool):
         self.hide_settings()
         if is_rollback:
+            self._detach_desktop_manager(agent_id)
             if agent_id in self.agent_views:
                 old_view = self.agent_views.pop(agent_id)
                 self.agents_stack.removeWidget(old_view)
@@ -763,6 +971,7 @@ class MainWindow(QMainWindow):
             self.agents_stack.addWidget(view)
             self.consoles_stack.addWidget(view.console_log)
             self._connect_orchestrator_signals(agent_id, new_orch)
+            self._attach_desktop_manager(agent_id, new_orch)
             if not getattr(new_orch, 'is_paused', False):
                 if hasattr(new_orch, 'pulse_engine') and hasattr(new_orch.pulse_engine, 'notify_unpaused'):
                     new_orch.pulse_engine.notify_unpaused()
@@ -778,6 +987,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._shutting_down:
+            self._detach_all_desktop_managers()
             if hasattr(self, 'chatroom_sidebar') and self.chatroom_sidebar:
                 self.chatroom_sidebar.close()
             if getattr(self, 'qt_logger', None) is not None:
@@ -795,6 +1005,7 @@ class MainWindow(QMainWindow):
             self.chatroom_editor_panel._save_changes()
 
         logging.info("System: Shutting down all agents gracefully...")
+        self._detach_all_desktop_managers()
         self._shutting_down = True
         event.ignore()
 
@@ -819,6 +1030,14 @@ class MainWindow(QMainWindow):
             self.ui_shutdown_complete.emit()
 
     def keyPressEvent(self, event: QKeyEvent):
+        if (
+            event.key() == Qt.Key_Escape
+            and event.modifiers() == Qt.NoModifier
+            and self._has_active_desktop_session()
+        ):
+            self._interrupt_active_desktop_sessions(trigger="gui_stop_button")
+            event.accept()
+            return
         if event.key() == Qt.Key_QuoteLeft or event.key() == Qt.Key_AsciiTilde:
             if self.current_agent_id and self.current_agent_id in self.agent_views:
                 view = self.agent_views[self.current_agent_id]

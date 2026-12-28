@@ -1,16 +1,18 @@
 import logging
 import math
-from typing import Optional, Dict
+from pathlib import Path
+from typing import Any, Optional, Dict, Tuple
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-    QScrollArea, QSizePolicy, QMenu, QApplication
+    QScrollArea, QSizePolicy, QApplication, QStackedWidget, QMenu
 )
 from PySide6.QtCore import Qt, Signal, QSize, QObject, QTimer, QPoint, QRect, QRectF, QEvent
-from PySide6.QtGui import QPainter, QColor, QPen, QBrush
+from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QIcon
 
 from core.chatroom_manager import ChatroomManager
 from core.config_manager import ConfigManager
+from gui.settings_sidebar_panel import LAST_AGENT_TOOLTIP, OpenAmitySettingsSidebarPanel
 
 try:
     from gui.theme import PRIMARY_ACCENT_COLOR, SECONDARY_ACCENT_COLOR, MODERN_SCROLLBAR_STYLE
@@ -21,6 +23,46 @@ except ImportError:
 
 SIDEBAR_BG_COLOR = "#222222"
 SIDEBAR_BORDER_COLOR = "#333333"
+
+SIDEBAR_CONTEXT_MENU_STYLE = """
+QMenu {
+    background-color: #242424;
+    color: #eeeeee;
+    border: 1px solid #3c3c3c;
+    border-radius: 6px;
+    padding: 4px 0px;
+    font-family: Ubuntu, 'DejaVu Sans', 'Noto Sans Symbols', 'Noto Sans Symbols2', 'FreeSans', sans-serif;
+    font-size: 12px;
+}
+QMenu::item {
+    background-color: transparent;
+    color: #eeeeee;
+    padding: 6px 20px 6px 14px;
+    margin: 1px 4px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #363636;
+    color: #ffffff;
+}
+QMenu::item:pressed {
+    background-color: #404040;
+    color: #ffffff;
+}
+QMenu::item:disabled {
+    background-color: transparent;
+    color: #666666;
+}
+QMenu::item:disabled:selected {
+    background-color: transparent;
+    color: #666666;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #383838;
+    margin: 4px 8px;
+}
+"""
 
 
 def _interpolate_color(c1: QColor, c2: QColor, factor: float) -> QColor:
@@ -733,11 +775,26 @@ class ChatroomSidebar(QWidget):
 
     agent_selected = Signal(str)
     new_agent_requested = Signal()
+    agent_consolidate_sleep_requested = Signal(str)
+    agent_delete_requested = Signal(str)
     chatroom_selected = Signal(int)
     new_chatroom_requested = Signal()
     edit_chatroom_requested = Signal(int)
+    chatroom_delete_requested = Signal(int)
     collapsed_changed = Signal(bool)
     width_changed = Signal(int)
+
+    # Open Amity Settings panel
+    settings_panel_toggled = Signal(bool)
+    settings_close_requested = Signal()
+    settings_agent_section_requested = Signal(str, int)
+    settings_agent_engram_manager_requested = Signal(str)
+    settings_agent_consolidate_sleep_requested = Signal(str)
+    settings_agent_delete_requested = Signal(str)
+    settings_chatroom_edit_requested = Signal(int)
+    settings_chatroom_delete_requested = Signal(int)
+    settings_system_settings_requested = Signal()
+    settings_exit_requested = Signal()
 
     def __init__(self, agent_manager=None, parent=None):
         super().__init__(parent)
@@ -756,7 +813,8 @@ class ChatroomSidebar(QWidget):
         self._agent_activity_states: Dict[str, str] = {}
         self._agent_paused_states: Dict[str, bool] = {}
         self._agent_somatic_states: Dict[str, Tuple[bool, str]] = {}
-        self._hamburger_menu: Optional[QMenu] = None
+        self._settings_locked = False
+        self._settings_lock_predicate = None
         self._is_collapsed = False
         self._agents_collapsed = False
         self._chatrooms_collapsed = False
@@ -851,7 +909,26 @@ class ChatroomSidebar(QWidget):
         self.scroll_layout.addWidget(self.rooms_container)
 
         self.scroll_area.setWidget(self.scroll_content)
-        expanded_layout.addWidget(self.scroll_area, 1)
+
+        # Panel switching: index 0 = default navigation, index 1 = Open Amity Settings
+        self.sidebar_panels_stack = QStackedWidget(self.expanded_container)
+        self.sidebar_panels_stack.addWidget(self.scroll_area)
+        self.open_amity_settings_panel = OpenAmitySettingsSidebarPanel(self.sidebar_panels_stack)
+        self.sidebar_panels_stack.addWidget(self.open_amity_settings_panel)
+        self.sidebar_panels_stack.setCurrentIndex(0)
+        expanded_layout.addWidget(self.sidebar_panels_stack, 1)
+
+        panel = self.open_amity_settings_panel
+        panel.close_requested.connect(self.close_settings_panel)
+        panel.close_requested.connect(self.settings_close_requested.emit)
+        panel.agent_section_requested.connect(self.settings_agent_section_requested.emit)
+        panel.agent_engram_manager_requested.connect(self.settings_agent_engram_manager_requested.emit)
+        panel.agent_consolidate_sleep_requested.connect(self.settings_agent_consolidate_sleep_requested.emit)
+        panel.agent_delete_requested.connect(self.settings_agent_delete_requested.emit)
+        panel.chatroom_edit_requested.connect(self.settings_chatroom_edit_requested.emit)
+        panel.chatroom_delete_requested.connect(self.settings_chatroom_delete_requested.emit)
+        panel.system_settings_requested.connect(self.settings_system_settings_requested.emit)
+        panel.exit_requested.connect(self.settings_exit_requested.emit)
 
         # 3. Seamless docked bottom settings bar
         self.settings_bar = QWidget(self.expanded_container)
@@ -867,25 +944,16 @@ class ChatroomSidebar(QWidget):
         settings_layout.setContentsMargins(6, 6, 6, 6)
         settings_layout.setSpacing(4)
 
-        self.hamburger_btn = QPushButton("☰", self.settings_bar)
-        self.hamburger_btn.setFixedSize(30, 30)
-        self.hamburger_btn.setCursor(Qt.PointingHandCursor)
-        self.hamburger_btn.setToolTip("Menu")
-        self.hamburger_btn.setStyleSheet("""
-            QPushButton {
-                background-color: transparent;
-                color: #CCCCCC;
-                border: none;
-                border-radius: 4px;
-                font-size: 18px;
-            }
-            QPushButton:hover {
-                background-color: #333333;
-                color: #FFFFFF;
-            }
-        """)
-        self.hamburger_btn.clicked.connect(self._show_hamburger_menu)
-        settings_layout.addWidget(self.hamburger_btn)
+        self.btn_open_amity_settings = QPushButton(self.settings_bar)
+        self.btn_open_amity_settings.setObjectName("btn_open_amity_settings")
+        self.btn_open_amity_settings.setFixedSize(30, 30)
+        self.btn_open_amity_settings.setIconSize(QSize(16, 16))
+        self.btn_open_amity_settings.setCursor(Qt.PointingHandCursor)
+        cog_path = Path(__file__).resolve().parent.parent / "assets" / "icons" / "settings_cog.svg"
+        self.btn_open_amity_settings.setIcon(QIcon(str(cog_path)))
+        self.btn_open_amity_settings.clicked.connect(self.toggle_settings_panel)
+        settings_layout.addWidget(self.btn_open_amity_settings)
+        self._update_settings_button_state()
 
         settings_layout.addStretch(1)
 
@@ -946,6 +1014,10 @@ class ChatroomSidebar(QWidget):
     def eventFilter(self, watched, event):
         if watched is self.expanded_container and event.type() == QEvent.Resize:
             self._position_resize_handle()
+        elif watched is getattr(self, "btn_open_amity_settings", None) and event.type() in (
+                QEvent.Enter, QEvent.ToolTip):
+            # Lock state may flip externally (wizard_mode); keep cursor/tooltip fresh.
+            self._update_settings_button_state()
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
@@ -1006,27 +1078,138 @@ class ChatroomSidebar(QWidget):
         if changed:
             self.width_changed.emit(self._expanded_width)
 
-    def set_hamburger_menu(self, menu: QMenu):
-        self._hamburger_menu = menu
+    # ------------------------------------------------------------------
+    # Open Amity Settings panel
+    # ------------------------------------------------------------------
+    def set_settings_lock_predicate(self, predicate):
+        self._settings_lock_predicate = predicate
+        self._update_settings_button_state()
 
-    def _show_hamburger_menu(self):
-        if self._hamburger_menu is None:
+    def _is_settings_locked(self) -> bool:
+        if self._settings_locked:
+            return True
+        pred = self._settings_lock_predicate
+        if pred is not None:
+            try:
+                return bool(pred())
+            except Exception:
+                return False
+        return False
+
+    def _update_settings_button_state(self):
+        btn = self.btn_open_amity_settings
+        if not getattr(self, "_settings_btn_filter_installed", False):
+            btn.installEventFilter(self)
+            self._settings_btn_filter_installed = True
+        is_open = self.is_settings_panel_open()
+        locked = self._is_settings_locked()
+        btn.setCursor(Qt.ArrowCursor if locked else Qt.PointingHandCursor)
+        if locked:
+            tip = "Complete agent setup first"
+        elif is_open:
+            tip = "Close Open Amity Settings (Ctrl+,)"
+        else:
+            tip = "Open Amity Settings (Ctrl+,)"
+        btn.setToolTip(tip)
+        bg = "#3a3a3a" if is_open else "transparent"
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {bg};
+                border: none;
+                border-radius: 4px;
+            }}
+            QPushButton:hover {{
+                background-color: {"transparent" if locked else ("#444444" if is_open else "#333333")};
+            }}
+        """)
+        btn.setProperty("settingsOpen", is_open)
+        btn.setProperty("settingsLocked", locked)
+
+    def is_settings_panel_open(self) -> bool:
+        return self.sidebar_panels_stack.currentIndex() == 1
+
+    def open_settings_panel(
+        self,
+        preexpand_current: bool = True,
+        expanded_target: Optional[Tuple[str, Any]] = None,
+    ):
+        if self._is_settings_locked():
+            self._update_settings_button_state()
             return
-        self._hamburger_menu.ensurePolished()
-        self._hamburger_menu.adjustSize()
-        menu_size = self._hamburger_menu.sizeHint()
+        if self._is_collapsed:
+            self.set_collapsed(False)
+        panel = self.open_amity_settings_panel
+        was_open = self.is_settings_panel_open()
+        self._sync_settings_panel()
+        if expanded_target is not None:
+            target_type, target_id = expanded_target
+            panel.expand_target(target_type, target_id)
+        elif preexpand_current:
+            ctx_type, ctx_id = self.selected_context
+            if ctx_type == "room" and ctx_id is not None:
+                panel.expand_target("chatroom", ctx_id)
+            elif ctx_type == "all" and self.selected_agent_id:
+                panel.expand_target("agent", self.selected_agent_id)
+        self.sidebar_panels_stack.setCurrentIndex(1)
+        self._update_settings_button_state()
+        self._position_resize_handle()
+        if not was_open:
+            self.settings_panel_toggled.emit(True)
 
-        btn_top_left = self.hamburger_btn.mapToGlobal(QPoint(0, 0))
-        popup_x = btn_top_left.x()
-        popup_y = btn_top_left.y() - menu_size.height() - 4
+    def close_settings_panel(self):
+        if not self.is_settings_panel_open():
+            return
+        self.sidebar_panels_stack.setCurrentIndex(0)
+        self.open_amity_settings_panel.clear_active_item()
+        self.open_amity_settings_panel.collapse_all()
+        self._update_settings_button_state()
+        self._position_resize_handle()
+        self.settings_panel_toggled.emit(False)
 
-        screen = self.hamburger_btn.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            popup_x = max(avail.left(), min(popup_x, avail.right() - menu_size.width()))
-            popup_y = max(avail.top(), min(popup_y, avail.bottom() - menu_size.height()))
+    def toggle_settings_panel(self):
+        if self._is_settings_locked():
+            self._update_settings_button_state()
+            return
+        if self.is_settings_panel_open():
+            self.close_settings_panel()
+            self.settings_close_requested.emit()
+        else:
+            self.open_settings_panel(preexpand_current=True)
 
-        self._hamburger_menu.popup(QPoint(popup_x, popup_y))
+    def set_settings_locked(self, locked: bool):
+        self._settings_locked = bool(locked)
+        self._update_settings_button_state()
+
+    def set_active_settings_item(self, item_key: Optional[tuple]):
+        if item_key:
+            self.open_amity_settings_panel.set_active_item(item_key)
+        else:
+            self.open_amity_settings_panel.clear_active_item()
+
+    def _sync_settings_agents(self, exclude_agent_id: Optional[str] = None):
+        panel = getattr(self, "open_amity_settings_panel", None)
+        if panel is None:
+            return
+        agents = []
+        if self.agent_manager is not None:
+            agents = [
+                (aid, self.agent_manager.get_agent_name(aid))
+                for aid in self.agent_manager.get_agents_by_age()
+                if aid != exclude_agent_id
+            ]
+        panel.set_agents(agents)
+
+    def _sync_settings_chatrooms(self, rooms=None):
+        panel = getattr(self, "open_amity_settings_panel", None)
+        if panel is None:
+            return
+        if rooms is None:
+            rooms = self.manager.list_chatrooms(include_deleted=False)
+        panel.set_chatrooms([(r["id"], r["name"], r.get("purpose", "") or "") for r in rooms])
+
+    def _sync_settings_panel(self):
+        self._sync_settings_agents()
+        self._sync_settings_chatrooms()
 
     def set_collapsed(self, collapsed: bool, persist: bool = True):
         collapsed = bool(collapsed)
@@ -1159,6 +1342,86 @@ class ChatroomSidebar(QWidget):
         self.set_selected_chatroom(room_id)
         self.chatroom_selected.emit(room_id)
 
+    def _can_delete_agent(self) -> bool:
+        if self.agent_manager is not None:
+            return len(self.agent_manager.get_agents_by_age()) > 1
+        return len(self.agent_buttons) > 1
+
+    def create_agent_context_menu(self, agent_id: str) -> QMenu:
+        menu = QMenu(self)
+        menu.setObjectName("agentContextMenu")
+        menu.setToolTipsVisible(True)
+        menu.setStyleSheet(SIDEBAR_CONTEXT_MENU_STYLE)
+
+        action_consolidate = menu.addAction("Consolidate Memories")
+        action_consolidate.triggered.connect(
+            lambda checked=False, aid=agent_id: self.agent_consolidate_sleep_requested.emit(aid)
+        )
+
+        locked = self._is_settings_locked()
+        action_settings = menu.addAction("Agent Settings")
+        action_settings.setEnabled(not locked)
+        action_settings.setToolTip(
+            "Complete agent setup first" if locked else "Open Agent Settings"
+        )
+        action_settings.triggered.connect(
+            lambda checked=False, aid=agent_id: self.open_settings_panel(
+                preexpand_current=False, expanded_target=("agent", aid)
+            )
+        )
+
+        menu.addSeparator()
+
+        can_delete = self._can_delete_agent()
+        action_delete = menu.addAction("Delete Agent")
+        action_delete.setEnabled(can_delete)
+        action_delete.setToolTip("Delete Agent" if can_delete else LAST_AGENT_TOOLTIP)
+        action_delete.triggered.connect(
+            lambda checked=False, aid=agent_id: self.agent_delete_requested.emit(aid)
+        )
+        return menu
+
+    def _show_agent_context_menu(self, agent_id: str, global_pos: QPoint):
+        menu = self.create_agent_context_menu(agent_id)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
+
+    def create_chatroom_context_menu(self, room_id: int) -> QMenu:
+        menu = QMenu(self)
+        menu.setObjectName("chatroomContextMenu")
+        menu.setToolTipsVisible(True)
+        menu.setStyleSheet(SIDEBAR_CONTEXT_MENU_STYLE)
+
+        locked = self._is_settings_locked()
+        action_edit = menu.addAction("Edit Chatroom")
+        action_edit.setEnabled(not locked)
+        action_edit.setToolTip(
+            "Complete agent setup first" if locked else "Open Chatroom Settings"
+        )
+        action_edit.triggered.connect(
+            lambda checked=False, rid=room_id: self.open_settings_panel(
+                preexpand_current=False, expanded_target=("chatroom", rid)
+            )
+        )
+
+        menu.addSeparator()
+
+        action_delete = menu.addAction("Delete Chatroom")
+        action_delete.setToolTip("Delete Chatroom")
+        action_delete.triggered.connect(
+            lambda checked=False, rid=room_id: self.chatroom_delete_requested.emit(rid)
+        )
+        return menu
+
+    def _show_chatroom_context_menu(self, room_id: int, global_pos: QPoint):
+        menu = self.create_chatroom_context_menu(room_id)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
+
     def set_selected_agent(self, agent_id: Optional[str]):
         self.selected_context = ("all", None)
         self.selected_agent_id = agent_id
@@ -1250,6 +1513,7 @@ class ChatroomSidebar(QWidget):
             btn.setText(self.agent_manager.get_agent_name(aid))
         for aid, sub_btn in self.room_member_buttons.items():
             sub_btn.setText(self.agent_manager.get_agent_name(aid))
+        self._sync_settings_agents()
         self._update_collapsed_strip_label()
 
     def remove_agent(self, agent_id: str):
@@ -1263,6 +1527,7 @@ class ChatroomSidebar(QWidget):
             btn.deleteLater()
         if self.selected_agent_id == agent_id:
             self.selected_agent_id = None
+        self._sync_settings_agents(exclude_agent_id=agent_id)
         self.refresh_selected_room_members()
         self.collapsed_strip.set_activity_state(self._compute_aggregate_activity())
         self._update_collapsed_strip_label()
@@ -1272,6 +1537,7 @@ class ChatroomSidebar(QWidget):
 
         if self.agent_manager is None:
             self.agents_layout.addWidget(self.btn_add_agent)
+            self._sync_settings_agents()
             return
 
         agents_by_age = self.agent_manager.get_agents_by_age()
@@ -1294,6 +1560,12 @@ class ChatroomSidebar(QWidget):
             else:
                 btn = SidebarAgentButton(aid, name, parent=self.agents_container)
                 btn.clicked.connect(lambda checked=False, target_id=aid: self._on_agent_clicked(target_id))
+                btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda pos, target_id=aid, source_btn=btn: self._show_agent_context_menu(
+                        target_id, source_btn.mapToGlobal(pos)
+                    )
+                )
                 self.agent_buttons[aid] = btn
 
             is_paused = self._resolve_initial_paused(aid)
@@ -1306,6 +1578,7 @@ class ChatroomSidebar(QWidget):
             self.agents_layout.addWidget(btn)
 
         self.agents_layout.addWidget(self.btn_add_agent)
+        self._sync_settings_agents()
         self.collapsed_strip.set_activity_state(self._compute_aggregate_activity())
         if curr_type == "room":
             self.refresh_selected_room_members()
@@ -1366,6 +1639,12 @@ class ChatroomSidebar(QWidget):
                     sub_btn.set_somatic_status(drowsy, somatic_tip)
                     sub_btn.setToolTip(self._room_member_tooltip(is_watching, is_paused, somatic_tip))
                     sub_btn.clicked.connect(lambda checked=False, target_id=aid: self._on_room_member_clicked(target_id))
+                    sub_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                    sub_btn.customContextMenuRequested.connect(
+                        lambda pos, target_id=aid, source_btn=sub_btn: self._show_agent_context_menu(
+                            target_id, source_btn.mapToGlobal(pos)
+                        )
+                    )
                     layout.addWidget(sub_btn)
                     self.room_member_buttons[aid] = sub_btn
 
@@ -1438,6 +1717,12 @@ class ChatroomSidebar(QWidget):
             is_sel = (curr_type == "room" and curr_rid == rid)
             btn.set_selected(is_sel)
             btn.clicked.connect(lambda checked=False, room_id=rid: self._on_room_clicked(room_id))
+            btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, room_id=rid, source_btn=btn: self._show_chatroom_context_menu(
+                    room_id, source_btn.mapToGlobal(pos)
+                )
+            )
             wrapper_layout.addWidget(btn)
 
             members_container = QWidget(wrapper)
@@ -1453,5 +1738,6 @@ class ChatroomSidebar(QWidget):
             self.room_member_containers[rid] = members_container
 
         self.rooms_layout.addWidget(self.btn_add_room)
+        self._sync_settings_chatrooms(rooms)
         self.refresh_selected_room_members()
         self._update_collapsed_strip_label()

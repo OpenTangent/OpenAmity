@@ -620,7 +620,7 @@ def test_gui_quiet_hours_sidebar_drowsy_and_consolidate_menu(qapp, settings_pane
 
         orch = window.agent_views[aid].orchestrator
         orch.trigger_sleep_cycle = MagicMock(return_value=True)
-        window.action_consolidate_sleep.trigger()
+        window.chatroom_sidebar.agent_consolidate_sleep_requested.emit(aid)
         orch.trigger_sleep_cycle.assert_called_once_with(
             reason="Manual consolidation initiated by user",
             trigger_source="manual_gui",

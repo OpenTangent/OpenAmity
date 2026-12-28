@@ -380,7 +380,7 @@ def test_sidebar_collapse_vertical_rail_settings_bar_and_activity_accent(qapp, t
 
     assert sidebar.width() == ChatroomSidebar.EXPANDED_WIDTH
     assert not sidebar.settings_bar.isHidden()
-    assert not sidebar.hamburger_btn.isHidden()
+    assert not sidebar.btn_open_amity_settings.isHidden()
     assert sidebar.collapsed_strip.isHidden()
 
     # Collapse via bottom settings bar button
@@ -422,8 +422,18 @@ def test_sidebar_collapse_vertical_rail_settings_bar_and_activity_accent(qapp, t
     assert sidebar2.is_collapsed() is False
     assert sidebar2.width() == ChatroomSidebar.EXPANDED_WIDTH
     assert not sidebar2.settings_bar.isHidden()
-    assert not sidebar2.hamburger_btn.isHidden()
+    assert not sidebar2.btn_open_amity_settings.isHidden()
     assert ConfigManager().get("ui.sidebar-collapsed") is False
+
+    # Open Settings panel survives collapse/expand round trip
+    sidebar2.open_settings_panel()
+    assert sidebar2.is_settings_panel_open()
+    sidebar2.set_collapsed(True)
+    sidebar2.set_collapsed(False)
+    assert sidebar2.is_settings_panel_open()
+    assert sidebar2.sidebar_panels_stack.currentIndex() == 1
+    sidebar2.close_settings_panel()
+    assert not sidebar2.is_settings_panel_open()
     sidebar2.close()
 
 
@@ -771,6 +781,105 @@ def test_sidebar_async_glow_state_drowsy_paint_and_aggregate_priority(qapp, temp
         sidebar.set_agent_paused(aid1, False)
         sidebar.set_agent_activity_state(aid1, "unknown_state")
         assert btn1.activity_state == "idle"
+    finally:
+        sidebar.close()
+        qapp.processEvents()
+
+
+def test_sidebar_context_menus_and_settings_target_expansion(qapp, temp_environment):
+    from PySide6.QtCore import Qt
+    from gui.settings_sidebar_panel import AGENT_SECTION_LABELS, LAST_AGENT_TOOLTIP
+
+    agent_manager = AgentManager()
+    aid1 = agent_manager.create_new_agent()
+    uid1 = agent_manager.get_agent_uid(aid1)
+
+    cm = ChatroomManager()
+    r1 = cm.create_chatroom("Menu Room", members=[{"agent_uid": uid1, "watch": True}])
+
+    sidebar = ChatroomSidebar(agent_manager)
+    panel = sidebar.open_amity_settings_panel
+    try:
+        # 1. Consolidate & Sleep removed from Settings sidebar; Delete Agent kept
+        section_labels = [label for _, label, _ in AGENT_SECTION_LABELS]
+        assert "Consolidate & Sleep" not in section_labels
+        assert "Delete Agent" in section_labels
+        sub_texts = [b.text() for b in panel._agent_sub_buttons[aid1].values()]
+        assert "Consolidate & Sleep" not in sub_texts
+        assert "Delete Agent" in sub_texts
+
+        # 2. Single-agent context menu disables Delete Agent with LAST_AGENT_TOOLTIP
+        consolidate_calls = []
+        delete_agent_calls = []
+        delete_room_calls = []
+        sidebar.agent_consolidate_sleep_requested.connect(consolidate_calls.append)
+        sidebar.agent_delete_requested.connect(delete_agent_calls.append)
+        sidebar.chatroom_delete_requested.connect(delete_room_calls.append)
+
+        single_menu = sidebar.create_agent_context_menu(aid1)
+        single_actions = [a for a in single_menu.actions() if not a.isSeparator()]
+        assert [a.text() for a in single_actions] == [
+            "Consolidate Memories",
+            "Agent Settings",
+            "Delete Agent",
+        ]
+        assert not single_actions[2].isEnabled()
+        assert single_actions[2].toolTip() == LAST_AGENT_TOOLTIP
+        assert single_menu.toolTipsVisible() is True
+        single_menu.deleteLater()
+
+        # 3. With >1 agents, Delete Agent is enabled and all signals fire properly
+        aid2 = agent_manager.create_new_agent()
+        sidebar.refresh_agents()
+        sidebar.set_selected_chatroom(r1)
+        assert sidebar.agent_buttons[aid2].contextMenuPolicy() == Qt.CustomContextMenu
+        assert sidebar.room_member_buttons[aid1].contextMenuPolicy() == Qt.CustomContextMenu
+        assert sidebar.room_buttons[r1].contextMenuPolicy() == Qt.CustomContextMenu
+
+        agent_menu = sidebar.create_agent_context_menu(aid2)
+        agent_actions = [a for a in agent_menu.actions() if not a.isSeparator()]
+        agent_actions[0].trigger()
+        assert consolidate_calls == [aid2]
+
+        agent_actions[1].trigger()
+        assert sidebar.is_settings_panel_open()
+        assert panel.expanded_target() == ("agent", aid2)
+        assert not panel._agent_subs[aid2].isHidden()
+        sidebar.close_settings_panel()
+
+        assert agent_actions[2].isEnabled()
+        agent_actions[2].trigger()
+        assert delete_agent_calls == [aid2]
+        agent_menu.deleteLater()
+
+        # 4. Chatroom context menu opens Settings with ("chatroom", r1) expanded and deletes room
+        room_menu = sidebar.create_chatroom_context_menu(r1)
+        room_actions = [a for a in room_menu.actions() if not a.isSeparator()]
+        assert [a.text() for a in room_actions] == ["Edit Chatroom", "Delete Chatroom"]
+        room_actions[0].trigger()
+        assert sidebar.is_settings_panel_open()
+        assert panel.expanded_target() == ("chatroom", r1)
+        assert not panel._room_subs[r1].isHidden()
+        sidebar.close_settings_panel()
+
+        room_actions[1].trigger()
+        assert delete_room_calls == [r1]
+        room_menu.deleteLater()
+
+        # 5. Settings lock guards settings-opening actions in both menus
+        sidebar.set_settings_locked(True)
+        locked_agent_menu = sidebar.create_agent_context_menu(aid1)
+        locked_room_menu = sidebar.create_chatroom_context_menu(r1)
+        a_map = {a.text(): a for a in locked_agent_menu.actions() if not a.isSeparator()}
+        r_map = {a.text(): a for a in locked_room_menu.actions() if not a.isSeparator()}
+        assert not a_map["Agent Settings"].isEnabled()
+        assert not r_map["Edit Chatroom"].isEnabled()
+        sidebar.open_settings_panel(expanded_target=("agent", aid1))
+        assert not sidebar.is_settings_panel_open()
+        sidebar.open_settings_panel(expanded_target=("chatroom", r1))
+        assert not sidebar.is_settings_panel_open()
+        locked_agent_menu.deleteLater()
+        locked_room_menu.deleteLater()
     finally:
         sidebar.close()
         qapp.processEvents()
